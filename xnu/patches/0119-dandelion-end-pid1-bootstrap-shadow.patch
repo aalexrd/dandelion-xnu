@@ -1,0 +1,22 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6839,6 +6839,18 @@
+ 	fbcon_stage53_progress("ST71 PID1 execve entered");
+ 	error = execve(p, &init_exec_args, retval);
+ 	fbcon_stage53_progress((error && error != EJUSTRETURN) ? "ST71 PID1 execve error" : "ST71 PID1 execve ok");
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	/*
++	 * DANDELION: the bootstrap scratch-page shadow (0110-0112) exists only to
++	 * build init's first exec. Once that exec succeeded, turn it off: with it
++	 * on, exec_save_path() refuses every later path outside the old scratch
++	 * page with EFAULT, so launchd's posix_spawn of its boot tasks failed
++	 * ("mount-phase-1 - posix_spawn: 14: Bad address").
++	 */
++	if (!error || error == EJUSTRETURN) {
++		cactus_init_shadow_ready = FALSE;
++	}
++#endif
+ 	return error;
+ #else
+ 	return execve(p, &init_exec_args, retval);

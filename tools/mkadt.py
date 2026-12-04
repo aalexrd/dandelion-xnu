@@ -57,6 +57,7 @@ DANDELION_GICD, DANDELION_GICD_SIZE = 0x0c000000, 0x40000
 DANDELION_GICR, DANDELION_GICR_SIZE = 0x0c100000, 0x200000
 DANDELION_FB, DANDELION_FB_SIZE = 0x7ec50000, 0xfb0000
 DANDELION_FB_W, DANDELION_FB_H, DANDELION_FB_STRIDE = 720, 1600, 2944
+DANDELION_MSDC0, DANDELION_MSDC0_SIZE = 0x11230000, 0x10000
 DANDELION_TIMEBASE = 13000000
 DANDELION_VTIMER_INTID = 27
 
@@ -244,6 +245,14 @@ def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False):
         ('reg', u64(UFS, UFS_SIZE)),
     ])
 
+    # bsd/dev/dandelion_msdc.c: MT6765 MSDC0 internal eMMC the bootloader leaves
+    # initialised (absolute physical reg).
+    msdc = node('dandelion-msdc', [
+        ph(),
+        ('compatible', cstr('mediatek,msdc')),
+        ('reg', u64(DANDELION_MSDC0, DANDELION_MSDC0_SIZE)),
+    ])
+
     # pmap_compute_max_asids requires the node even when no overrides are set.
     # An absent pmap-max-asids property selects XNU's own MAX_ASIDS default.
     # No effaceable storage: keybagd then reads /private/var/keybags/systembag.kb
@@ -275,7 +284,7 @@ def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if (qemu or mtk) else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if (qemu or mtk) else [ufs]) + ([msdc] if dandelion else []))
 
 
 if __name__ == '__main__':

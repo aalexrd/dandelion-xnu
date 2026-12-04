@@ -146,6 +146,7 @@ jobs:
               required.extend([
                   '0115-dandelion-machine-config.patch',
                   '0116-dandelion-console-banner.patch',
+                  '0117-dandelion-msdc-root-device.patch',
               ])
           failures = []
           for name in required:

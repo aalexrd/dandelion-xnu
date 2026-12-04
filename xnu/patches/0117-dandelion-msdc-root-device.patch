@@ -1,0 +1,567 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 6630131..94ed2ae 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -105,6 +105,7 @@ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
++bsd/dev/dandelion_msdc.c		standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/dandelion_msdc.c b/bsd/dev/dandelion_msdc.c
+new file mode 100644
+index 0000000..f9270fe
+--- /dev/null
++++ b/bsd/dev/dandelion_msdc.c
+@@ -0,0 +1,513 @@
++/*
++ * DANDELION (Redmi 10A, MT6765) internal eMMC root device.
++ *
++ * Read-only, polled PIO. The MediaTek MSDC0 host (0x11230000) is left
++ * initialised by the bootloader, which loaded our boot image from the same
++ * eMMC, so this driver does not touch clocks, pins or the card state: it only
++ * issues CMD17 (READ_SINGLE_BLOCK) through the host's command engine and
++ * drains the 128-byte data FIFO. Register offsets follow the MSDC layout used
++ * by Linux's mtk-sd driver.
++ *
++ * It finds one GPT partition by name (boot-arg msdcroot=, default "userdata")
++ * and exposes it as the BSD disk msdcroot0 (rmsdcroot0), 512-byte sectors.
++ * Root on it with rd=msdcroot0. Boot-arg msdcprobe=1 only prints the host
++ * registers and the whole GPT, without registering anything (safe first test).
++ *
++ * Writes are refused.
++ */
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++
++extern void fbcon_stage53_progress(const char *);
++/* osfmk/arm/machine_routines.h, not exported to the BSD layer */
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#define MSDC_CFG        0x00
++#define MSDC_PS         0x08
++#define MSDC_INT        0x0c
++#define MSDC_INTEN      0x10
++#define MSDC_FIFOCS     0x14
++#define MSDC_RXDATA     0x1c
++#define SDC_CFG         0x30
++#define SDC_CMD         0x34
++#define SDC_ARG         0x38
++#define SDC_STS         0x3c
++#define SDC_RESP0       0x40
++#define SDC_BLK_NUM     0x50
++
++#define CFG_PIO         (1u << 3)
++#define INT_CMDRDY      (1u << 8)
++#define INT_CMDTMO      (1u << 9)
++#define INT_RSPCRCERR   (1u << 10)
++#define INT_XFER_COMPL  (1u << 12)
++#define INT_DATTMO      (1u << 14)
++#define INT_DATCRCERR   (1u << 15)
++#define FIFOCS_CLR      (1u << 31)
++#define FIFOCS_RXCNT(v) ((v) & 0xffu)
++#define STS_BUSY        0x3u            /* SDCBUSY | CMDBUSY */
++
++#define SECTOR          512u
++#define FIFO_BYTES      128u
++#define CMD17           (17u | (1u << 7) | (1u << 11) | (SECTOR << 16))
++#define TIMEOUT_NS      (1ull * NSEC_PER_SEC)
++
++static struct {
++	vm_offset_t regs;
++	uint64_t first, nsectors;               /* partition, in 512-byte sectors */
++	uint32_t secsize;
++	int bmajor, cmajor;
++	dev_t bdev;
++	bool mapped, ready;
++} dm;
++
++static LCK_GRP_DECLARE(dandelion_msdc_grp, "dandelion_msdc");
++static LCK_MTX_DECLARE(dandelion_msdc_lock, &dandelion_msdc_grp);
++
++static inline uint32_t
++msdc_rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(dm.regs + off);
++}
++
++static inline void
++msdc_wr(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(dm.regs + off) = v;
++}
++
++static uint64_t
++msdc_deadline(void)
++{
++	uint64_t d;
++	nanoseconds_to_absolutetime(TIMEOUT_NS, &d);
++	return d + mach_absolute_time();
++}
++
++/* One CMD17 into buf (512 bytes, 4-byte aligned). Returns 0 or an errno. */
++static int
++msdc_read_sector(uint64_t lba, uint32_t *buf)
++{
++	uint64_t deadline = msdc_deadline();
++	uint32_t st;
++
++	if (lba > UINT32_MAX) {
++		return EINVAL;
++	}
++	while (msdc_rd(SDC_STS) & STS_BUSY) {
++		if (mach_absolute_time() > deadline) {
++			return EBUSY;
++		}
++		delay(1);
++	}
++	msdc_wr(MSDC_INT, msdc_rd(MSDC_INT));
++	msdc_wr(MSDC_FIFOCS, FIFOCS_CLR);
++	while (msdc_rd(MSDC_FIFOCS) & FIFOCS_CLR) {
++		if (mach_absolute_time() > deadline) {
++			return EIO;
++		}
++	}
++	msdc_wr(SDC_BLK_NUM, 1);
++	msdc_wr(SDC_ARG, (uint32_t)lba);
++	msdc_wr(SDC_CMD, CMD17);
++
++	for (;;) {
++		st = msdc_rd(MSDC_INT);
++		if (st & (INT_CMDRDY | INT_CMDTMO | INT_RSPCRCERR)) {
++			break;
++		}
++		if (mach_absolute_time() > deadline) {
++			kprintf("DANDELION MSDC: CMD17 lba %llu: no response event (int 0x%x)\n", lba, st);
++			return ETIMEDOUT;
++		}
++	}
++	if (st & (INT_CMDTMO | INT_RSPCRCERR)) {
++		kprintf("DANDELION MSDC: CMD17 lba %llu failed: int 0x%x\n", lba, st);
++		msdc_wr(MSDC_INT, st);
++		return EIO;
++	}
++
++	uint32_t left = SECTOR, *p = buf;
++	while (left) {
++		uint32_t want = MIN(left, FIFO_BYTES);
++		for (;;) {
++			st = msdc_rd(MSDC_INT);
++			if (st & (INT_DATTMO | INT_DATCRCERR)) {
++				kprintf("DANDELION MSDC: data error lba %llu: int 0x%x\n", lba, st);
++				msdc_wr(MSDC_INT, st);
++				return EIO;
++			}
++			if (FIFOCS_RXCNT(msdc_rd(MSDC_FIFOCS)) >= want) {
++				break;
++			}
++			if (mach_absolute_time() > deadline) {
++				kprintf("DANDELION MSDC: FIFO stall lba %llu (rxcnt %u of %u)\n", lba,
++				    FIFOCS_RXCNT(msdc_rd(MSDC_FIFOCS)), want);
++				return ETIMEDOUT;
++			}
++		}
++		for (uint32_t i = 0; i < want / 4; i++) {
++			*p++ = msdc_rd(MSDC_RXDATA);
++		}
++		left -= want;
++	}
++	for (;;) {
++		st = msdc_rd(MSDC_INT);
++		if (st & (INT_XFER_COMPL | INT_DATTMO | INT_DATCRCERR)) {
++			break;
++		}
++		if (mach_absolute_time() > deadline) {
++			return ETIMEDOUT;
++		}
++	}
++	msdc_wr(MSDC_INT, st);
++	return (st & (INT_DATTMO | INT_DATCRCERR)) ? EIO : 0;
++}
++
++static int
++msdc_map(void)
++{
++	DTEntry node;
++	uintptr_t const *reg = NULL;
++	unsigned int size = 0;
++
++	if (dm.mapped) {
++		return 0;
++	}
++	if (SecureDTLookupEntry(NULL, "/dandelion-msdc", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
++	    size < 2 * sizeof(uintptr_t)) {
++		kprintf("DANDELION MSDC: no /dandelion-msdc node in the device tree\n");
++		return ENXIO;
++	}
++	dm.regs = ml_io_map(reg[0], reg[1]);
++	dm.secsize = SECTOR;
++	dm.mapped = true;
++	msdc_wr(MSDC_INTEN, 0);                 /* polled operation */
++	msdc_wr(MSDC_CFG, msdc_rd(MSDC_CFG) | CFG_PIO);
++	return 0;
++}
++
++/*
++ * Walk the GPT. With want == NULL print every entry; otherwise record the
++ * entry named want in dm.first / dm.nsectors.
++ */
++static int
++msdc_gpt(const char *want)
++{
++	static uint32_t sec[SECTOR / 4];
++	const uint8_t *b = (const uint8_t *)sec;
++	uint64_t entry_lba;
++	uint32_t nent, esz, shown = 0;
++	int error = msdc_read_sector(1, sec);
++
++	if (error) {
++		return error;
++	}
++	if (memcmp(b, "EFI PART", 8) != 0) {
++		kprintf("DANDELION MSDC: no GPT signature at LBA 1\n");
++		return ENXIO;
++	}
++	memcpy(&entry_lba, b + 72, 8);
++	memcpy(&nent, b + 80, 4);
++	memcpy(&esz, b + 84, 4);
++	if (esz != 128 || nent == 0 || nent > 1024) {
++		kprintf("DANDELION MSDC: unsupported GPT entries %u x %u\n", nent, esz);
++		return ENXIO;
++	}
++	for (uint32_t i = 0; i < nent; i++) {
++		if ((i % (SECTOR / esz)) == 0) {
++			error = msdc_read_sector(entry_lba + i / (SECTOR / esz), sec);
++			if (error) {
++				return error;
++			}
++		}
++		const uint8_t *e = b + (i % (SECTOR / esz)) * esz;
++		char name[37];
++		unsigned c;
++		static const uint8_t zero[16];
++		if (memcmp(e, zero, 16) == 0) {
++			continue;               /* unused entry */
++		}
++		for (c = 0; c < 36; c++) {
++			uint16_t ch = (uint16_t)(e[56 + 2 * c] | e[57 + 2 * c] << 8);
++			if (ch == 0 || ch > 0x7f) {
++				break;
++			}
++			name[c] = (char)ch;
++		}
++		name[c] = 0;
++		uint64_t first, last;
++		memcpy(&first, e + 32, 8);
++		memcpy(&last, e + 40, 8);
++		if (last < first) {
++			continue;
++		}
++		if (!want) {
++			kprintf("DANDELION MSDC: GPT %2u %-16s first 0x%llx  %llu MiB\n", i, name,
++			    first, (last - first + 1) >> 11);
++			shown++;
++			continue;
++		}
++		if (strcmp(name, want) == 0) {
++			dm.first = first;
++			dm.nsectors = last - first + 1;
++			return 0;
++		}
++	}
++	if (!want) {
++		kprintf("DANDELION MSDC: %u partitions listed\n", shown);
++		return 0;
++	}
++	kprintf("DANDELION MSDC: no GPT partition named \"%s\"\n", want);
++	return ENOENT;
++}
++
++static int
++dandelion_msdc_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++{
++	if (!dm.ready) {
++		return ENXIO;
++	}
++	return (flags & FWRITE) ? EROFS : 0;
++}
++
++static int
++dandelion_msdc_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static void
++dandelion_msdc_strategy(buf_t bp)
++{
++	int error = 0;
++	caddr_t vaddr = NULL;
++	uint64_t off = (uint64_t)buf_blkno(bp) * dm.secsize;
++	uint32_t count = buf_count(bp);
++	uint64_t part_bytes = dm.nsectors * SECTOR;
++	static uint32_t sec[SECTOR / 4];
++
++	buf_setresid(bp, count);
++	if (!(buf_flags(bp) & B_READ)) {
++		error = EROFS;
++		goto done;
++	}
++	if (off > part_bytes || count > part_bytes - off) {
++		error = EINVAL;
++		goto done;
++	}
++	if (count == 0) {
++		goto done;
++	}
++	if (buf_map(bp, &vaddr)) {
++		error = EIO;
++		goto done;
++	}
++	lck_mtx_lock(&dandelion_msdc_lock);
++	for (uint32_t done = 0; done < count;) {
++		uint64_t pos = off + done;
++		uint32_t skip = (uint32_t)(pos % SECTOR);
++		uint32_t want = MIN(count - done, SECTOR - skip);
++		error = msdc_read_sector(dm.first + pos / SECTOR, sec);
++		if (error) {
++			break;
++		}
++		memcpy(vaddr + done, (const char *)sec + skip, want);
++		done += want;
++		buf_setresid(bp, count - done);
++	}
++	lck_mtx_unlock(&dandelion_msdc_lock);
++	buf_unmap(bp);
++done:
++	if (error) {
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
++static int
++dandelion_msdc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
++    __unused struct proc *p, int is_char)
++{
++	uint32_t *f = (uint32_t *)data;
++	uint64_t *o = (uint64_t *)data;
++
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++		*f = dm.secsize;
++		return 0;
++	case DKIOCSETBLOCKSIZE:
++		if (is_char) {
++			return ENODEV;
++		}
++		if (*f < DEV_BSIZE || *f > 4096 || (*f & (*f - 1))) {
++			return EINVAL;
++		}
++		dm.secsize = *f;
++		return 0;
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*f = SECTOR;
++		return 0;
++	case DKIOCGETBLOCKCOUNT:
++		*o = dm.nsectors * SECTOR / dm.secsize;
++		return 0;
++	case DKIOCISWRITABLE:
++		*f = 0;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		*o = 8;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*o = 0;
++		return 0;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		*o = 1;
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++dandelion_msdc_bioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return dandelion_msdc_ioctl(dev, cmd, data, flag, p, 0);
++}
++
++static int
++dandelion_msdc_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return dandelion_msdc_ioctl(dev, cmd, data, flag, p, 1);
++}
++
++static int
++dandelion_msdc_psize(__unused dev_t dev)
++{
++	return dm.ready ? (int)MIN(dm.nsectors * SECTOR / dm.secsize, INT_MAX) : -1;
++}
++
++static int
++dandelion_msdc_read(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(dandelion_msdc_strategy, NULL, dev, B_READ, minphys, uio, (int)dm.secsize);
++}
++
++static int
++dandelion_msdc_write(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
++{
++	return EROFS;
++}
++
++static const struct bdevsw dandelion_msdc_bdevsw = {
++	.d_open     = dandelion_msdc_open,
++	.d_close    = dandelion_msdc_close,
++	.d_strategy = dandelion_msdc_strategy,
++	.d_ioctl    = dandelion_msdc_bioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = dandelion_msdc_psize,
++	.d_type     = D_DISK,
++};
++
++static const struct cdevsw dandelion_msdc_cdevsw = {
++	.d_open       = dandelion_msdc_open,
++	.d_close      = dandelion_msdc_close,
++	.d_read       = dandelion_msdc_read,
++	.d_write      = dandelion_msdc_write,
++	.d_ioctl      = dandelion_msdc_cioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_DISK,
++};
++
++/* rd=msdcroot0 side: find the partition and publish the BSD devices. */
++static int
++dandelion_msdc_init(void)
++{
++	char want[64] = "userdata";
++	int error = msdc_map();
++
++	if (error) {
++		return error;
++	}
++	PE_parse_boot_argn("msdcroot", want, sizeof(want));
++	lck_mtx_lock(&dandelion_msdc_lock);
++	error = msdc_gpt(want);
++	lck_mtx_unlock(&dandelion_msdc_lock);
++	if (error) {
++		return error;
++	}
++	dm.bmajor = bdevsw_add(-1, &dandelion_msdc_bdevsw);
++	if (dm.bmajor < 0) {
++		return ENXIO;
++	}
++	dm.cmajor = cdevsw_add_with_bdev(-1, &dandelion_msdc_cdevsw, dm.bmajor);
++	if (dm.cmajor < 0) {
++		return ENXIO;
++	}
++	dm.bdev = makedev(dm.bmajor, 0);
++	devfs_make_node(dm.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "msdcroot0");
++	devfs_make_node(makedev(dm.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rmsdcroot0");
++	dm.ready = true;
++	kprintf("DANDELION MSDC: \"%s\": first sector 0x%llx, %llu MiB, read-only\n",
++	    want, dm.first, dm.nsectors >> 11);
++	return 0;
++}
++
++/* Root device for rd=msdcroot0 (IOFindBSDRoot). */
++int dandelion_msdc_rootdev(dev_t *dev);
++
++int
++dandelion_msdc_rootdev(dev_t *dev)
++{
++	if (!dm.ready) {
++		int error = dandelion_msdc_init();
++		if (error) {
++			return error;
++		}
++	}
++	*dev = dm.bdev;
++	return 0;
++}
++
++/* boot-arg msdcprobe=1: print host registers and the GPT, register nothing. */
++void dandelion_msdc_probe(void);
++
++void
++dandelion_msdc_probe(void)
++{
++	fbcon_stage53_progress("MSDC probe start");
++	if (msdc_map()) {
++		fbcon_stage53_progress("MSDC probe: no ADT node");
++		return;
++	}
++	kprintf("DANDELION MSDC: CFG 0x%x PS 0x%x SDC_CFG 0x%x STS 0x%x INT 0x%x FIFOCS 0x%x\n",
++	    msdc_rd(MSDC_CFG), msdc_rd(MSDC_PS), msdc_rd(SDC_CFG), msdc_rd(SDC_STS),
++	    msdc_rd(MSDC_INT), msdc_rd(MSDC_FIFOCS));
++	lck_mtx_lock(&dandelion_msdc_lock);
++	int error = msdc_gpt(NULL);
++	lck_mtx_unlock(&dandelion_msdc_lock);
++	fbcon_stage53_progress(error ? "MSDC probe FAILED" : "MSDC probe GPT read OK");
++	kprintf("DANDELION MSDC: probe result %d\n", error);
++}
++#endif /* ARM64_BOARD_CONFIG_DANDELION */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index e6c74aa..c3cfc7e 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -784,6 +784,31 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	}
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++//
++//	DANDELION: root on a GPT partition of the internal eMMC (bsd/dev/dandelion_msdc.c)
++//
++	{
++		extern void dandelion_msdc_probe(void);
++		int msdc_probe = 0;
++		if (PE_parse_boot_argn("msdcprobe", &msdc_probe, sizeof(msdc_probe)) && msdc_probe) {
++			dandelion_msdc_probe();
++		}
++	}
++	if (strcmp(rdBootVar, "msdcroot0") == 0) {
++		extern int dandelion_msdc_rootdev(dev_t *dev);
++		OSSafeReleaseNULL(matching);
++		int msdc_error = dandelion_msdc_rootdev(root);
++		if (msdc_error) {
++			panic("IOFindBSDRoot: DANDELION MSDC root %s unavailable: %d", rdBootVar, msdc_error);
++		}
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
++#endif
++
+ //
+ //	Now check if we are trying to root on a memory device
+ //

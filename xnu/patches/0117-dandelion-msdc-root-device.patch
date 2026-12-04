@@ -15,14 +15,14 @@ new file mode 100644
 index 0000000..f9270fe
 --- /dev/null
 +++ b/bsd/dev/dandelion_msdc.c
-@@ -0,0 +1,513 @@
+@@ -0,0 +1,669 @@
 +/*
 + * DANDELION (Redmi 10A, MT6765) internal eMMC root device.
 + *
-+ * Read-only, polled PIO. The MediaTek MSDC0 host (0x11230000) is left
++ * Polled PIO (reads always; writes only when enabled, see below). The MediaTek MSDC0 host (0x11230000) is left
 + * initialised by the bootloader, which loaded our boot image from the same
 + * eMMC, so this driver does not touch clocks, pins or the card state: it only
-+ * issues CMD17 (READ_SINGLE_BLOCK) through the host's command engine and
++ * issues CMD17 (READ_SINGLE_BLOCK) / CMD24 (WRITE_BLOCK) through the host's command engine and
 + * drains the 128-byte data FIFO. Register offsets follow the MSDC layout used
 + * by Linux's mtk-sd driver.
 + *
@@ -31,7 +31,10 @@ index 0000000..f9270fe
 + * Root on it with rd=msdcroot0. Boot-arg msdcprobe=1 only prints the host
 + * registers and the whole GPT, without registering anything (safe first test).
 + *
-+ * Writes are refused.
++ * Writes (CMD24, one 512-byte block at a time, PIO through the TX FIFO) are
++ * enabled only with boot-arg msdcwrite=1 AND when the selected partition is
++ * in msdc_write_allowed ("userdata", "cache"). Every write is checked to lie
++ * inside that partition's sector range; anything else returns EPERM.
 + */
 +#if defined(ARM64_BOARD_CONFIG_DANDELION)
 +#include <sys/param.h>
@@ -59,6 +62,7 @@ index 0000000..f9270fe
 +#define MSDC_INT        0x0c
 +#define MSDC_INTEN      0x10
 +#define MSDC_FIFOCS     0x14
++#define MSDC_TXDATA     0x18
 +#define MSDC_RXDATA     0x1c
 +#define SDC_CFG         0x30
 +#define SDC_CMD         0x34
@@ -76,11 +80,15 @@ index 0000000..f9270fe
 +#define INT_DATCRCERR   (1u << 15)
 +#define FIFOCS_CLR      (1u << 31)
 +#define FIFOCS_RXCNT(v) ((v) & 0xffu)
++#define FIFOCS_TXCNT(v) (((v) >> 16) & 0xffu)
 +#define STS_BUSY        0x3u            /* SDCBUSY | CMDBUSY */
++#define PS_DAT0         (1u << 16)      /* DAT0 level: low while the card is programming */
 +
 +#define SECTOR          512u
 +#define FIFO_BYTES      128u
++/* opcode | R1 response (1 << 7) | single-block data (1 << 11) | [write (1 << 13)] | block length */
 +#define CMD17           (17u | (1u << 7) | (1u << 11) | (SECTOR << 16))
++#define CMD24           (24u | (1u << 7) | (1u << 11) | (1u << 13) | (SECTOR << 16))
 +#define TIMEOUT_NS      (1ull * NSEC_PER_SEC)
 +
 +static struct {
@@ -90,7 +98,12 @@ index 0000000..f9270fe
 +	int bmajor, cmajor;
 +	dev_t bdev;
 +	bool mapped, ready;
++	bool writable;                          /* msdcwrite=1 and an allowed partition */
++	uint64_t writes;
 +} dm;
++
++/* Only these partitions may ever be written (they hold our own root images). */
++static const char *const msdc_write_allowed[] = { "userdata", "cache" };
 +
 +static LCK_GRP_DECLARE(dandelion_msdc_grp, "dandelion_msdc");
 +static LCK_MTX_DECLARE(dandelion_msdc_lock, &dandelion_msdc_grp);
@@ -125,7 +138,8 @@ index 0000000..f9270fe
 +	if (lba > UINT32_MAX) {
 +		return EINVAL;
 +	}
-+	while (msdc_rd(SDC_STS) & STS_BUSY) {
++	/* Host idle, and DAT0 high: the card has finished programming any earlier write. */
++	while ((msdc_rd(SDC_STS) & STS_BUSY) || !(msdc_rd(MSDC_PS) & PS_DAT0)) {
 +		if (mach_absolute_time() > deadline) {
 +			return EBUSY;
 +		}
@@ -193,6 +207,109 @@ index 0000000..f9270fe
 +	}
 +	msdc_wr(MSDC_INT, st);
 +	return (st & (INT_DATTMO | INT_DATCRCERR)) ? EIO : 0;
++}
++
++/*
++ * One CMD24 (WRITE_BLOCK) from buf (512 bytes, 4-byte aligned), absolute lba.
++ * Hard guard: only with dm.writable, and only inside the selected partition.
++ * Waits for the card to finish programming (DAT0 high) before returning.
++ */
++static int
++msdc_write_sector(uint64_t lba, const uint32_t *buf)
++{
++	uint64_t deadline = msdc_deadline();
++	uint32_t st;
++
++	if (!dm.writable || lba < dm.first || lba >= dm.first + dm.nsectors || lba > UINT32_MAX) {
++		printf("DANDELION MSDC: write to lba %llu refused (partition 0x%llx+%llu)\n",
++		    lba, dm.first, dm.nsectors);
++		return EPERM;
++	}
++	while ((msdc_rd(SDC_STS) & STS_BUSY) || !(msdc_rd(MSDC_PS) & PS_DAT0)) {
++		if (mach_absolute_time() > deadline) {
++			return EBUSY;
++		}
++		delay(1);
++	}
++	msdc_wr(MSDC_INT, msdc_rd(MSDC_INT));
++	msdc_wr(MSDC_FIFOCS, FIFOCS_CLR);
++	while (msdc_rd(MSDC_FIFOCS) & FIFOCS_CLR) {
++		if (mach_absolute_time() > deadline) {
++			return EIO;
++		}
++	}
++	msdc_wr(SDC_BLK_NUM, 1);
++	msdc_wr(SDC_ARG, (uint32_t)lba);
++	msdc_wr(SDC_CMD, CMD24);
++
++	for (;;) {
++		st = msdc_rd(MSDC_INT);
++		if (st & (INT_CMDRDY | INT_CMDTMO | INT_RSPCRCERR)) {
++			break;
++		}
++		if (mach_absolute_time() > deadline) {
++			printf("DANDELION MSDC: CMD24 lba %llu: no response event (int 0x%x)\n", lba, st);
++			return ETIMEDOUT;
++		}
++	}
++	if (st & (INT_CMDTMO | INT_RSPCRCERR)) {
++		printf("DANDELION MSDC: CMD24 lba %llu failed: int 0x%x\n", lba, st);
++		msdc_wr(MSDC_INT, st);
++		return EIO;
++	}
++
++	/* Fill the TX FIFO 128 bytes at a time, each time it has drained empty. */
++	uint32_t left = SECTOR;
++	const uint32_t *p = buf;
++	while (left) {
++		uint32_t chunk = MIN(left, FIFO_BYTES);
++		for (;;) {
++			st = msdc_rd(MSDC_INT);
++			if (st & (INT_DATTMO | INT_DATCRCERR)) {
++				printf("DANDELION MSDC: write data error lba %llu: int 0x%x\n", lba, st);
++				msdc_wr(MSDC_INT, st);
++				return EIO;
++			}
++			if (FIFOCS_TXCNT(msdc_rd(MSDC_FIFOCS)) == 0) {
++				break;
++			}
++			if (mach_absolute_time() > deadline) {
++				printf("DANDELION MSDC: TX FIFO stall lba %llu (txcnt %u)\n", lba,
++				    FIFOCS_TXCNT(msdc_rd(MSDC_FIFOCS)));
++				return ETIMEDOUT;
++			}
++		}
++		for (uint32_t i = 0; i < chunk / 4; i++) {
++			msdc_wr(MSDC_TXDATA, *p++);
++		}
++		left -= chunk;
++	}
++	for (;;) {
++		st = msdc_rd(MSDC_INT);
++		if (st & (INT_XFER_COMPL | INT_DATTMO | INT_DATCRCERR)) {
++			break;
++		}
++		if (mach_absolute_time() > deadline) {
++			printf("DANDELION MSDC: CMD24 lba %llu: no transfer complete (int 0x%x)\n", lba, st);
++			return ETIMEDOUT;
++		}
++	}
++	msdc_wr(MSDC_INT, st);
++	if (st & (INT_DATTMO | INT_DATCRCERR)) {
++		printf("DANDELION MSDC: CMD24 lba %llu: data error int 0x%x\n", lba, st);
++		return EIO;
++	}
++	/* Card programming: DAT0 stays low until done (allow a fresh second). */
++	deadline = msdc_deadline();
++	while (!(msdc_rd(MSDC_PS) & PS_DAT0)) {
++		if (mach_absolute_time() > deadline) {
++			printf("DANDELION MSDC: CMD24 lba %llu: card busy after write\n", lba);
++			return ETIMEDOUT;
++		}
++		delay(1);
++	}
++	dm.writes++;
++	return 0;
 +}
 +
 +static int
@@ -300,7 +417,7 @@ index 0000000..f9270fe
 +	if (!dm.ready) {
 +		return ENXIO;
 +	}
-+	return (flags & FWRITE) ? EROFS : 0;
++	return ((flags & FWRITE) && !dm.writable) ? EROFS : 0;
 +}
 +
 +static int
@@ -319,8 +436,10 @@ index 0000000..f9270fe
 +	uint64_t part_bytes = dm.nsectors * SECTOR;
 +	static uint32_t sec[SECTOR / 4];
 +
++	bool is_read = (buf_flags(bp) & B_READ) != 0;
++
 +	buf_setresid(bp, count);
-+	if (!(buf_flags(bp) & B_READ)) {
++	if (!is_read && !dm.writable) {
 +		error = EROFS;
 +		goto done;
 +	}
@@ -340,11 +459,27 @@ index 0000000..f9270fe
 +		uint64_t pos = off + done;
 +		uint32_t skip = (uint32_t)(pos % SECTOR);
 +		uint32_t want = MIN(count - done, SECTOR - skip);
-+		error = msdc_read_sector(dm.first + pos / SECTOR, sec);
-+		if (error) {
-+			break;
++		uint64_t lba = dm.first + pos / SECTOR;
++		if (is_read) {
++			error = msdc_read_sector(lba, sec);
++			if (error) {
++				break;
++			}
++			memcpy(vaddr + done, (const char *)sec + skip, want);
++		} else {
++			/* Partial sector: read-modify-write. */
++			if (want != SECTOR) {
++				error = msdc_read_sector(lba, sec);
++				if (error) {
++					break;
++				}
++			}
++			memcpy((char *)sec + skip, vaddr + done, want);
++			error = msdc_write_sector(lba, sec);
++			if (error) {
++				break;
++			}
 +		}
-+		memcpy(vaddr + done, (const char *)sec + skip, want);
 +		done += want;
 +		buf_setresid(bp, count - done);
 +	}
@@ -384,13 +519,20 @@ index 0000000..f9270fe
 +		*o = dm.nsectors * SECTOR / dm.secsize;
 +		return 0;
 +	case DKIOCISWRITABLE:
-+		*f = 0;
++		*f = dm.writable ? 1 : 0;
 +		return 0;
 +	case DKIOCGETMAXBLOCKCOUNTREAD:
 +		*o = 8;
 +		return 0;
 +	case DKIOCGETMAXBLOCKCOUNTWRITE:
-+		*o = 0;
++		*o = dm.writable ? 8 : 0;
++		return 0;
++	case DKIOCSYNCHRONIZE:
++		/*
++		 * Each CMD24 already waits for the card to finish programming. No
++		 * eMMC cache flush (CMD6) is sent: if LK enabled the eMMC cache, data
++		 * still in it can be lost on a sudden power cut.
++		 */
 +		return 0;
 +	case DKIOCGETMAXSEGMENTCOUNTREAD:
 +	case DKIOCGETMAXSEGMENTCOUNTWRITE:
@@ -426,9 +568,12 @@ index 0000000..f9270fe
 +}
 +
 +static int
-+dandelion_msdc_write(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
++dandelion_msdc_write(dev_t dev, struct uio *uio, __unused int ioflag)
 +{
-+	return EROFS;
++	if (!dm.writable) {
++		return EROFS;
++	}
++	return physio(dandelion_msdc_strategy, NULL, dev, B_WRITE, minphys, uio, (int)dm.secsize);
 +}
 +
 +static const struct bdevsw dandelion_msdc_bdevsw = {
@@ -486,9 +631,20 @@ index 0000000..f9270fe
 +	dm.bdev = makedev(dm.bmajor, 0);
 +	devfs_make_node(dm.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "msdcroot0");
 +	devfs_make_node(makedev(dm.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rmsdcroot0");
++	int wr = 0;
++	if (PE_parse_boot_argn("msdcwrite", &wr, sizeof(wr)) && wr) {
++		for (size_t i = 0; i < sizeof(msdc_write_allowed) / sizeof(msdc_write_allowed[0]); i++) {
++			if (strcmp(want, msdc_write_allowed[i]) == 0) {
++				dm.writable = true;
++			}
++		}
++		if (!dm.writable) {
++			printf("DANDELION MSDC: msdcwrite=1 ignored: \"%s\" is not a writable partition\n", want);
++		}
++	}
 +	dm.ready = true;
-+	printf("DANDELION MSDC: \"%s\": first sector 0x%llx, %llu MiB, read-only\n",
-+	    want, dm.first, dm.nsectors >> 11);
++	printf("DANDELION MSDC: \"%s\": first sector 0x%llx, %llu MiB, %s\n",
++	    want, dm.first, dm.nsectors >> 11, dm.writable ? "READ-WRITE" : "read-only");
 +	return 0;
 +}
 +

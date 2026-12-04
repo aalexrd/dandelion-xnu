@@ -1,83 +1,106 @@
-# XNU on Xiaomi Redmi 6A (cactus)
+# XNU on Xiaomi Redmi 10A (dandelion)
 
-Experimental bring-up of Apple's open-source XNU kernel on the **Redmi 6A (`cactus`)**, using the MediaTek MT6761/MT6765 platform. This repository contains the board-adapted XNU patch stack, Android boot-image shim, USB diagnostic firmware, and host-side checks.
+Experimental bring-up of Apple's open-source XNU kernel on the **Xiaomi Redmi 10A (`dandelion`)** (MediaTek MT6765, 8x Cortex-A53, GICv3, 3 GiB RAM).
 
-**Status (23 October 2026): early XNU instructions run on the phone, but XNU has not booted an OS or displayed an interface.** Stage 25 captured 77 CRC-valid USB frames and identified the current framebuffer page-table blocker.
+This repository builds on [Cactarwin](https://github.com/austndoesui/Cactarwin) (Redmi 6A `cactus` Stage 79 baseline) and adds a clean **`DANDELION`** board target alongside `CACTUS` — covering the bare-metal boot shim, Android boot v2 packer, Linux MUSB CDC-ACM USB capture tooling, Apple Device Tree generator, XNU machine configuration patch (`0115-dandelion-machine-config.patch`), and GitHub Actions macOS build workflow.
 
-| Milestone | Evidence |
+**Status: bare-metal shim execution and MUSB CDC-ACM USB trace capture are proven on Redmi 10A hardware (`Stage 15 Early-4`); XNU kernel CI build for `DANDELION` is configured, and on-device XNU handoff is next. Full XNU boot / iOS userland has not been achieved.**
+
+| Milestone | Status / Evidence |
 | --- | --- |
-| Stock LK → Android boot v2 → shim | Proven on Redmi 6A |
-| Raw USB CDC logging | Proven over USB serial (COM number varies by host) |
-| EL2 → EL1 and real XNU instructions | Stages 20–22 captured |
-| Genuine XNU panic | Stages 23–24: `pmap_map_bd()` |
-| Exact missing mapping | Stage 25: zero L1 descriptor for VA `0xfffffff04a000000` |
+| Stock LK → Android boot v2 (`tools/mkbootv2.py`) → shim | Proven on Redmi 10A (`dandelion`) |
+| Raw MUSB USB CDC-ACM logging (`1209:0001`, Linux) | Proven: Stage 15 Early-4 captured `5,096` B (`91` CRC-valid CLOG frames, 0 bad/gaps/dups, session `0xca15e004`, `EL2`, `dbg_init` OK, `wdt_init` OK, live FDT `0x4545c` B) |
+| Dandelion ADT (`tools/mkadt.py --dandelion`) | Implemented (`9,768` B ADT, collision-free `0x80000000..0xbfc00000` window) |
+| XNU `DANDELION` patch (`0115-dandelion-machine-config.patch`) | Implemented & `git apply --check` verified on top of `0082`–`0114`; GitHub Actions build enabled |
+| On-device EL2 → EL1 XNU handoff | Planned next (once CI kernel artifact is built) |
 | Full XNU boot / on-screen console / iOS userland | **Not achieved** |
 
-## Next blocker
+## Redmi 10A (`dandelion`) hardware map
 
-**Stage 26 is planned, not built.** Correct XNU's early virtual address reservation and page-table allocation before framebuffer `io_map()` crosses a 1 GiB L1 boundary. Stage 25 measured framebuffer physical range `0x5e605000..0x5e9fa000`, initial VA `0xfffffff049dbb000`, and an absent L1 descriptor at `0x824c1e08`. See `osfmk/arm64/arm_vm_init.c` near `va_l1_end`. Keep COM25 exception logging through the next experiment.
+Values confirmed from live device DTB and Stage 15 Early-4 hardware capture:
 
-The bootloader shows the **MI logo** during USB logging. Test pixels written to framebuffer RAM were **not visible** on the display, so actual LK scanout and an on-screen console remain unresolved.
+| Parameter | Value |
+| --- | --- |
+| SoC | MediaTek MT6765 (8x ARM Cortex-A53, ARMv8.0) |
+| Interrupt controller | GICv3 @ `0x0c000000` (`CACTUS_GICR_PIDR2=0xffe8`, `SWEET_IPI_SGI=8`) |
+| Physical RAM | `0x40000000..0x100000000` (3 GiB) |
+| XNU contiguous RAM window (`mkadt.py --dandelion`) | `0x80000000..0xbfc00000` (`0x3fc00000` B / 1020 MiB — avoids `tee-log`, `atf-log`, `atf-ramdump` at `0xbfc00000..0xbfffffff` and `dramc-rk0` at `0xfffff000`) |
+| Framebuffer | `0x7ec50000..0x7fbfffff` (`720x1600`, 32 bpp, stride `2880`) |
+| Pstore (`ramoops`) | `0x47c90000` (`0xe0000` B) |
 
 ## Repository layout
 
 | Path | Purpose |
 | --- | --- |
-| [shim/](shim/) | Shim source, boot-image builder, USB logger, trace decoder, stage verifiers/tests |
-| [xnu/patches/](xnu/patches/) | Ordered XNU patch series, including Cactus-specific additions |
-| [xnu/README.md](xnu/README.md) | Cactus XNU configuration and build background |
-| [tools/](tools/) | ADT/payload/boot tooling, including inherited legacy utilities |
-| [NOTES.md](NOTES.md) | **Current** tested state and next engineering task |
-| [shim/TRACE-STAGE25.md](shim/TRACE-STAGE25.md) | Hardware-proven missing mapping and diagnostic protocol |
-| [docs/CACTUS-BRINGUP-HISTORY.md](docs/CACTUS-BRINGUP-HISTORY.md) | Historical Cactus experiments (including superseded plans) |
-| [BENESSE-CACTUS-PORT-PLAN.md](BENESSE-CACTUS-PORT-PLAN.md) | Reference MTK Benesse comparison |
+| [shim/](shim/) | Bare-metal EL2/EL1 shim (`board.h`, `build.sh`), Linux USB CDC-ACM receiver (`watch-usb-linux.py`), CLOG trace decoder (`decode-cactus-usb.py`), and host checks |
+| [tools/](tools/) | Android boot v1/v2 image packer (`mkbootv2.py`), ADT generator (`mkadt.py --dandelion`), payload packer (`mkpayload.py`), and QEMU helper (`qemu-sweet.py --dandelion`) |
+| [xnu/patches/](xnu/patches/) | Ordered XNU patch series: inherited `0001`–`0081`, Cactus `0082`–`0114`, and Dandelion `0115-dandelion-machine-config.patch` |
+| [.github/workflows/xnu.yml](.github/workflows/xnu.yml) | macOS (`macos-15-intel`) GitHub Actions workflow to build `xnu-8796` for `DANDELION`, `CACTUS`, or `SWEET` |
+| [xnu/README.md](xnu/README.md) | Inherited Cactus XNU configuration and build background |
+| [NOTES.md](NOTES.md) | Upstream Cactus Stage 79 engineering notes |
 
-Stage names and numeric image builds differ: **Stage 25** uses **build stage 30**.
+## Building XNU on GitHub Actions
 
-## Local build and debugging
-
-The tested host uses **Windows PowerShell + WSL Ubuntu**, Python 3, ARM64 cross-tools, and existing local Cactus boot/recovery packaging inputs. Compiled kernels, firmware dumps, device traces, and diagnostic boot images are **not stored in Git**.
-
-To rebuild the last tested Stage 25 diagnostic image from a similarly prepared WSL environment (adjust the checkout path):
-
-```powershell
-wsl.exe -d Ubuntu -- bash -lc 'cd "/mnt/f/ROM/patching/redmi 6a xnu/ios-cactus/shim" && ./build_trace_probe.sh 30'
-```
-
-The build requires locally generated assets in `shim/out/cactus/` and external board packaging inputs. A clean clone alone does **not** produce a flashable image.
-
-To decode a previously captured USB session:
-
-```powershell
-python shim/decode-cactus-usb.py "path/to/session.bin" --require-stage25 --show 90
-```
-
-Start the capture process **before** booting the device:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\shim\watch-cactus-usb.ps1 -Seconds 180
-```
-
-The diagnostic interface uses USB VID `1209`, PID `0001`. The COM port number is assigned by Windows.
-
-### Hardware testing
-
-Verify `fastboot getvar product` says `cactus` and confirm the boot-image hash. On this handset, `fastboot boot IMAGE` has previously booted the **installed** boot partition instead of the downloaded image. Proven tests use `fastboot flash boot IMAGE` and `fastboot reboot`. Existing rollback images are maintained by the device owner. From fastboot, `fastboot oem reboot-recovery` boots TWRP when accessible.
-
-The Stage 23–25 fault probes intentionally hold COM25 after an exception, sometimes requiring hardware buttons to re-enter fastboot.
-
-## XNU sources and lineage
-
-This project originated from an earlier `ios-sweet` codebase. Many inherited XNU patches and utility filenames retain `sweet` because they are still part of a numbered build sequence. Those names **do not establish Cactus hardware compatibility**. Cactus-specific additions begin at `0082-cactus-machine-config.patch`, followed by the 16K software VM page / 4K hardware page alignment fixes. See [xnu/README.md](xnu/README.md).
-
-The GitHub XNU workflow still defaults to the older machine configuration. **Pass `machine_config=CACTUS` explicitly** when triggering a kernel build:
+The workflow defaults to `SWEET`, so pass `machine_config=DANDELION` explicitly when dispatching a build:
 
 ```sh
-gh workflow run xnu.yml --ref main -f machine_config=CACTUS -f kernel_config=DEVELOPMENT
+gh workflow run xnu.yml --ref main -f machine_config=DANDELION -f kernel_config=DEVELOPMENT
 ```
 
-The shim's diagnostic stage builds and checks are performed **locally**.
+The workflow runs on `macos-15-intel`, builds `xnu-8796` (macOS 13.5 via `darwin-xnu-build`), verifies patches `0100`–`0115`, and compiles `libfirehose_kernel` with `-mcpu=cortex-a53 -mno-outline-atomics`.
 
-## Scope
+## Local shim build & Linux USB capture
 
-This is experimental kernel/platform research. The Redmi 6A has **no verified bootable iOS GUI, complete XNU startup, on-screen diagnostic console, or working iOS radio/storage stack**. Qualcomm, UFS, and Redmi Note 10 Pro claims from the ancestor project are not results for this device.
+### Prerequisites
+
+- Linux host with `aarch64-linux-gnu-gcc`, `aarch64-linux-gnu-objcopy`, Python 3, and `fastboot`
+- Stock Redmi 10A `boot.bin` placed at `../backup/boot.bin` (outside Git) so `shim/build.sh` can extract the base FDT automatically
+- udev rule granting non-root access to USB VID `1209`, PID `0001` (or membership in the `dialout` group)
+
+### Build the shim
+
+Diagnostic image (`shim/out/dandelion/shim-diag-boot.img`):
+
+```sh
+cd shim
+BOARD=dandelion ./build.sh
+```
+
+Stage 15 Early-4 USB capture probe:
+
+```sh
+cd shim
+BOARD=dandelion STAGE15=1 STAGE15_EARLY=4 TAG=stage15-early4 ./build.sh
+```
+
+Generate the Dandelion Apple Device Tree:
+
+```sh
+python3 tools/mkadt.py /tmp/dandelion.adt --dandelion
+```
+
+### Capture and decode USB logs on Linux
+
+Start the CDC-ACM receiver **before** rebooting the phone (listens for USB VID `1209`, PID `0001` on `/dev/ttyACM*`, asserts DTR/RTS, saves `session-*.bin`, and automatically decodes frames):
+
+```sh
+python3 shim/watch-usb-linux.py --seconds 120
+```
+
+To decode a saved capture manually:
+
+```sh
+python3 shim/decode-cactus-usb.py path/to/session.bin --show 90
+```
+
+## Hardware testing warnings
+
+- Verify `fastboot getvar product` reports `dandelion` (or `blossom` in recovery) and always keep a verified backup of your stock `boot` partition outside Git.
+- On Redmi 10A (`dandelion`), as on Redmi 6A (`cactus`), `fastboot boot IMAGE` boots the **installed** `boot` partition instead of the downloaded image. Proven hardware tests flash the boot partition directly (`fastboot flash boot IMAGE && fastboot reboot`) and restore stock `boot.bin` afterward.
+- Compiled kernels, firmware dumps, stock partition backups, device serials, and raw USB traces are **not** committed to Git.
+
+## Lineage & scope
+
+This repository is forked from [Cactarwin](https://github.com/austndoesui/Cactarwin) (`stage61-cactus-gicr-id-guard`), which itself descends from `ios-sweet`. Legacy `sweet` and `cactus` names remain in numbered patches and helper scripts to preserve build ordering and compatibility with upstream; they do not imply compatibility beyond what is tested above.
+
+This is experimental kernel/platform research. The Redmi 10A currently has **no bootable iOS GUI, complete XNU startup, on-screen diagnostic console, or working iOS radio/storage stack**.

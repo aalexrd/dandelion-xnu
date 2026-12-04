@@ -150,6 +150,7 @@ jobs:
                   '0118-dandelion-cs-16k-hash-pages.patch',
                   '0119-dandelion-end-pid1-bootstrap-shadow.patch',
                   '0120-dandelion-restore-networking-init.patch',
+                  '0121-dandelion-a53-mpidr-topology.patch',
               ])
           failures = []
           for name in required:

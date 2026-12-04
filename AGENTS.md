@@ -8,7 +8,7 @@ This fork (`aalexrd/dandelion-xnu`) now targets **dandelion**; the cactus guidan
 
 **Verified state (2026-12-04, on hardware):** banner kernel boots with `cpus=1 rd=md0` to "PID1 RUNNING – user syscall verified", CPU 1/1 initialised, root on the embedded ramdisk `md0`. Console banner, curved-screen margins and status bar (720x1600, stride 2944) display correctly.
 
-**Next blocker:** no persistent root filesystem. Patch `0117-dandelion-msdc-root-device.patch` adds a read-only eMMC (MSDC0 @ `0x11230000`) driver: `msdcprobe=1` dumps host registers + GPT without registering anything; `rd=msdcroot0` (partition chosen by `msdcroot=`, default `userdata`) roots on it. Register offsets come from Linux `mtk-sd`, not MT6765 docs; polled CMD17 PIO may fail if LK left the host in DMA/HS400. First probe boot printed nothing visible (see console rule below); the fix with on-screen output and a 20 s hold is commit `c5840cc`, awaiting a hardware result.
+**Next blocker:** no persistent root filesystem. Patch `0117-dandelion-msdc-root-device.patch` adds a read-only eMMC (MSDC0 @ `0x11230000`) driver: `msdcprobe=1` dumps host registers + GPT without registering anything; `rd=msdcroot0` (partition chosen by `msdcroot=`, default `userdata`) roots on it. Register offsets come from Linux `mtk-sd`, not MT6765 docs; polled CMD17 PIO may fail if LK left the host in DMA/HS400. **Probe PASS on hardware (commit `c5840cc`, `msdcprobe=1`):** polled CMD17 PIO reads work with the host state LK leaves. Registers: `CFG 0x2200199 PS 0x81ff0002 SDC_CFG 0x9020000 STS 0 INT 0 FIFOCS 0`. GPT parsed with 41 entries (sector units, 512 B): `boot_para` 0x40, `recovery` 0x840 (64 MiB), `boot` 0x2b9400 (64 MiB), `super` 0x2e8000 (4600 MiB), `vbmeta` 0xbe8000, `cache` 0xbec000 (432 MiB), `userdata` 0xcc4000 (53044 MiB). userdata is Android (ext4/f2fs, likely encrypted), so XNU cannot root on it as is. A root filesystem image has to be written to a partition first.
 
 **Console rules (learned on hardware):**
 - `kprintf` goes to serial only. Anything that must be seen on the phone must use `printf` (BSD) or `IOLog` (IOKit).
@@ -45,6 +45,6 @@ This fork (`aalexrd/dandelion-xnu`) now targets **dandelion**; the cactus guidan
 
 ## Current next task
 
-**Dandelion:** flash the `msdcprobe=1` kernel built from `c5840cc` and read the register dump and partition table off the screen. If the read works, try `rd=msdcroot0`; if it fails, use the register values to fix the driver's read path.
+**Dandelion:** eMMC read path verified. Next: choose a partition for an HFS root image (candidate: `cache`, 432 MiB, after confirming backups), flash the image there, and boot `rd=msdcroot0 msdcroot=<name>` (read-only root).
 
 Cactus (paused): Stage 26: fix actual XNU early page-table allocation for framebuffer `io_map()` using the observed Stage 25 VA/PA range; rebuild the XNU payload and diagnostic shim, retain COM25 first-exception telemetry, test that the previous `pmap_map_bd` panic is passed, then independently validate visible scanout.

@@ -203,7 +203,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
 index c3f7d12..f1a4b21 100644
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
-@@ -516,7 +516,7 @@
+@@ -516,8 +516,8 @@
  #if defined(SWEET)
  	/* Stage 0: white 64x32 band, no stack or page tables needed. */
  #if defined(CACTUS)
@@ -213,6 +213,7 @@ index c3f7d12..f1a4b21 100644
  	mov		x2, #32
 -	mov		x4, #2880
 +	mov		x4, #CACTUS_FB_STRIDE
+ #else
 diff --git a/pexpert/pexpert/arm64/DANDELION.h b/pexpert/pexpert/arm64/DANDELION.h
 new file mode 100644
 index 0000000..4e8c1a0

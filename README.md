@@ -41,7 +41,7 @@ Values confirmed from live device DTB and Stage 15 Early-4 hardware capture:
 
 ## Building XNU on GitHub Actions
 
-The workflow defaults to `SWEET`, so pass `machine_config=DANDELION` explicitly when dispatching a build:
+The workflow defaults to `DANDELION` (`DEVELOPMENT`), and also supports `CACTUS` and `SWEET`:
 
 ```sh
 gh workflow run xnu.yml --ref main -f machine_config=DANDELION -f kernel_config=DEVELOPMENT

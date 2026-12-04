@@ -148,12 +148,12 @@ index 0000000..f9270fe
 +			break;
 +		}
 +		if (mach_absolute_time() > deadline) {
-+			kprintf("DANDELION MSDC: CMD17 lba %llu: no response event (int 0x%x)\n", lba, st);
++			printf("DANDELION MSDC: CMD17 lba %llu: no response event (int 0x%x)\n", lba, st);
 +			return ETIMEDOUT;
 +		}
 +	}
 +	if (st & (INT_CMDTMO | INT_RSPCRCERR)) {
-+		kprintf("DANDELION MSDC: CMD17 lba %llu failed: int 0x%x\n", lba, st);
++		printf("DANDELION MSDC: CMD17 lba %llu failed: int 0x%x\n", lba, st);
 +		msdc_wr(MSDC_INT, st);
 +		return EIO;
 +	}
@@ -164,7 +164,7 @@ index 0000000..f9270fe
 +		for (;;) {
 +			st = msdc_rd(MSDC_INT);
 +			if (st & (INT_DATTMO | INT_DATCRCERR)) {
-+				kprintf("DANDELION MSDC: data error lba %llu: int 0x%x\n", lba, st);
++				printf("DANDELION MSDC: data error lba %llu: int 0x%x\n", lba, st);
 +				msdc_wr(MSDC_INT, st);
 +				return EIO;
 +			}
@@ -172,7 +172,7 @@ index 0000000..f9270fe
 +				break;
 +			}
 +			if (mach_absolute_time() > deadline) {
-+				kprintf("DANDELION MSDC: FIFO stall lba %llu (rxcnt %u of %u)\n", lba,
++				printf("DANDELION MSDC: FIFO stall lba %llu (rxcnt %u of %u)\n", lba,
 +				    FIFOCS_RXCNT(msdc_rd(MSDC_FIFOCS)), want);
 +				return ETIMEDOUT;
 +			}
@@ -208,7 +208,7 @@ index 0000000..f9270fe
 +	if (SecureDTLookupEntry(NULL, "/dandelion-msdc", &node) != kSuccess ||
 +	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
 +	    size < 2 * sizeof(uintptr_t)) {
-+		kprintf("DANDELION MSDC: no /dandelion-msdc node in the device tree\n");
++		printf("DANDELION MSDC: no /dandelion-msdc node in the device tree\n");
 +		return ENXIO;
 +	}
 +	dm.regs = ml_io_map(reg[0], reg[1]);
@@ -236,14 +236,14 @@ index 0000000..f9270fe
 +		return error;
 +	}
 +	if (memcmp(b, "EFI PART", 8) != 0) {
-+		kprintf("DANDELION MSDC: no GPT signature at LBA 1\n");
++		printf("DANDELION MSDC: no GPT signature at LBA 1\n");
 +		return ENXIO;
 +	}
 +	memcpy(&entry_lba, b + 72, 8);
 +	memcpy(&nent, b + 80, 4);
 +	memcpy(&esz, b + 84, 4);
 +	if (esz != 128 || nent == 0 || nent > 1024) {
-+		kprintf("DANDELION MSDC: unsupported GPT entries %u x %u\n", nent, esz);
++		printf("DANDELION MSDC: unsupported GPT entries %u x %u\n", nent, esz);
 +		return ENXIO;
 +	}
 +	for (uint32_t i = 0; i < nent; i++) {
@@ -275,7 +275,7 @@ index 0000000..f9270fe
 +			continue;
 +		}
 +		if (!want) {
-+			kprintf("DANDELION MSDC: GPT %2u %-16s first 0x%llx  %llu MiB\n", i, name,
++			printf("DANDELION MSDC: GPT %2u %-16s first 0x%llx  %llu MiB\n", i, name,
 +			    first, (last - first + 1) >> 11);
 +			shown++;
 +			continue;
@@ -287,10 +287,10 @@ index 0000000..f9270fe
 +		}
 +	}
 +	if (!want) {
-+		kprintf("DANDELION MSDC: %u partitions listed\n", shown);
++		printf("DANDELION MSDC: %u partitions listed\n", shown);
 +		return 0;
 +	}
-+	kprintf("DANDELION MSDC: no GPT partition named \"%s\"\n", want);
++	printf("DANDELION MSDC: no GPT partition named \"%s\"\n", want);
 +	return ENOENT;
 +}
 +
@@ -487,7 +487,7 @@ index 0000000..f9270fe
 +	devfs_make_node(dm.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "msdcroot0");
 +	devfs_make_node(makedev(dm.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rmsdcroot0");
 +	dm.ready = true;
-+	kprintf("DANDELION MSDC: \"%s\": first sector 0x%llx, %llu MiB, read-only\n",
++	printf("DANDELION MSDC: \"%s\": first sector 0x%llx, %llu MiB, read-only\n",
 +	    want, dm.first, dm.nsectors >> 11);
 +	return 0;
 +}
@@ -519,14 +519,14 @@ index 0000000..f9270fe
 +		fbcon_stage53_progress("MSDC probe: no ADT node");
 +		return;
 +	}
-+	kprintf("DANDELION MSDC: CFG 0x%x PS 0x%x SDC_CFG 0x%x STS 0x%x INT 0x%x FIFOCS 0x%x\n",
++	printf("DANDELION MSDC: CFG 0x%x PS 0x%x SDC_CFG 0x%x STS 0x%x INT 0x%x FIFOCS 0x%x\n",
 +	    msdc_rd(MSDC_CFG), msdc_rd(MSDC_PS), msdc_rd(SDC_CFG), msdc_rd(SDC_STS),
 +	    msdc_rd(MSDC_INT), msdc_rd(MSDC_FIFOCS));
 +	lck_mtx_lock(&dandelion_msdc_lock);
 +	int error = msdc_gpt(NULL);
 +	lck_mtx_unlock(&dandelion_msdc_lock);
 +	fbcon_stage53_progress(error ? "MSDC probe FAILED" : "MSDC probe GPT read OK");
-+	kprintf("DANDELION MSDC: probe result %d\n", error);
++	printf("DANDELION MSDC: probe result %d (holding 20 s)\n", error); delay(20 * 1000 * 1000);
 +}
 +#endif /* ARM64_BOARD_CONFIG_DANDELION */
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp

@@ -2,7 +2,7 @@
 """Build the minimal Apple Device Tree that the SWEET xnu needs to boot.
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
-address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--cactus]
+address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--cactus] [--dandelion]
 """
 import hashlib, os, struct, sys
 
@@ -46,6 +46,20 @@ CACTUS_FB_W, CACTUS_FB_H, CACTUS_FB_STRIDE = 720, 1440, 720 * 4
 CACTUS_TIMEBASE = 13000000
 CACTUS_VTIMER_INTID = 27
 
+# Redmi 10A (dandelion, MediaTek MT6765): 3GB at 0x40000000..0x100000000.
+# Live LK FDT (live_dandelion.dtb) confirms 1020 MiB contiguous free RAM at
+# 0x80000000..0xbfc00000 (above mblock-2-log_store 0x7ffc0000..0x80000000 and
+# below mblock-9-tee-log-reserved 0xbfc00000; note 0xc0000000..0xfffff000 is
+# another ~1024 MiB free window in the 3GB bank).
+DANDELION_PHYS_BASE = 0x80000000
+DANDELION_MEM_SIZE = 0x3fc00000
+DANDELION_GICD, DANDELION_GICD_SIZE = 0x0c000000, 0x40000
+DANDELION_GICR, DANDELION_GICR_SIZE = 0x0c100000, 0x200000
+DANDELION_FB, DANDELION_FB_SIZE = 0x7ec50000, 0xfb0000
+DANDELION_FB_W, DANDELION_FB_H, DANDELION_FB_STRIDE = 720, 1600, 720 * 4
+DANDELION_TIMEBASE = 13000000
+DANDELION_VTIMER_INTID = 27
+
 BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
 
 # The iOS userland is the iPhone X (iPhone10,3 / D22AP) IPSW. MobileGestalt
@@ -81,10 +95,19 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, cactus=False):
+def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py).
-    cactus=True: Redmi 6A (MT6765, 2GB, 720x1440) instead of sweet."""
-    if cactus:
+    cactus=True: Redmi 6A (MT6765, 2GB, 720x1440) instead of sweet.
+    dandelion=True: Redmi 10A (MT6765, 3GB, 720x1600) instead of sweet."""
+    if cactus and dandelion:
+        raise ValueError('--cactus and --dandelion are mutually exclusive')
+    mtk = cactus or dandelion
+    if dandelion:
+        phys_base, mem_size = DANDELION_PHYS_BASE, DANDELION_MEM_SIZE
+        gicd, gicd_size, gicr, gicr_size = DANDELION_GICD, DANDELION_GICD_SIZE, DANDELION_GICR, DANDELION_GICR_SIZE
+        timebase, vtimer = DANDELION_TIMEBASE, DANDELION_VTIMER_INTID
+        fb, fb_size, fb_w, fb_h, fb_stride = DANDELION_FB, DANDELION_FB_SIZE, DANDELION_FB_W, DANDELION_FB_H, DANDELION_FB_STRIDE
+    elif cactus:
         phys_base, mem_size = CACTUS_PHYS_BASE, CACTUS_MEM_SIZE
         gicd, gicd_size, gicr, gicr_size = CACTUS_GICD, CACTUS_GICD_SIZE, CACTUS_GICR, CACTUS_GICR_SIZE
         timebase, vtimer = CACTUS_TIMEBASE, CACTUS_VTIMER_INTID
@@ -100,6 +123,7 @@ def build(seed=None, qemu=False, highmem=False, cactus=False):
     seed = seed if seed is not None else os.urandom(64)
     phandle = iter(range(1, 1000))
     ph = lambda: ('AAPL,phandle', u32(next(phandle)))
+    fw_ver = 'dandelion-shim' if dandelion else ('cactus-shim' if cactus else 'sweet-shim')
 
     chosen = node('chosen', [
         ph(),
@@ -107,8 +131,8 @@ def build(seed=None, qemu=False, highmem=False, cactus=False):
         ('dram-size', u64(mem_size)),
         ('random-seed', seed),
         ('debug-enabled', u32(1)),
-        ('firmware-version', cstr('cactus-shim' if cactus else 'sweet-shim')),
-        ('system-firmware-version', cstr('cactus-shim' if cactus else 'sweet-shim')),
+        ('firmware-version', cstr(fw_ver)),
+        ('system-firmware-version', cstr(fw_ver)),
         # iBoot's SHA-384 of the boot manifest; /sbin/mount -P 1 exits unless
         # it exists (bind mounts /private/preboot/<hex>/usr/standalone/firmware,
         # tolerating a missing directory). Fixed stand-in value.
@@ -120,7 +144,7 @@ def build(seed=None, qemu=False, highmem=False, cactus=False):
         # from /chosen, the pixel size from IOMobileFramebuffer. Scale 0 makes
         # SpringBoard's FBSDisplayMode "infxinf@0x" invalid. 1080x2400 @3x =
         # 360x800 points (like iPhone X class devices).
-        ('display-scale', u32(2 if cactus else 3)),
+        ('display-scale', u32(2 if mtk else 3)),
         # XNU derives IOPlatformUUID (gethostuuid) from these on arm; without
         # them CFPreferences cannot use kCFPreferencesCurrentHost (no ByHost
         # files), so e.g. DataMigration never records LastSystemVersion and
@@ -150,24 +174,24 @@ def build(seed=None, qemu=False, highmem=False, cactus=False):
     # SWEET's topology is different; QEMU uses one CPU.
     cpu_nodes = []
     for core in range(1 if qemu else 8):
-        mpidr = ((core // 4) << 8 | (core % 4)) if cactus else (core << 8)
+        mpidr = ((core // 4) << 8 | (core % 4)) if mtk else (core << 8)
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
             ('device_type', cstr('cpu')),
-            ('compatible', cstr('arm,cortex-a53' if cactus else 'qcom,kryo470') + cstr('ARM,v8')),
+            ('compatible', cstr('arm,cortex-a53' if mtk else 'qcom,kryo470') + cstr('ARM,v8')),
             ('reg', u32(mpidr)),
             ('cpu-id', u32(core)),   # descriptive: XNU assigns IDs by DT order
-            ('cluster-id', u32(core // 4 if cactus else 0)),
+            ('cluster-id', u32(core // 4 if mtk else 0)),
             ('cluster-type', u32(0)),  # homogeneous CLUSTER_TYPE_SMP, not AMP
             ('die-cluster-id', u32(0)),
-            ('cluster-core-id', u32(core % 4 if cactus else core)),
+            ('cluster-core-id', u32(core % 4 if mtk else core)),
             ('l2-cache-id', u32(core)),  # distinct per-core L2 nodes in live FDT
             ('l3-cache-id', u32(0)),     # shared L3
             ('state', cstr('running' if core == 0 else 'stopped')),
             ('timebase-frequency', u32(timebase)),
-            ('clock-frequency', u32(2000000000 if cactus else (2304000000 if core >= 6 else 1804800000))),
+            ('clock-frequency', u32(2000000000 if mtk else (2304000000 if core >= 6 else 1804800000))),
             ('bus-frequency', u32(100000000)),
-            ('memory-frequency', u32(1600000000 if cactus else 1866000000)),
+            ('memory-frequency', u32(1600000000 if mtk else 1866000000)),
             ('peripheral-frequency', u32(timebase)),
             ('fixed-frequency', u32(timebase)),
         ]))
@@ -241,7 +265,7 @@ def build(seed=None, qemu=False, highmem=False, cactus=False):
     # Identity of the iPhone X whose userland runs here: compatible[0] is
     # hw.model/hw.target (D22AP), model is hw.machine/hw.product
     # (iPhone10,3). 'xiaomi,sweet' stays for SweetPlatformExpert matching.
-    soc = (cstr('mediatek,MT6765') + cstr('mediatek,mt6765')) if cactus else cstr('qcom,sm7150')
+    soc = (cstr('mediatek,MT6765') + cstr('mediatek,mt6765')) if mtk else cstr('qcom,sm7150')
     return node('device-tree', [
         ph(),
         ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,sweet') + soc + cstr('AppleARM')),
@@ -251,11 +275,12 @@ def build(seed=None, qemu=False, highmem=False, cactus=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if (qemu or cactus) else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if (qemu or mtk) else [ufs]))
 
 
 if __name__ == '__main__':
-    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, cactus='--cactus' in sys.argv)
+    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv,
+                 cactus='--cactus' in sys.argv, dandelion='--dandelion' in sys.argv)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

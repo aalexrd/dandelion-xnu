@@ -32,8 +32,8 @@ STAGE15_DIAG="${STAGE15_DIAG:-0}"
 STAGE15_EARLY="${STAGE15_EARLY:-0}"
 PAYLOAD="${1:-}"
 
-if [ "$STAGE15" = 1 ] && [ "$BOARD" != cactus ]; then
-    echo "Stage 15 is cactus-only" >&2; exit 1
+if [ "$STAGE15" = 1 ] && [ "$BOARD" != cactus ] && [ "$BOARD" != dandelion ]; then
+    echo "Stage 15 is cactus/dandelion-only" >&2; exit 1
 fi
 if [ "$STAGE15_DIAG" = 1 ] && [ "$STAGE15" != 1 ]; then
     echo "STAGE15_DIAG requires STAGE15=1" >&2; exit 1
@@ -42,11 +42,11 @@ case "$STAGE15_EARLY" in
     0|1|2|3|4) ;;
     *) echo "STAGE15_EARLY must be 0..4" >&2; exit 1 ;;
 esac
-if [ "$STAGE15_EARLY" != 0 ] && { [ "$BOARD" != cactus ] || [ "$STAGE15" != 1 ]; }; then
-    echo "STAGE15_EARLY requires BOARD=cactus STAGE15=1" >&2; exit 1
+if [ "$STAGE15_EARLY" != 0 ] && { { [ "$BOARD" != cactus ] && [ "$BOARD" != dandelion ]; } || [ "$STAGE15" != 1 ]; }; then
+    echo "STAGE15_EARLY requires BOARD=cactus|dandelion STAGE15=1" >&2; exit 1
 fi
 
-if [ "$BOARD" = cactus ] && [ "$TRACE_PMSG" = 1 ] && [ "$EARLY_PSTORE" != 0 ]; then
+if { [ "$BOARD" = cactus ] || [ "$BOARD" = dandelion ]; } && [ "$TRACE_PMSG" = 1 ] && [ "$EARLY_PSTORE" != 0 ]; then
 	echo "error: EARLY_PSTORE writes the recovery ramoops console region; use EARLY_PSTORE=0 with TRACE_PMSG=1" >&2
 	exit 1
 fi
@@ -64,6 +64,19 @@ if [ "$BOARD" = cactus ]; then
 	KERNEL_OFFSET=0x00008000
 	RAMDISK_OFFSET=0x11A88000
 	SECOND_OFFSET=0x000E8000
+	TAGS_OFFSET=0x07808000
+	DTB_OFFSET=0x07808000
+	PAGESIZE=2048
+	UFS=0
+elif [ "$BOARD" = dandelion ]; then
+	CFLAGS="-O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -fno-omit-frame-pointer -Wall -Wextra -DBOARD_DANDELION -DBOARD_CACTUS -DCACTUS_DEBUG=1"
+	DTB="${DTB:-}"
+	DTBO=""
+	MBOOTIMG="${MBOOTIMG:-python3 ../tools/mkbootv2.py}"
+	BASE=0x40078000
+	KERNEL_OFFSET=0x00008000
+	RAMDISK_OFFSET=0x11A88000
+	SECOND_OFFSET=0x00000000
 	TAGS_OFFSET=0x07808000
 	DTB_OFFSET=0x07808000
 	PAGESIZE=2048
@@ -110,6 +123,11 @@ fi
 OUTDIR="out/$BOARD"
 mkdir -p "$OUTDIR"
 
+if [ "$BOARD" = dandelion ] && [ -z "$DTB" ] && [ -f "../../backup/boot.bin" ]; then
+	python3 ../tools/unpack_bootv2.py ../../backup/boot.bin "$OUTDIR/stock_unpacked" >/dev/null
+	DTB="$OUTDIR/stock_unpacked/dtb"
+fi
+
 [ -f "$DTB" ] || { echo "error: DTB not found: $DTB" >&2; exit 1; }
 if [ -n "$DTBO" ]; then
 	[ -f "$DTBO" ] || { echo "error: DTBO not found: $DTBO" >&2; exit 1; }
@@ -117,7 +135,7 @@ fi
 
 OBJS=()
 SOURCES=(start.S shim.c console.c debug.c pmsg_trace.c watchdog.c bootmode.c mmu.c fdt.c loader.c)
-if [ "$BOARD" = cactus ]; then
+if [ "$BOARD" = cactus ] || [ "$BOARD" = dandelion ]; then
     # Runtime memory admission is mandatory even when STAGE15=0.
     SOURCES+=(fdt_ranges.c payload_layout.c)
 fi
@@ -155,9 +173,15 @@ hex=$($NM "$OUTDIR/shim.elf" | awk '$3=="_end"{print $1}')
 size=$((16#$hex))
 truncate -s "$size" "$OUTDIR/Image"
 
-# Match the stock kernel: gzip Image + appended base DTB.
+# Match the stock kernel: dandelion places base DTB in boot v2 --dtb slot;
+# cactus/sweet append base DTB to Image.gz.
 gzip -9 -c "$OUTDIR/Image" > "$OUTDIR/Image.gz"
-cat "$OUTDIR/Image.gz" "$DTB" > "$OUTDIR/Image.gz-dtb"
+if [ "$BOARD" = dandelion ] && [ "$MODE" != recovery ]; then
+	KERNEL_IMG="$OUTDIR/Image.gz"
+else
+	cat "$OUTDIR/Image.gz" "$DTB" > "$OUTDIR/Image.gz-dtb"
+	KERNEL_IMG="$OUTDIR/Image.gz-dtb"
+fi
 
 if [ -n "$PAYLOAD" ]; then
 	[ -f "$PAYLOAD" ] || { echo "error: payload not found: $PAYLOAD" >&2; exit 1; }
@@ -171,7 +195,7 @@ fi
 CMDLINE="bootopt=64S3,32N2,64N2 androidboot.selinux=permissive buildvariant=user"
 if [ "$MODE" = recovery ]; then
 	OUT="$OUTDIR/shim-$TAG-recovery.img"
-	$MBOOTIMG --header_version 1 --kernel "$OUTDIR/Image.gz-dtb" \
+	$MBOOTIMG --header_version 1 --kernel "$KERNEL_IMG" \
 		--ramdisk "$OUTDIR/ramdisk.bin" \
 		--base "$BASE" --kernel_offset "$KERNEL_OFFSET" \
 		--ramdisk_offset "$RAMDISK_OFFSET" --second_offset "$SECOND_OFFSET" \
@@ -179,8 +203,16 @@ if [ "$MODE" = recovery ]; then
 		--os_version 11.0.0 --cmdline "$CMDLINE" -o "$OUT"
 else
 	OUT="$OUTDIR/shim-$TAG-boot.img"
-	if [ -n "$DTBO" ]; then
-		$MBOOTIMG --header_version 2 --kernel "$OUTDIR/Image.gz-dtb" \
+	if [ "$BOARD" = dandelion ]; then
+		$MBOOTIMG --header_version 2 --kernel "$KERNEL_IMG" \
+			--ramdisk "$OUTDIR/ramdisk.bin" --dtb "$DTB" \
+			--base "$BASE" --kernel_offset "$KERNEL_OFFSET" \
+			--ramdisk_offset "$RAMDISK_OFFSET" --second_offset "$SECOND_OFFSET" \
+			--tags_offset "$TAGS_OFFSET" --dtb_offset "$DTB_OFFSET" \
+			--pagesize "$PAGESIZE" --os_version 11.0.0 \
+			--cmdline "$CMDLINE" -o "$OUT"
+	elif [ -n "$DTBO" ]; then
+		$MBOOTIMG --header_version 2 --kernel "$KERNEL_IMG" \
 			--ramdisk "$OUTDIR/ramdisk.bin" --dtb "$DTBO" \
 			--base "$BASE" --kernel_offset "$KERNEL_OFFSET" \
 			--ramdisk_offset "$RAMDISK_OFFSET" --second_offset "$SECOND_OFFSET" \
@@ -188,7 +220,7 @@ else
 			--pagesize "$PAGESIZE" --os_version 11.0.0 \
 			--cmdline "$CMDLINE" -o "$OUT"
 	else
-		$MBOOTIMG --header_version 1 --kernel "$OUTDIR/Image.gz-dtb" \
+		$MBOOTIMG --header_version 1 --kernel "$KERNEL_IMG" \
 			--ramdisk "$OUTDIR/ramdisk.bin" \
 			--base "$BASE" --kernel_offset "$KERNEL_OFFSET" \
 			--ramdisk_offset "$RAMDISK_OFFSET" --second_offset "$SECOND_OFFSET" \
@@ -200,13 +232,14 @@ fi
 # Host render of the console layout (sanity check only).
 HOSTDEF=""
 [ "$BOARD" = cactus ] && HOSTDEF="-DBOARD_CACTUS"
+[ "$BOARD" = dandelion ] && HOSTDEF="-DBOARD_DANDELION -DBOARD_CACTUS"
 gcc -O1 -Wall $HOSTDEF -o "$OUTDIR/host_test" console.c host_test.c
 (cd "$OUTDIR" && ./host_test >/dev/null)
 
-ls -l "$OUTDIR/Image" "$OUTDIR/Image.gz-dtb" "$OUTDIR/ramdisk.bin" "$OUT"
+ls -l "$OUTDIR/Image" "$KERNEL_IMG" "$OUTDIR/ramdisk.bin" "$OUT"
 if command -v sha256sum >/dev/null; then
 	sha256sum "$OUT"
 fi
-if [ "$BOARD" = cactus ]; then
+if [ "$BOARD" = cactus ] || [ "$BOARD" = dandelion ]; then
 	python3 ./check_image.py "$OUT"
 fi

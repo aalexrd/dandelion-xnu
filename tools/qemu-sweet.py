@@ -25,6 +25,7 @@ import argparse, json, os, re, socket, struct, subprocess, sys, time, zlib
 FB_BASE, FB_W, FB_H = 0x9c000000, 1080, 2400
 FB_STRIDE = FB_W * 4
 CACTUS_FB_BASE, CACTUS_FB_W, CACTUS_FB_H = 0x5e605000, 720, 1440
+DANDELION_FB_BASE, DANDELION_FB_W, DANDELION_FB_H = 0x7ec50000, 720, 1600
 PAGE = 0x4000
 STUB_PA = 0x40200000	# above the dtb QEMU places at RAM base
 BOOT_LINE_LENGTH = 608
@@ -154,13 +155,20 @@ def main():
     ap.add_argument('--gdb', action='store_true', help='start halted, gdb stub on :1234, no timeout')
     ap.add_argument('--hmp', action='append', default=[], help='extra monitor command run after stop (repeatable), e.g. "x /8gx 0xfffffe..."')
     ap.add_argument('--stack', action='store_true', help='dump 256 qwords at SP after stop')
-    ap.add_argument('--cpu', default=None)	# default: cortex-a76 (sweet) or cortex-a53 (--cactus)
-    ap.add_argument('--cactus', action='store_true', help='Redmi 6A: 720x1440 framebuffer and cortex-a53 defaults')
+    ap.add_argument('--cpu', default=None)	# default: cortex-a76 (sweet) or cortex-a53 (--cactus/--dandelion)
+    board_grp = ap.add_mutually_exclusive_group()
+    board_grp.add_argument('--cactus', action='store_true', help='Redmi 6A: 720x1440 framebuffer and cortex-a53 defaults')
+    board_grp.add_argument('--dandelion', action='store_true', help='Redmi 10A: 720x1600 framebuffer and cortex-a53 defaults')
     ap.add_argument('--kernel', help='matching unstripped kernel, for exact framebuffer text decoding (uses llvm-nm)')
     ap.add_argument('--fail-on-panic', action='store_true', help='exit 2 for a visible panic, 3 for incomplete/blank decoding; requires --kernel')
     a = ap.parse_args()
     global FB_BASE, FB_W, FB_H, FB_STRIDE
-    if a.cactus:
+    if a.dandelion:
+        FB_BASE, FB_W, FB_H = DANDELION_FB_BASE, DANDELION_FB_W, DANDELION_FB_H
+        FB_STRIDE = FB_W * 4
+        if a.cpu is None:
+            a.cpu = 'cortex-a53'
+    elif a.cactus:
         FB_BASE, FB_W, FB_H = CACTUS_FB_BASE, CACTUS_FB_W, CACTUS_FB_H
         FB_STRIDE = FB_W * 4
         if a.cpu is None:

@@ -70,7 +70,7 @@ jobs:
 
           path = Path('dxb/build.sh')
           old = 'ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"'
-          if os.environ['MACHINE_CONFIG'] == 'CACTUS':
+          if os.environ['MACHINE_CONFIG'] in ('CACTUS', 'DANDELION'):
               new = ('ARCHS="arm64" VALID_ARCHS="arm64" '
                      "OTHER_CFLAGS='$(inherited) -mcpu=cortex-a53 -mno-outline-atomics'")
           else:
@@ -117,14 +117,15 @@ jobs:
         run: |
           set -o pipefail
           bash build.sh 2>&1 | tee ../cactus-build.log
-          if [ "$MACHINE_CONFIG" = CACTUS ]; then
+          if [ "$MACHINE_CONFIG" = CACTUS ] || [ "$MACHINE_CONFIG" = DANDELION ]; then
             python3 - <<'PY'
           from pathlib import Path
+          import os
           import re
 
           output = Path('../cactus-build.log').read_text(errors='replace')
           output = re.sub(r'\x1b\[[0-9;]*m', '', output)
-          required = (
+          required = [
               '0100-cactus-pid1-status-stage65.patch',
               '0101-cactus-pid1-top-banner-stage66.patch',
               '0102-cactus-visible-bar-vfs-stage67.patch',
@@ -140,7 +141,9 @@ jobs:
               '0112-cactus-pid1-wired-exec-stage77.patch',
               '0113-cactus-pid1-header-trace-stage78.patch',
               '0114-cactus-mockfs-vnode-read-stage79.patch',
-          )
+          ]
+          if os.environ.get('MACHINE_CONFIG') == 'DANDELION':
+              required.append('0115-dandelion-machine-config.patch')
           failures = []
           for name in required:
               skipped = re.search(r'Skipping patch\s+[^\n]*' + re.escape(name), output)

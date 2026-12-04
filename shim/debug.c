@@ -58,7 +58,9 @@ static void dbg_clean(uintptr_t addr, uint32_t len)
 
 static volatile struct dbg_header *hdr(void)
 {
-	return (volatile struct dbg_header *)DBG_BASE;
+	uintptr_t base = DBG_BASE;
+	__asm__("" : "+r"(base));
+	return (volatile struct dbg_header *)base;
 }
 #endif
 

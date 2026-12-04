@@ -57,7 +57,11 @@ void pmsg_trace_mark(const char *event, uint64_t a, uint64_t b, uint64_t c)
     char line[128];
     unsigned len = 0;
 
+#if defined(BOARD_DANDELION)
+    append_text(line, &len, "DANDELION/SHIM ", 15);
+#else
     append_text(line, &len, "CACTUS/SHIM ", 12);
+#endif
     append_text(line, &len, event, 31);
     append_text(line, &len, " a=", 3);
     append_hex(line, &len, a);

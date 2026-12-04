@@ -8,7 +8,41 @@
  * generic loader/debug code stays identical.
  */
 
-#if defined(BOARD_CACTUS)
+#if defined(BOARD_DANDELION)
+
+#define BOARD_NAME		"dandelion"
+
+/* Redmi 10A / MT6765: LK framebuffer 0x7ec50000..0x7fbfffff, 720x1600 32bpp. */
+#define FB_BASE			0x7ec50000UL
+#define FB_PHYS			FB_BASE
+#define FB_W			720
+#define FB_H			1600
+#define FB_STRIDE		(FB_W * 4)	/* a8r8g8b8 */
+
+/* 720x1600 at 2x gives 45 columns and 49 rows. */
+#define CON_SCALE		2
+#define CON_MARGIN		12
+
+/* MT6765 GICv3. */
+#define GICD_BASE		0x0c000000UL
+#define GICR_BASE		0x0c100000UL
+#define GICR_SIZE		0x200000UL
+#define GICR_PE_SIZE		0x20000UL
+#define VTIMER_INTID		27
+#define PTIMER_INTID		26
+#define SGI_INTID		1
+
+/* No UFS on dandelion; storage is MSDC/eMMC. */
+#define BOARD_HAS_UFS		0
+/* Cortex-A53 supports 4K/64K granules, not 16K. */
+#define BOARD_MMU_16K		0
+/* DANDELION has the MT6765 top RGU and a pstore reserved region. */
+#define BOARD_HAS_WDT		1
+#define BOARD_HAS_DBG		1
+#define WDT_BASE		0x10007000UL
+#define PWRAP_BASE		0x1000D000UL
+
+#elif defined(BOARD_CACTUS)
 
 #define BOARD_NAME		"cactus"
 

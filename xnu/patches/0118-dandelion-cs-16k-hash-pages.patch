@@ -1,0 +1,47 @@
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -371,7 +371,16 @@
+ 	if (ntohl(cd->magic) != CSMAGIC_CODEDIRECTORY) {
+ 		return EBADEXEC;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	/*
++	 * DANDELION: Cortex-A53 has no 16 KiB granule, so this kernel runs with
++	 * 4 KiB pages, but the iOS dyld shared cache is signed with 16 KiB hash
++	 * pages. Accept them; cs_validate_hash() trusts such pages (see there).
++	 */
++	if ((cd->pageSize != PAGE_SHIFT_4K) && (cd->pageSize != PAGE_SHIFT) && (cd->pageSize != 14)) {
++#else
+ 	if ((cd->pageSize != PAGE_SHIFT_4K) && (cd->pageSize != PAGE_SHIFT)) {
++#endif
+ 		printf("disallowing unsupported code signature page shift: %u\n", cd->pageSize);
+ 		return EBADEXEC;
+ 	}
+@@ -5726,6 +5735,26 @@
+ 			if (hashtype->cs_digest_size > sizeof(actual_hash)) {
+ 				panic("hash size too large");
+ 			}
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++			if (blob->csb_hash_pageshift > PAGE_SHIFT) {
++				/*
++				 * 16 KiB hash page on a 4 KiB-page kernel: the hash
++				 * covers bytes beyond this page that are not mapped
++				 * here. Trust the page (bring-up only) and move on
++				 * to the end of the hash page.
++				 */
++				static bool dandelion_cs_bigpage_logged;
++				if (!dandelion_cs_bigpage_logged) {
++					dandelion_cs_bigpage_logged = true;
++					printf("DANDELION CS: trusting %u-byte hash pages on a %u-byte page kernel\n",
++					    1U << blob->csb_hash_pageshift, (unsigned)PAGE_SIZE);
++				}
++				*bytes_processed = (vm_size_t)((1U << blob->csb_hash_pageshift) -
++				    (offset & ((1U << blob->csb_hash_pageshift) - 1)));
++				*tainted = 0;
++				return TRUE;
++			}
++#endif
+ 			if (offset & ((1U << blob->csb_hash_pageshift) - 1)) {
+ 				panic("offset not aligned to cshash boundary");
+ 			}

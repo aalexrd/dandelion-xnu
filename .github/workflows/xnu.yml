@@ -147,6 +147,7 @@ jobs:
                   '0115-dandelion-machine-config.patch',
                   '0116-dandelion-console-banner.patch',
                   '0117-dandelion-msdc-root-device.patch',
+                  '0118-dandelion-cs-16k-hash-pages.patch',
               ])
           failures = []
           for name in required:

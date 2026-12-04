@@ -353,7 +353,7 @@ index e9a8d40..6d4e21a 100644
 +
 +#define MAX_L2_CLINE                   6
 +#define MAX_CPUS                       8
-+#define MAX_CPU_CLUSTERS               1
++#define MAX_CPU_CLUSTERS               2 /* MT6765: 0x000-0x003, 0x100-0x103 */
 +
 +#define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
 +

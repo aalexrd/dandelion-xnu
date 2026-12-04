@@ -211,7 +211,8 @@ index c3f7d12..f1a4b21 100644
 +	MOV64	x0, (CACTUS_FB_BASE + (CACTUS_FB_HEIGHT - 32) * CACTUS_FB_STRIDE)
  	mov		w1, #-1
  	mov		x2, #32
- 	mov		x4, #2880
+-	mov		x4, #2880
++	mov		x4, #CACTUS_FB_STRIDE
 diff --git a/pexpert/pexpert/arm64/DANDELION.h b/pexpert/pexpert/arm64/DANDELION.h
 new file mode 100644
 index 0000000..4e8c1a0
@@ -251,7 +252,7 @@ index 0000000..4e8c1a0
 +#define CACTUS_FB_ALIAS_OFFSET    (CACTUS_FB_BASE - CACTUS_FB_ALIAS_PA)
 +#define CACTUS_FB_WIDTH           720
 +#define CACTUS_FB_HEIGHT          1600
-+#define CACTUS_FB_STRIDE          2880
++#define CACTUS_FB_STRIDE          2944
 +/* The board support code is shared with SWEET; SWEET enables the generic
 + * open-source arm64 platform, framebuffer console and driver paths. */
 +#define SWEET                     1

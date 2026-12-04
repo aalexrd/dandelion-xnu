@@ -1,0 +1,125 @@
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -723,6 +723,14 @@
+ #endif
+ #define FBCON_FG        0xffffffffu
+ #define FBCON_BG        0xff000000u
++#if defined(DANDELION)
++/* Boot-console safe inset for rounded corners/notch; does not affect IOMobileFramebuffer. */
++#define FBCON_MARGIN_X  24u
++#define FBCON_MARGIN_Y  48u
++#else
++#define FBCON_MARGIN_X  0u
++#define FBCON_MARGIN_Y  0u
++#endif
+ 
+ static volatile uint32_t *fbcon_base;
+ static uint32_t fbcon_width, fbcon_height, fbcon_stride;
+@@ -743,7 +751,8 @@
+ static void
+ fbcon_clear_row(uint32_t row)
+ {
+-	for (uint32_t y = row * 16 * FBCON_SCALE; y < (row + 1) * 16 * FBCON_SCALE; y++) {
++	for (uint32_t y = FBCON_MARGIN_Y + row * 16 * FBCON_SCALE;
++	     y < FBCON_MARGIN_Y + (row + 1) * 16 * FBCON_SCALE && y < fbcon_height; y++) {
+ 		volatile uint32_t *line = fbcon_base + y * (fbcon_stride / 4);
+ 		for (uint32_t x = 0; x < fbcon_width; x++) {
+ 			line[x] = FBCON_BG;
+@@ -771,21 +780,31 @@
+ static void
+ fbcon_init(void)
+ {
+-	fbcon_cols = fbcon_width / (8 * FBCON_SCALE);
+-	fbcon_rows = fbcon_height / (16 * FBCON_SCALE);
++	fbcon_cols = (fbcon_width > 2u * FBCON_MARGIN_X ? fbcon_width - 2u * FBCON_MARGIN_X : fbcon_width) / (8 * FBCON_SCALE);
++	fbcon_rows = (fbcon_height > 2u * FBCON_MARGIN_Y ? fbcon_height - 2u * FBCON_MARGIN_Y : fbcon_height) / (16 * FBCON_SCALE);
+ 	fbcon_col = fbcon_row = 0;
+ 	fbcon_log_first_row = 0;
+-	for (uint32_t r = 0; r < fbcon_rows; r++) {
+-		fbcon_clear_row(r);
++	for (uint32_t y = 0; y < fbcon_height; y++) {
++		volatile uint32_t *line = fbcon_base + y * (fbcon_stride / 4);
++		for (uint32_t x = 0; x < fbcon_width; x++) {
++			line[x] = FBCON_BG;
++		}
+ 	}
+ #if defined(CACTUS)
+ 	/* The reserved PID1 row now occupies the topmost visible scanline. */
+ 	if (fbcon_rows > FBCON_HEADER_ROWS + 4) {
+ 		fbcon_row = 1; /* Keep the colored strip above Cactarwin banner. */
++#if defined(DANDELION)
++		fbcon_literal("=== [ aalexrd / Dandelion-XNU ] ===\n");
++		fbcon_literal("PROJECT  aalexrd/dandelion-xnu\n");
++		fbcon_literal("DEVICE   Xiaomi Redmi 10A (dandelion)\n");
++		fbcon_literal("DISPLAY  720x1600 OVL0 (stride 2944)\n");
++#else
+ 		fbcon_literal("=== [ Cactarwin / Cactus-XNU ] ===\n");
+ 		fbcon_literal("PROJECT  Cactarwin (cactus-xnu)\n");
+ 		fbcon_literal("DEVICE   Xiaomi Redmi 6A (cactus)\n");
+ 		fbcon_literal("DISPLAY  720x1440 framebuffer\n");
++#endif
+ 		fbcon_literal("--------------------------------\n");
+ 		fbcon_literal("STATUS   Native XNU startup\n");
+ 		fbcon_literal("--------------------------------\n");
+@@ -819,7 +839,7 @@
+ 		fbcon_newline();
+ 	}
+ 	const unsigned char *glyph = iso_font + c * 16;
+-	uint32_t x0 = fbcon_col * 8 * FBCON_SCALE, y0 = fbcon_row * 16 * FBCON_SCALE;
++	uint32_t x0 = FBCON_MARGIN_X + fbcon_col * 8 * FBCON_SCALE, y0 = FBCON_MARGIN_Y + fbcon_row * 16 * FBCON_SCALE;
+ 	for (uint32_t gy = 0; gy < 16; gy++) {
+ 		for (uint32_t sy = 0; sy < FBCON_SCALE; sy++) {
+ 			volatile uint32_t *line = fbcon_base + (y0 + gy * FBCON_SCALE + sy) * (fbcon_stride / 4) + x0;
+@@ -846,8 +866,8 @@
+ 	if (fbcon_base == NULL || fbcon_log_first_row != FBCON_HEADER_ROWS ||
+ 	    fbcon_rows == 0) {
+ 		return;
+ 	}
+-	const uint32_t y0 = 5u * 16u * FBCON_SCALE; /* Same scanout block as visible header. */
++	const uint32_t y0 = FBCON_MARGIN_Y + 5u * 16u * FBCON_SCALE; /* Same scanout block as visible header. */
+ 	const uint32_t color = cactus_pid1_bar_state == 2u ?
+ 	    0xff168c43u : 0xffb36a15u;
+ 	for (uint32_t y = y0; y < y0 + 16u * FBCON_SCALE && y < fbcon_height; ++y) {
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -106,10 +106,17 @@
+ static void
+ cactus_stage52_banner(void)
+ {
++#if defined(DANDELION)
++    sweet_early_string("\n=== [ aalexrd / Dandelion-XNU ] ===\n");
++    sweet_early_string("PROJECT  aalexrd/dandelion-xnu\n");
++    sweet_early_string("DEVICE   Xiaomi Redmi 10A (dandelion)\n");
++    sweet_early_string("DISPLAY  OVL0 L0 720x1600 (stride 2944)\n");
++#else
+     sweet_early_string("\n=== [ Cactarwin / Cactus-XNU ] ===\n");
+     sweet_early_string("PROJECT  Cactarwin (cactus-xnu)\n");
+     sweet_early_string("DEVICE   Xiaomi Redmi 6A (cactus)\n");
+     sweet_early_string("DISPLAY  LK layer1 720x1440\n");
++#endif
+     sweet_early_string("STATUS   Native XNU startup\n");
+     sweet_early_string("LOADER   XNU Mach-O accepted\n");
+     sweet_early_string("--------------------------------\n");
+@@ -140,7 +147,9 @@
+ 	}
+ #endif
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-#if defined(CACTUS)
++#if defined(DANDELION)
++	sweet_early_string("DANDELION-XNU ");
++#elif defined(CACTUS)
+ 	sweet_early_string("CACTUS-XNU-STAGE52 ");
+ #else
+ 	sweet_early_string("SWEET EARLY ");
+@@ -163,6 +172,8 @@
+ 	}
+ 	early_panicking = 1;
+-#if defined(CACTUS)
++#if defined(DANDELION)
++	sweet_early_string("\nDANDELION-XNU PANIC: ");
++#elif defined(CACTUS)
+ 	sweet_early_string("\nCACTUS-XNU-STAGE52 PANIC: ");
+ #else
+ 	sweet_early_string("\nSWEET EARLY PANIC: ");

@@ -143,7 +143,10 @@ jobs:
               '0114-cactus-mockfs-vnode-read-stage79.patch',
           ]
           if os.environ.get('MACHINE_CONFIG') == 'DANDELION':
-              required.append('0115-dandelion-machine-config.patch')
+              required.extend([
+                  '0115-dandelion-machine-config.patch',
+                  '0116-dandelion-console-banner.patch',
+              ])
           failures = []
           for name in required:
               skipped = re.search(r'Skipping patch\s+[^\n]*' + re.escape(name), output)

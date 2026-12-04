@@ -1,0 +1,61 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -905,7 +905,7 @@
+ #if defined(CACTUS)
+ 	fbcon_stage53_progress("ST69 skywalk init enter");
+ #endif
+-#if defined(CACTUS)
++#if defined(CACTUS) && !defined(ARM64_BOARD_CONFIG_DANDELION)
+ 	/* Minimal root/PID1 diagnostic profile: Skywalk nexus and packet channels
+ 	 * have no users yet. Preserve compiled implementation for normal builds. */
+ 	fbcon_stage53_progress("ST70 Skywalk deferred");
+@@ -917,7 +917,7 @@
+ #endif
+ 
+ #endif /* SKYWALK */
+-#if NETWORKING && !defined(CACTUS)
++#if NETWORKING && (!defined(CACTUS) || defined(ARM64_BOARD_CONFIG_DANDELION))
+ #if NECP
+ 	/* Initialize Network Extension Control Policies */
+ #if defined(CACTUS)
+@@ -995,21 +995,21 @@
+ 	 */
+ #include <loop.h>
+ #if NLOOP > 0
+-#if !defined(CACTUS)
++#if (!defined(CACTUS) || defined(ARM64_BOARD_CONFIG_DANDELION))
+ 	bsd_init_kprintf("calling loopattach\n");
+ 	loopattach();                   /* XXX */
+ #endif
+ #endif
+ #if NGIF
+ 	/* Initialize gif interface (after lo0) */
+-#if !defined(CACTUS)
++#if (!defined(CACTUS) || defined(ARM64_BOARD_CONFIG_DANDELION))
+ 	gif_init();
+ #endif
+ #endif
+ 
+ #if PFLOG
+ 	/* Initialize packet filter log interface */
+-#if !defined(CACTUS)
++#if (!defined(CACTUS) || defined(ARM64_BOARD_CONFIG_DANDELION))
+ 	pfloginit();
+ #endif
+ #endif /* PFLOG */
+@@ -1017,12 +1017,12 @@
+ #if NETHER > 0
+ 	/* Register the built-in dlil ethernet interface family */
+ 	bsd_init_kprintf("calling ether_family_init\n");
+-#if !defined(CACTUS)
++#if (!defined(CACTUS) || defined(ARM64_BOARD_CONFIG_DANDELION))
+ 	ether_family_init();
+ #endif
+ #endif /* ETHER */
+ 
+-#if NETWORKING && !defined(CACTUS)
++#if NETWORKING && (!defined(CACTUS) || defined(ARM64_BOARD_CONFIG_DANDELION))
+ #if CONTENT_FILTER
+ 	cfil_init();
+ #endif

@@ -23,6 +23,12 @@ This fork (`aalexrd/dandelion-xnu`) now targets **dandelion**; the cactus guidan
 5. `cd shim && BOARD=dandelion STAGE15=1 TAG=<name> ./build.sh out/dandelion/payload.bin`
 6. Check that `fastboot getvar product` reports `dandelion`, then `fastboot flash boot shim/out/dandelion/shim-<name>-boot.img` and `fastboot reboot`. The "Failed to fetch … super partition" warning is harmless. The user reports results as photos of the screen.
 
+**Root filesystem images (eMMC root):**
+- No ramdisk: build the payload without `--ramdisk` and boot with `rd=msdcroot0 msdcroot=<partition>`. The kernel execs `/sbin/launchd` from the mounted root. The kernel has HFS+ (`hfs-627.100.6`), and the driver is read-only.
+- **Test root (`cache`, wiped 2026-12-04):** a 64 MiB case-sensitive HFS+ image holding `sweet-init` as `/sbin/launchd`. It was made without sudo: Ubuntu's `mkfs.hfsplus` (from `apt-get download hfsprogs` + `dpkg -x`), filled through `udisksctl loop-setup` + `udisksctl mount`. Boot result not yet recorded.
+- **iOS root (`userdata`, wiped 2026-12-04):** IPSW `iPhone10,3,iPhone10,6_16.7.16_20H392` (d22ap). OS = `087-86698-044.dmg` (UDIF, LZFSE), SystemOS = `087-86593-047.dmg`, AppOS = `087-86715-047.dmg` (raw APFS). Build with `tools/mkiosroot.sh OS SystemOS AppOS ios-root.img 16G`. It needs `apfs-fuse` and the user's sudo, so the user runs it. The userspace (16.7.16) is newer than the kernel (xnu-8796 = 16.4).
+- **Flashing large images:** max-download-size is 128 MiB. Flashing a 16 GiB **raw** image makes host `fastboot` abort with `std::bad_alloc` before it sends anything. Always convert first: `python3 tools/img2simg.py raw.img out.simg` (all-zero blocks become DONT_CARE; 16 GiB → 11.3 GiB), then `fastboot flash userdata out.simg`.
+
 **History:** earlier Antigravity CLI sessions are stored in `~/.gemini/antigravity-cli/conversations/5b711755-….db` (SQLite `steps` table, protobuf payloads; step_type 14 = user, 15 = agent).
 
 ## Verified hardware constraints
@@ -45,6 +51,6 @@ This fork (`aalexrd/dandelion-xnu`) now targets **dandelion**; the cactus guidan
 
 ## Current next task
 
-**Dandelion:** eMMC read path verified. Next: choose a partition for an HFS root image (candidate: `cache`, 432 MiB, after confirming backups), flash the image there, and boot `rd=msdcroot0 msdcroot=<name>` (read-only root).
+**Dandelion:** eMMC read path verified. The iOS 16.7.16 HFS+ root is being flashed to `userdata`. Next: boot `rd=msdcroot0 msdcroot=userdata` and find where the real `launchd` stops; read-only root is the expected blocker. Then add write support to `dandelion_msdc.c` (CMD24/CMD25).
 
 Cactus (paused): Stage 26: fix actual XNU early page-table allocation for framebuffer `io_map()` using the observed Stage 25 VA/PA range; rebuild the XNU payload and diagnostic shim, retain COM25 first-exception telemetry, test that the previous `pmap_map_bd` panic is passed, then independently validate visible scanout.

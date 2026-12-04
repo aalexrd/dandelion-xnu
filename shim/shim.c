@@ -536,6 +536,8 @@ void shim_main(uint64_t dtb)
 	const char *why = loader_boot(dtb);
 #if defined(SHIM_STAGE15) && SHIM_STAGE15
 #if defined(SHIM_STAGE15_DIAG) && SHIM_STAGE15_DIAG
+	if (!stage15_preflight_ok())
+		stage15_mark(S15_ERROR, (uintptr_t)why, dtb, 0);
 	stage15_end(stage15_preflight_ok() ? 0 : 1);
 #else
 	stage15_mark(S15_ERROR, (uintptr_t)why, dtb, 0);

@@ -17,7 +17,7 @@
 #define FB_PHYS			FB_BASE
 #define FB_W			720
 #define FB_H			1600
-#define FB_STRIDE		(FB_W * 4)	/* a8r8g8b8 */
+#define FB_STRIDE		2944		/* 736 * 4 (0xb80), MT6765 OVL0 L0_PITCH */
 
 /* 720x1600 at 2x gives 45 columns and 49 rows. */
 #define CON_SCALE		2

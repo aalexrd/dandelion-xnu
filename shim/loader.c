@@ -153,6 +153,14 @@ const char *loader_boot(uintptr_t dtb)
 #if defined(SHIM_STAGE15) && SHIM_STAGE15
 	stage15_mark(S15_DTB_OK, live.memory_count,
 	             live.reserved_count, fdt_size);
+#if defined(BOARD_DANDELION)
+	/* Read-only snapshot of live MT6765 DISP_OVL0 (0x1400b000) and
+	 * DISP_OVL0_2L (0x1400c000) to confirm active pitch, format, and PA. */
+	stage15_mark(0x1510u, rd32(0x1400b02cUL), rd32(0x1400b030UL), rd32(0x1400b038UL));
+	stage15_mark(0x1511u, rd32(0x1400b044UL), rd32(0x1400bf40UL), rd32(0x1400b050UL));
+	stage15_mark(0x1512u, rd32(0x1400b058UL), rd32(0x1400b064UL), rd32(0x1400bf60UL));
+	stage15_mark(0x1513u, rd32(0x1400c02cUL), rd32(0x1400c044UL), rd32(0x1400cf40UL));
+#endif
 #endif
 #endif
 	con_hex2("DTB", "size=", fdt_size,
@@ -161,6 +169,9 @@ const char *loader_boot(uintptr_t dtb)
 
 	if (!fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) ||
 	    !fdt_chosen_u64(dtb, "linux,initrd-end", &rd_end)) {
+#if defined(SHIM_STAGE15) && SHIM_STAGE15
+		stage15_mark(S15_ERROR, 0x10, dtb, fdt_size);
+#endif
 		con_str("CHOSEN", "NO INITRD");
 		fdt_dump(dtb);
 		return "no initrd in /chosen";
@@ -188,6 +199,9 @@ const char *loader_boot(uintptr_t dtb)
 
 	const struct payload *p = (const struct payload *)rd_start;
 	if (!magic_ok(p->magic)) {
+#if defined(SHIM_STAGE15) && SHIM_STAGE15
+		stage15_mark(S15_ERROR, 0x12, rd_start, *(const volatile uint64_t *)rd_start);
+#endif
 		con_hex("PAYLOAD", rd_start);
 		con_str("PAYLOAD", "BAD MAGIC");
 		return "no SWEETXNU payload";
@@ -216,6 +230,18 @@ const char *loader_boot(uintptr_t dtb)
 		(uintptr_t)_head, (uintptr_t)_end - (uintptr_t)_head, &verified);
 	if (verdict != XNU_VALIDATE_OK) {
 		dbg_mark("unsafe xnu RAM", verdict, p->phys_base, p->mem_size);
+#if defined(SHIM_STAGE15) && SHIM_STAGE15
+		stage15_mark(S15_ERROR, 0x20u + (uint32_t)verdict, p->phys_base, p->mem_size);
+		for (unsigned ri = 0; ri < live.reserved_count; ++ri) {
+			if (fdt_region_overlap(p->phys_base, p->mem_size,
+			                       live.reserved[ri].base,
+			                       live.reserved[ri].size)) {
+				stage15_mark(S15_ERROR, 0x30u + ri,
+				             live.reserved[ri].base,
+				             live.reserved[ri].size);
+			}
+		}
+#endif
 		return "XNU payload memory/layout validation rejected";
 	}
 #endif

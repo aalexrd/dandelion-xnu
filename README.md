@@ -4,29 +4,30 @@ Experimental bring-up of Apple's open-source XNU kernel on the **Xiaomi Redmi 10
 
 This repository builds on [Cactarwin](https://github.com/austndoesui/Cactarwin) (Redmi 6A `cactus` Stage 79 baseline) and adds a clean **`DANDELION`** board target alongside `CACTUS` — covering the bare-metal boot shim, Android boot v2 packer, Linux MUSB CDC-ACM USB capture tooling, Apple Device Tree generator, XNU machine configuration patch (`0115-dandelion-machine-config.patch`), and GitHub Actions macOS build workflow.
 
-**Status: bare-metal shim execution and MUSB CDC-ACM USB trace capture are proven on Redmi 10A hardware (`Stage 15 Early-4`); XNU kernel CI build for `DANDELION` is configured, and on-device XNU handoff is next. Full XNU boot / iOS userland has not been achieved.**
+**Status: Apple's XNU kernel (`xnu-8796`, `DANDELION` `DEVELOPMENT`) boots on the Xiaomi Redmi 10A (`dandelion`) with a crisp on-screen framebuffer console, `mockfs` root (`md0`), and ARM64 EL0 userland PID 1 (`/sbin/launchd`) executing verified syscalls (`getpid()` green status bar). Full iOS userland (SpringBoard / HFS+ eMMC rootfs / touch) is not achieved yet.**
 
 | Milestone | Status / Evidence |
 | --- | --- |
 | Stock LK → Android boot v2 (`tools/mkbootv2.py`) → shim | Proven on Redmi 10A (`dandelion`) |
-| Raw MUSB USB CDC-ACM logging (`1209:0001`, Linux) | Proven: Stage 15 Early-4 captured `5,096` B (`91` CRC-valid CLOG frames, 0 bad/gaps/dups, session `0xca15e004`, `EL2`, `dbg_init` OK, `wdt_init` OK, live FDT `0x4545c` B) |
-| Dandelion ADT (`tools/mkadt.py --dandelion`) | Implemented (`9,768` B ADT, collision-free `0x80000000..0xbfc00000` window) |
-| XNU `DANDELION` patch (`0115-dandelion-machine-config.patch`) | Implemented & `git apply --check` verified on top of `0082`–`0114`; GitHub Actions build enabled |
-| On-device EL2 → EL1 XNU handoff | Planned next (once CI kernel artifact is built) |
-| Full XNU boot / on-screen console / iOS userland | **Not achieved** |
+| Raw MUSB USB CDC-ACM logging (`1209:0001`, Linux) | Proven: Stage 15 Early-4 (`91` frames) + full XNU handoff capture (`22`–`23` CRC-valid CLOG frames, 0 bad/gaps/dups, `0x1500`→`0x1508`) |
+| XNU `DANDELION` `DEVELOPMENT` CI build (`0115-dandelion-machine-config.patch`) | Proven: `kernel.development.dandelion` built cleanly on `macos-15-intel` |
+| On-device EL2 → EL1 XNU handoff & live framebuffer console | Proven: `S15_EL1_READY` (`0x1507`) & `S15_XNU_BRANCH` (`0x1508`) at `EL1`; live `DISP_OVL0` Layer 0 (`0x7ec50000`, pitch `0xb80` = `2944`) displays readable XNU boot logs |
+| ARM64 EL0 userland PID 1 (`/sbin/launchd` on `rd=md0`, `cpus=1`) | Proven: green `PID1 RUNNING - user syscall verified` bar, `STATUS: ST68 PID1 exec returned`, `SWEET HFS` & `SWEET Sandbox` registered |
+| SMP (`cpus=8`), MT6765 MSDC eMMC block driver, full iOS userland & touch | **Planned next** |
 
 ## Redmi 10A (`dandelion`) hardware map
 
-Values confirmed from live device DTB and Stage 15 Early-4 hardware capture:
+Values confirmed from live device DTB, Stage 15 hardware captures, and live `DISP_OVL0` (`0x1400b000`) register snapshots:
 
 | Parameter | Value |
 | --- | --- |
 | SoC | MediaTek MT6765 (8x ARM Cortex-A53, ARMv8.0) |
 | Interrupt controller | GICv3 @ `0x0c000000` (`CACTUS_GICR_PIDR2=0xffe8`, `SWEET_IPI_SGI=8`) |
 | Physical RAM | `0x40000000..0x100000000` (3 GiB) |
-| XNU contiguous RAM window (`mkadt.py --dandelion`) | `0x80000000..0xbfc00000` (`0x3fc00000` B / 1020 MiB — avoids `tee-log`, `atf-log`, `atf-ramdump` at `0xbfc00000..0xbfffffff` and `dramc-rk0` at `0xfffff000`) |
-| Framebuffer | `0x7ec50000..0x7fbfffff` (`720x1600`, 32 bpp, stride `2880`) |
+| XNU contiguous RAM window (`mkadt.py --dandelion`) | `0xd0000000..0xffc00000` (`0x2fc00000` B / 764 MiB — above all 19 boot-mode LK static + dynamic `reserved-memory` pools and below `dramc-rk0` at `0xfffff000`) |
+| Live LK framebuffer (`DISP_OVL0` L0) | `0x7ec50000` (`720x1600`, 32 bpp `CLRFMT=2`, hardware `L0_PITCH=0xb80` = `2944` bytes / `736 × 4`) |
 | Pstore (`ramoops`) | `0x47c90000` (`0xe0000` B) |
+| Storage (for future full iOS rootfs) | MediaTek MSDC0 eMMC (`11230000.mmc`) |
 
 ## Repository layout
 
@@ -73,10 +74,17 @@ cd shim
 BOARD=dandelion STAGE15=1 STAGE15_EARLY=4 TAG=stage15-early4 ./build.sh
 ```
 
-Generate the Dandelion Apple Device Tree:
+Build the minimal PID 1 (`sweet-init`), Dandelion ADT, `SWEETXNU` payload, and bootable XNU image (given a downloaded `kernel.development.dandelion` from GitHub Actions):
 
 ```sh
-python3 tools/mkadt.py /tmp/dandelion.adt --dandelion
+clang -target arm64-apple-ios16.0 -c tools/sweet-init.S -o shim/out/dandelion/sweet-init.o
+python3 tools/mkinit.py shim/out/dandelion/sweet-init.o shim/out/dandelion/sweet-init
+python3 tools/mkadt.py shim/out/dandelion/dandelion.adt --dandelion
+python3 tools/mkpayload.py path/to/kernel.development.dandelion \
+  shim/out/dandelion/dandelion.adt shim/out/dandelion/payload.bin \
+  --ramdisk shim/out/dandelion/sweet-init \
+  --cmdline "debug=0x14e serial=3 -v keepsyms=1 rd=md0 cpus=1"
+cd shim && BOARD=dandelion STAGE15=1 TAG=xnu-pid1 ./build.sh out/dandelion/payload.bin
 ```
 
 ### Capture and decode USB logs on Linux
@@ -103,4 +111,4 @@ python3 shim/decode-cactus-usb.py path/to/session.bin --show 90
 
 This repository is forked from [Cactarwin](https://github.com/austndoesui/Cactarwin) (`stage61-cactus-gicr-id-guard`), which itself descends from `ios-sweet`. Legacy `sweet` and `cactus` names remain in numbered patches and helper scripts to preserve build ordering and compatibility with upstream; they do not imply compatibility beyond what is tested above.
 
-This is experimental kernel/platform research. The Redmi 10A currently has **no bootable iOS GUI, complete XNU startup, on-screen diagnostic console, or working iOS radio/storage stack**.
+This is experimental kernel/platform research. While XNU boots to an on-screen console and runs a minimal EL0 userland PID 1 (`mockfs` RAMDisk), the Redmi 10A does **not** yet have a bootable iOS GUI (SpringBoard), MSDC eMMC storage driver, touch input, or radio/Wi-Fi stack.

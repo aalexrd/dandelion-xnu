@@ -18,6 +18,11 @@ static int row;
 
 static void scroll_up(void)
 {
+#if defined(BOARD_CACTUS)
+	/* With MMU off on Cortex-A53, scrolling a 4.6 MB uncached framebuffer
+	 * takes ~0.5 s per line without pinging the watchdog. Wrap instead. */
+	row = 0;
+#else
 	int stride = FB_STRIDE / 4;
 
 	for (int y = 0; y < FB_H - CH_H; y++) {
@@ -33,6 +38,7 @@ static void scroll_up(void)
 	}
 	if (row > 0)
 		row = MAX_ROWS - 1;
+#endif
 }
 
 void con_clear(uint32_t bg)

@@ -47,16 +47,16 @@ CACTUS_TIMEBASE = 13000000
 CACTUS_VTIMER_INTID = 27
 
 # Redmi 10A (dandelion, MediaTek MT6765): 3GB at 0x40000000..0x100000000.
-# Live LK FDT (live_dandelion.dtb) confirms 1020 MiB contiguous free RAM at
-# 0x80000000..0xbfc00000 (above mblock-2-log_store 0x7ffc0000..0x80000000 and
-# below mblock-9-tee-log-reserved 0xbfc00000; note 0xc0000000..0xfffff000 is
-# another ~1024 MiB free window in the 3GB bank).
-DANDELION_PHYS_BASE = 0x80000000
-DANDELION_MEM_SIZE = 0x3fc00000
+# Boot-mode LK allocates dynamic reserved-memory pools (scp_share, soter,
+# sspm_share, consys, wifi, ion-carveout) below 0xd0000000, and dramc-rk0
+# sits at 0xfffff000..0x100000000. Use 0xd0000000..0xffc00000 (764 MiB),
+# 4 MiB-aligned and free of both static mblocks and dynamic alloc-ranges.
+DANDELION_PHYS_BASE = 0xd0000000
+DANDELION_MEM_SIZE = 0x2fc00000
 DANDELION_GICD, DANDELION_GICD_SIZE = 0x0c000000, 0x40000
 DANDELION_GICR, DANDELION_GICR_SIZE = 0x0c100000, 0x200000
 DANDELION_FB, DANDELION_FB_SIZE = 0x7ec50000, 0xfb0000
-DANDELION_FB_W, DANDELION_FB_H, DANDELION_FB_STRIDE = 720, 1600, 720 * 4
+DANDELION_FB_W, DANDELION_FB_H, DANDELION_FB_STRIDE = 720, 1600, 2944
 DANDELION_TIMEBASE = 13000000
 DANDELION_VTIMER_INTID = 27
 

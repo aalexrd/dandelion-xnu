@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/dandelion_msdc.c b/bsd/dev/dandelion_msdc.c
-index 16280e7..1101496 100644
+index 16280e7..b5879c7 100644
 --- a/bsd/dev/dandelion_msdc.c
 +++ b/bsd/dev/dandelion_msdc.c
 @@ -34,6 +34,12 @@
@@ -15,7 +15,7 @@ index 16280e7..1101496 100644
  
  extern void fbcon_stage53_progress(const char *);
  /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
-@@ -585,6 +591,216 @@ static const struct cdevsw dandelion_msdc_cdevsw = {
+@@ -585,6 +591,267 @@ static const struct cdevsw dandelion_msdc_cdevsw = {
  	.d_type       = D_DISK,
  };
  
@@ -29,10 +29,11 @@ index 16280e7..1101496 100644
 + * image at its start. Sector 0 of that area is the header below; byte n of
 + * the stream is at ring offset n % size. Off with msdclog=0.
 + *
-+ * Read it back on the next boot: msdclogshow=N prints the last N lines
-+ * (default 90) of the PREVIOUS boot's log before this boot writes anything,
-+ * msdclogskip=M first drops the newest M lines (page back), then holds
-+ * msdcloghold seconds (default 60).
++ * Read it back on the next boot, before this boot writes anything:
++ * msdclogshow=N prints the newest N lines (default 450) of the PREVIOUS
++ * boot's log, 90 per page held msdcloghold s (default 20); msdclogskip=M
++ * pages back, msdclogfind=WORD keeps only lines with WORD, noise lines are
++ * dropped unless msdclogdrop=0.
 + */
 +#define MSDC_LOG_SIZE           (1u << 20)
 +#define MSDC_LOG_SECTORS        (MSDC_LOG_SIZE / SECTOR)
@@ -125,17 +126,62 @@ index 16280e7..1101496 100644
 +	}
 +}
 +
-+/* Print the tail of the previous boot's log (msdclogshow=N). */
++/* Does line [p, q) contain the NUL-terminated word w? */
++static bool
++msdc_log_has(const char *p, uint32_t len, const char *w)
++{
++	size_t wl = strlen(w);
++	if (wl == 0 || wl > len) {
++		return false;
++	}
++	for (uint32_t i = 0; i + wl <= len; i++) {
++		if (memcmp(p + i, w, wl) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Noise: launchd respawning daemons that have no hardware, keybag stubs. */
++static const char *const msdc_log_noise[] = {
++	"exec xpcproxy", "exec bluetoothd", "exec fairplayd", "SWEET AKS:",
++};
++
++static bool
++msdc_log_keep(const char *p, uint32_t len, bool drop, const char *find)
++{
++	if (find[0] != '\0') {
++		return msdc_log_has(p, len, find);
++	}
++	if (drop) {
++		for (size_t i = 0; i < sizeof(msdc_log_noise) / sizeof(msdc_log_noise[0]); i++) {
++			if (msdc_log_has(p, len, msdc_log_noise[i])) {
++				return false;
++			}
++		}
++	}
++	return len > 0;
++}
++
++/*
++ * Print the previous boot's log: the newest `lines` kept lines (after
++ * dropping the newest msdclogskip ones), 90 per page, each page held
++ * msdcloghold seconds. Noise lines are dropped unless msdclogdrop=0;
++ * msdclogfind=WORD keeps only lines containing WORD.
++ */
 +static void
 +msdc_log_show(uint32_t lines)
 +{
-+	uint32_t skip = 0, hold = 60;
++	uint32_t skip = 0, hold = 20, drop = 1;
++	char find[64] = "";
 +	uint64_t base = msdc_log_base();
 +	struct msdc_log_header h;
 +	int error;
 +
 +	PE_parse_boot_argn("msdclogskip", &skip, sizeof(skip));
 +	PE_parse_boot_argn("msdcloghold", &hold, sizeof(hold));
++	PE_parse_boot_argn("msdclogdrop", &drop, sizeof(drop));
++	PE_parse_boot_argn("msdclogfind", find, sizeof(find));
 +	lck_mtx_lock(&dandelion_msdc_lock);
 +	error = msdc_read_sector(base, msdc_log_sector);
 +	lck_mtx_unlock(&dandelion_msdc_lock);
@@ -170,40 +216,45 @@ index 16280e7..1101496 100644
 +		kfree_data(buf, MSDC_LOG_SIZE);
 +		return;
 +	}
-+	/* Find the window: drop the newest `skip` lines, keep `lines` before them. */
-+	uint32_t end = len, nl = 0;
-+	while (end > 0 && buf[end - 1] == '\n') {
-+		end--;
-+	}
-+	uint32_t i = end;
-+	while (i > 0 && nl < skip) {
-+		if (buf[--i] == '\n') {
-+			nl++;
-+			end = i;
-+		}
-+	}
-+	uint32_t begin = end;
-+	nl = 0;
-+	while (begin > 0 && nl < lines) {
-+		if (buf[begin - 1] == '\n') {
-+			nl++;
-+			if (nl == lines) {
-+				break;
-+			}
-+		}
-+		begin--;
-+	}
-+	printf("DANDELION LOG: previous boot, flush %llu, %llu bytes; %u lines, newest %u skipped\n",
-+	    h.seq, h.total, lines, skip);
-+	for (uint32_t p = begin; p < end;) {
++	/* Pass 1: count kept lines. */
++	uint32_t kept = 0;
++	for (uint32_t p = 0; p < len;) {
 +		uint32_t q = p;
-+		while (q < end && buf[q] != '\n') {
++		while (q < len && buf[q] != '\n') {
 +			q++;
 +		}
-+		printf("| %.*s\n", (int)MIN(q - p, 160u), buf + p);
++		if (msdc_log_keep(buf + p, q - p, drop != 0, find)) {
++			kept++;
++		}
 +		p = q + 1;
 +	}
-+	printf("DANDELION LOG: end of previous boot (holding %u s)\n", hold);
++	uint32_t last = kept > skip ? kept - skip : 0;
++	uint32_t first = last > lines ? last - lines : 0;
++	uint32_t pages = (last - first + 89) / 90;
++	printf("DANDELION LOG: previous boot, flush %llu, %llu bytes, %u kept lines%s%s; "
++	    "showing %u..%u in %u page(s) of 90, %u s each\n", h.seq, h.total, kept,
++	    find[0] ? " with " : (drop ? " (noise dropped)" : ""), find, first, last, pages, hold);
++	delay(3 * 1000 * 1000);
++	/* Pass 2: print kept lines first..last, a page at a time. */
++	uint32_t n = 0, shown = 0;
++	for (uint32_t p = 0; p < len && n < last;) {
++		uint32_t q = p;
++		while (q < len && buf[q] != '\n') {
++			q++;
++		}
++		if (msdc_log_keep(buf + p, q - p, drop != 0, find)) {
++			if (n >= first) {
++				printf("| %.*s\n", (int)MIN(q - p, 160u), buf + p);
++				if (++shown % 90 == 0 && n + 1 < last) {
++					printf("DANDELION LOG: page %u/%u (holding %u s)\n", shown / 90, pages, hold);
++					delay((uint64_t)hold * 1000 * 1000);
++				}
++			}
++			n++;
++		}
++		p = q + 1;
++	}
++	printf("DANDELION LOG: end of previous boot, page %u/%u (holding %u s)\n", pages, pages, hold);
 +	kfree_data(buf, MSDC_LOG_SIZE);
 +	delay((uint64_t)hold * 1000 * 1000);
 +}
@@ -218,7 +269,7 @@ index 16280e7..1101496 100644
 +		return;
 +	}
 +	if (PE_parse_boot_argn("msdclogshow", &show, sizeof(show))) {
-+		msdc_log_show(show > 1 ? show : 90);
++		msdc_log_show(show > 1 ? show : 450);
 +	}
 +	PE_parse_boot_argn("msdclog", &on, sizeof(on));
 +	if (!on || !dm.writable) {
@@ -232,7 +283,7 @@ index 16280e7..1101496 100644
  /* rd=msdcroot0 side: find the partition and publish the BSD devices. */
  static int
  dandelion_msdc_init(void)
-@@ -627,6 +843,7 @@ dandelion_msdc_init(void)
+@@ -627,6 +894,7 @@ dandelion_msdc_init(void)
  	dm.ready = true;
  	printf("DANDELION MSDC: \"%s\": first sector 0x%llx, %llu MiB, %s\n",
  	    want, dm.first, dm.nsectors >> 11, dm.writable ? "READ-WRITE" : "read-only");

@@ -1,0 +1,266 @@
+diff --git a/bsd/dev/dandelion_msdc.c b/bsd/dev/dandelion_msdc.c
+index 16280e7..1101496 100644
+--- a/bsd/dev/dandelion_msdc.c
++++ b/bsd/dev/dandelion_msdc.c
+@@ -34,6 +34,12 @@
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ #include <libkern/libkern.h>
++#include <machine/atomic.h>
++#include <kern/kalloc.h>
++
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern int hz;
+ 
+ extern void fbcon_stage53_progress(const char *);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+@@ -585,6 +591,216 @@ static const struct cdevsw dandelion_msdc_cdevsw = {
+ 	.d_type       = D_DISK,
+ };
+ 
++/*
++ * Persistent console log ("msdclog"). After backboardd's first frame the
++ * screen console is muted (sweetfb_noconsole), so everything printed later
++ * would be lost. Every console byte (_cnputs, kernel printf and daemons'
++ * /dev/console output) also goes into a 1 MiB ring; with a writable root
++ * partition a thread copies changed ring sectors every msdclogsecs seconds
++ * (default 5) to the LAST 1 MiB + 512 B of the partition, far past the HFS
++ * image at its start. Sector 0 of that area is the header below; byte n of
++ * the stream is at ring offset n % size. Off with msdclog=0.
++ *
++ * Read it back on the next boot: msdclogshow=N prints the last N lines
++ * (default 90) of the PREVIOUS boot's log before this boot writes anything,
++ * msdclogskip=M first drops the newest M lines (page back), then holds
++ * msdcloghold seconds (default 60).
++ */
++#define MSDC_LOG_SIZE           (1u << 20)
++#define MSDC_LOG_SECTORS        (MSDC_LOG_SIZE / SECTOR)
++#define MSDC_LOG_AREA           (1 + MSDC_LOG_SECTORS)
++#define MSDC_LOG_MAGIC          "DANDLOG1"
++
++struct msdc_log_header {
++	char magic[8];
++	uint32_t size, secs;
++	uint64_t total, seq;
++};
++
++static char msdc_log_ring[MSDC_LOG_SIZE] __attribute__((aligned(16)));
++static uint64_t _Atomic msdc_log_total;
++static int msdc_log_chan;
++static uint32_t msdc_log_sector[SECTOR / 4];
++
++/* Called for all console output, any context: never blocks. */
++void dandelion_log_append(const char *c, int size);
++
++void
++dandelion_log_append(const char *c, int size)
++{
++	if (size <= 0) {
++		return;
++	}
++	uint64_t at = os_atomic_add_orig(&msdc_log_total, (uint64_t)size, relaxed);
++	for (int i = 0; i < size; i++) {
++		msdc_log_ring[(at + (uint64_t)i) % MSDC_LOG_SIZE] = c[i];
++	}
++}
++
++static uint64_t
++msdc_log_base(void)
++{
++	return dm.first + dm.nsectors - MSDC_LOG_AREA;
++}
++
++static void
++msdc_log_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint32_t secs = 5;
++	uint64_t flushed = 0, seq = 0;
++	uint64_t base = msdc_log_base();
++
++	PE_parse_boot_argn("msdclogsecs", &secs, sizeof(secs));
++	if (secs == 0 || secs > 60) {
++		secs = 5;
++	}
++	printf("DANDELION LOG: console log every %u s to sectors 0x%llx..0x%llx\n",
++	    secs, base, base + MSDC_LOG_AREA - 1);
++	for (;;) {
++		(void)tsleep(&msdc_log_chan, PZERO, "msdclog", hz * (int)secs);
++		uint64_t total = os_atomic_load(&msdc_log_total, relaxed);
++		if (total == flushed) {
++			continue;
++		}
++		uint64_t from = flushed;
++		if (total - from > MSDC_LOG_SIZE) {
++			from = total - MSDC_LOG_SIZE;
++		}
++		uint64_t k = from / SECTOR, end = (total + SECTOR - 1) / SECTOR;
++		int error = 0;
++		while (k < end && !error) {
++			/* Short lock holds, so root I/O is not starved. */
++			lck_mtx_lock(&dandelion_msdc_lock);
++			for (int n = 0; n < 16 && k < end && !error; n++, k++) {
++				uint32_t r = (uint32_t)(k % MSDC_LOG_SECTORS);
++				error = msdc_write_sector(base + 1 + r,
++				    (const uint32_t *)(void *)(msdc_log_ring + (uint64_t)r * SECTOR));
++			}
++			lck_mtx_unlock(&dandelion_msdc_lock);
++		}
++		if (!error) {
++			struct msdc_log_header h = {
++				.size = MSDC_LOG_SIZE, .secs = secs, .total = total, .seq = ++seq,
++			};
++			memcpy(h.magic, MSDC_LOG_MAGIC, sizeof(h.magic));
++			lck_mtx_lock(&dandelion_msdc_lock);
++			bzero(msdc_log_sector, sizeof(msdc_log_sector));
++			memcpy(msdc_log_sector, &h, sizeof(h));
++			error = msdc_write_sector(base, msdc_log_sector);
++			lck_mtx_unlock(&dandelion_msdc_lock);
++		}
++		if (error) {
++			printf("DANDELION LOG: write failed (%d), stopping\n", error);
++			return;
++		}
++		flushed = total;
++	}
++}
++
++/* Print the tail of the previous boot's log (msdclogshow=N). */
++static void
++msdc_log_show(uint32_t lines)
++{
++	uint32_t skip = 0, hold = 60;
++	uint64_t base = msdc_log_base();
++	struct msdc_log_header h;
++	int error;
++
++	PE_parse_boot_argn("msdclogskip", &skip, sizeof(skip));
++	PE_parse_boot_argn("msdcloghold", &hold, sizeof(hold));
++	lck_mtx_lock(&dandelion_msdc_lock);
++	error = msdc_read_sector(base, msdc_log_sector);
++	lck_mtx_unlock(&dandelion_msdc_lock);
++	memcpy(&h, msdc_log_sector, sizeof(h));
++	if (error || memcmp(h.magic, MSDC_LOG_MAGIC, sizeof(h.magic)) != 0 ||
++	    h.size != MSDC_LOG_SIZE || h.total == 0) {
++		printf("DANDELION LOG: no previous log (error %d)\n", error);
++		delay(5 * 1000 * 1000);
++		return;
++	}
++	uint32_t len = (uint32_t)MIN(h.total, (uint64_t)MSDC_LOG_SIZE);
++	char *buf = kalloc_data(MSDC_LOG_SIZE, Z_WAITOK);
++	if (buf == NULL) {
++		return;
++	}
++	/* Unroll the ring: byte n of the stream is at n % size. */
++	uint64_t start = h.total - len;
++	for (uint64_t k = start / SECTOR; k < (h.total + SECTOR - 1) / SECTOR && !error; k++) {
++		uint32_t r = (uint32_t)(k % MSDC_LOG_SECTORS);
++		lck_mtx_lock(&dandelion_msdc_lock);
++		error = msdc_read_sector(base + 1 + r, msdc_log_sector);
++		lck_mtx_unlock(&dandelion_msdc_lock);
++		for (uint32_t i = 0; i < SECTOR; i++) {
++			uint64_t n = k * SECTOR + i;
++			if (n >= start && n < h.total) {
++				buf[n - start] = ((const char *)msdc_log_sector)[i];
++			}
++		}
++	}
++	if (error) {
++		printf("DANDELION LOG: read failed (%d)\n", error);
++		kfree_data(buf, MSDC_LOG_SIZE);
++		return;
++	}
++	/* Find the window: drop the newest `skip` lines, keep `lines` before them. */
++	uint32_t end = len, nl = 0;
++	while (end > 0 && buf[end - 1] == '\n') {
++		end--;
++	}
++	uint32_t i = end;
++	while (i > 0 && nl < skip) {
++		if (buf[--i] == '\n') {
++			nl++;
++			end = i;
++		}
++	}
++	uint32_t begin = end;
++	nl = 0;
++	while (begin > 0 && nl < lines) {
++		if (buf[begin - 1] == '\n') {
++			nl++;
++			if (nl == lines) {
++				break;
++			}
++		}
++		begin--;
++	}
++	printf("DANDELION LOG: previous boot, flush %llu, %llu bytes; %u lines, newest %u skipped\n",
++	    h.seq, h.total, lines, skip);
++	for (uint32_t p = begin; p < end;) {
++		uint32_t q = p;
++		while (q < end && buf[q] != '\n') {
++			q++;
++		}
++		printf("| %.*s\n", (int)MIN(q - p, 160u), buf + p);
++		p = q + 1;
++	}
++	printf("DANDELION LOG: end of previous boot (holding %u s)\n", hold);
++	kfree_data(buf, MSDC_LOG_SIZE);
++	delay((uint64_t)hold * 1000 * 1000);
++}
++
++static void
++msdc_log_start(void)
++{
++	uint32_t on = 1, show = 0;
++	thread_t thread;
++
++	if (dm.nsectors < 4 * MSDC_LOG_AREA) {
++		return;
++	}
++	if (PE_parse_boot_argn("msdclogshow", &show, sizeof(show))) {
++		msdc_log_show(show > 1 ? show : 90);
++	}
++	PE_parse_boot_argn("msdclog", &on, sizeof(on));
++	if (!on || !dm.writable) {
++		return;
++	}
++	if (kernel_thread_start(msdc_log_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
+ /* rd=msdcroot0 side: find the partition and publish the BSD devices. */
+ static int
+ dandelion_msdc_init(void)
+@@ -627,6 +843,7 @@ dandelion_msdc_init(void)
+ 	dm.ready = true;
+ 	printf("DANDELION MSDC: \"%s\": first sector 0x%llx, %llu MiB, %s\n",
+ 	    want, dm.first, dm.nsectors >> 11, dm.writable ? "READ-WRITE" : "read-only");
++	msdc_log_start();
+ 	return 0;
+ }
+ 
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index c86b9e7..c394bfb 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -275,6 +275,9 @@ extern void sweet_log_append(const char *c, int size);  /* bsd/dev/sweet_ufs.c *
+  */
+ int sweet_console_muted;
+ #endif
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++extern void dandelion_log_append(const char *c, int size);  /* bsd/dev/dandelion_msdc.c */
++#endif
+ 
+ static inline void
+ _cnputs(char *c, int size, bool poll)
+@@ -283,6 +286,9 @@ _cnputs(char *c, int size, bool poll)
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	sweet_log_append(c, size);
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	dandelion_log_append(c, size);
++#endif
+ 	if (sweet_console_muted && !panic_active()) {
+ 		return;
+ 	}

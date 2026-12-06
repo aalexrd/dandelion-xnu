@@ -152,6 +152,7 @@ jobs:
                   '0120-dandelion-restore-networking-init.patch',
                   '0121-dandelion-a53-mpidr-topology.patch',
                   '0122-dandelion-persistent-console-log.patch',
+                  '0123-dandelion-sampler-empty-accelerator.patch',
               ])
           failures = []
           for name in required:

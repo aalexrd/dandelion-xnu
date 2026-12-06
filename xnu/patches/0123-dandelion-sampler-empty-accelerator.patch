@@ -1,0 +1,80 @@
+diff --git a/bsd/dev/dandelion_msdc.c b/bsd/dev/dandelion_msdc.c
+index b5879c7..8b98123 100644
+--- a/bsd/dev/dandelion_msdc.c
++++ b/bsd/dev/dandelion_msdc.c
+@@ -40,6 +40,7 @@
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ extern int hz;
++extern void sweet_sample_start(void);  /* bsd/dev/sweet_sample.c (0054) */
+ 
+ extern void fbcon_stage53_progress(const char *);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+@@ -816,7 +817,7 @@ msdc_log_show(uint32_t lines)
+ 		}
+ 		if (msdc_log_keep(buf + p, q - p, drop != 0, find)) {
+ 			if (n >= first) {
+-				printf("| %.*s\n", (int)MIN(q - p, 160u), buf + p);
++				printf("| %.*s\n", (int)MIN(q - p, 480u), buf + p);
+ 				if (++shown % 90 == 0 && n + 1 < last) {
+ 					printf("DANDELION LOG: page %u/%u (holding %u s)\n", shown / 90, pages, hold);
+ 					delay((uint64_t)hold * 1000 * 1000);
+@@ -837,6 +838,12 @@ msdc_log_start(void)
+ 	uint32_t on = 1, show = 0;
+ 	thread_t thread;
+ 
++	/*
++	 * SMP stack samples of SpringBoard/backboardd (boot-arg sweetsample=,
++	 * "-" = off): sweet starts the sampler from its UFS driver, which
++	 * dandelion does not run.
++	 */
++	sweet_sample_start();
+ 	if (dm.nsectors < 4 * MSDC_LOG_AREA) {
+ 		return;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a62416c..6ab0987 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -124,6 +124,21 @@ public:
+ 	void present(const uint8_t *rec);
+ };
+ 
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++/*
++ * QuartzCore's CAMetalContextCreate polls IOServiceMatching("IOAcceleratorES")
++ * 300 times, 100 ms apart, before it proceeds without one: thirty seconds at
++ * every backboardd start. A service without MetalPluginName/MetalPluginClassName
++ * is found and then passed over by MTLRegisterDevices (ios-fajita 0087,
++ * ios-topaz 0138). sweetaccel=0 turns it off.
++ */
++class IOAcceleratorES : public IOService {
++	OSDeclareDefaultStructors(IOAcceleratorES);
++};
++
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++#endif
++
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
+ class IOMobileFramebufferUserClient : public IOUserClient {
+@@ -203,6 +218,19 @@ AppleCLCD::start(IOService *provider)
+ 	registerService();
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	uint32_t accelOn = 1;
++	(void)PE_parse_boot_argn("sweetaccel", &accelOn, sizeof(accelOn));
++	IOAcceleratorES *accel = accelOn ? OSTypeAlloc(IOAcceleratorES) : NULL;
++	if (accel != NULL && accel->init()) {
++		accel->setName("sgx");
++		if (accel->attach(this)) {
++			accel->registerService();
++			IOLog("SWEET FB: empty IOAcceleratorES published (no 30 s wait in CAMetalContextCreate)\n");
++		}
++	}
++	OSSafeReleaseNULL(accel);
++#endif
+ 	return true;
+ }
+ 

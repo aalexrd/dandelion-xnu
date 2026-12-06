@@ -1,0 +1,161 @@
+diff --git a/bsd/dev/dandelion_msdc.c b/bsd/dev/dandelion_msdc.c
+index 8b98123..8d02931 100644
+--- a/bsd/dev/dandelion_msdc.c
++++ b/bsd/dev/dandelion_msdc.c
+@@ -78,6 +78,10 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ /* opcode | R1 response (1 << 7) | single-block data (1 << 11) | [write (1 << 13)] | block length */
+ #define CMD17           (17u | (1u << 7) | (1u << 11) | (SECTOR << 16))
+ #define CMD24           (24u | (1u << 7) | (1u << 11) | (1u << 13) | (SECTOR << 16))
++/* READ_MULTIPLE_BLOCK (dtype 2) and STOP_TRANSMISSION (R1B = 7, stop bit 14), as Linux mtk-sd. */
++#define CMD18           (18u | (1u << 7) | (2u << 11) | (SECTOR << 16))
++#define CMD12           (12u | (7u << 7) | (1u << 14))
++#define MULTI_MAX       256u            /* 128 KiB a command */
+ #define TIMEOUT_NS      (1ull * NSEC_PER_SEC)
+ 
+ static struct {
+@@ -88,6 +92,8 @@ static struct {
+ 	dev_t bdev;
+ 	bool mapped, ready;
+ 	bool writable;                          /* msdcwrite=1 and an allowed partition */
++	bool nomulti;                           /* CMD18 failed once (or msdcmulti=0): CMD17 only */
++	uint64_t multis;
+ 	uint64_t writes;
+ } dm;
+ 
+@@ -117,14 +123,52 @@ msdc_deadline(void)
+ 	return d + mach_absolute_time();
+ }
+ 
+-/* One CMD17 into buf (512 bytes, 4-byte aligned). Returns 0 or an errno. */
++/* CMD12 after a multiple-block transfer; waits for the card's busy (DAT0). */
+ static int
+-msdc_read_sector(uint64_t lba, uint32_t *buf)
++msdc_stop(void)
++{
++	uint64_t deadline = msdc_deadline();
++	uint32_t st;
++
++	msdc_wr(MSDC_INT, msdc_rd(MSDC_INT));
++	msdc_wr(SDC_ARG, 0);
++	msdc_wr(SDC_CMD, CMD12);
++	for (;;) {
++		st = msdc_rd(MSDC_INT);
++		if (st & (INT_CMDRDY | INT_CMDTMO | INT_RSPCRCERR)) {
++			break;
++		}
++		if (mach_absolute_time() > deadline) {
++			printf("DANDELION MSDC: CMD12: no response event (int 0x%x)\n", st);
++			return ETIMEDOUT;
++		}
++	}
++	msdc_wr(MSDC_INT, st);
++	if (st & (INT_CMDTMO | INT_RSPCRCERR)) {
++		printf("DANDELION MSDC: CMD12 failed: int 0x%x\n", st);
++		return EIO;
++	}
++	while ((msdc_rd(SDC_STS) & STS_BUSY) || !(msdc_rd(MSDC_PS) & PS_DAT0)) {
++		if (mach_absolute_time() > deadline) {
++			return EBUSY;
++		}
++		delay(1);
++	}
++	return 0;
++}
++
++/*
++ * n blocks from absolute lba into buf (n * 512 bytes, 4-byte aligned): CMD17
++ * for one block, CMD18 + CMD12 for more (HackiOS mtk redwood_emmc.c does the
++ * same on MT6769). Returns 0 or an errno.
++ */
++static int
++msdc_read_blocks(uint64_t lba, uint32_t n, uint32_t *buf)
+ {
+ 	uint64_t deadline = msdc_deadline();
+ 	uint32_t st;
+ 
+-	if (lba > UINT32_MAX) {
++	if (lba > UINT32_MAX || n == 0 || n > MULTI_MAX) {
+ 		return EINVAL;
+ 	}
+ 	/* Host idle, and DAT0 high: the card has finished programming any earlier write. */
+@@ -141,9 +185,9 @@ msdc_read_sector(uint64_t lba, uint32_t *buf)
+ 			return EIO;
+ 		}
+ 	}
+-	msdc_wr(SDC_BLK_NUM, 1);
++	msdc_wr(SDC_BLK_NUM, n);
+ 	msdc_wr(SDC_ARG, (uint32_t)lba);
+-	msdc_wr(SDC_CMD, CMD17);
++	msdc_wr(SDC_CMD, n == 1 ? CMD17 : CMD18);
+ 
+ 	for (;;) {
+ 		st = msdc_rd(MSDC_INT);
+@@ -161,7 +205,7 @@ msdc_read_sector(uint64_t lba, uint32_t *buf)
+ 		return EIO;
+ 	}
+ 
+-	uint32_t left = SECTOR, *p = buf;
++	uint32_t left = n * SECTOR, *p = buf;
+ 	while (left) {
+ 		uint32_t want = MIN(left, FIFO_BYTES);
+ 		for (;;) {
+@@ -195,7 +239,17 @@ msdc_read_sector(uint64_t lba, uint32_t *buf)
+ 		}
+ 	}
+ 	msdc_wr(MSDC_INT, st);
+-	return (st & (INT_DATTMO | INT_DATCRCERR)) ? EIO : 0;
++	if (st & (INT_DATTMO | INT_DATCRCERR)) {
++		return EIO;
++	}
++	return n == 1 ? 0 : msdc_stop();
++}
++
++/* One CMD17 into buf (512 bytes, 4-byte aligned). Returns 0 or an errno. */
++static int
++msdc_read_sector(uint64_t lba, uint32_t *buf)
++{
++	return msdc_read_blocks(lba, 1, buf);
+ }
+ 
+ /*
+@@ -449,6 +503,29 @@ dandelion_msdc_strategy(buf_t bp)
+ 		uint32_t skip = (uint32_t)(pos % SECTOR);
+ 		uint32_t want = MIN(count - done, SECTOR - skip);
+ 		uint64_t lba = dm.first + pos / SECTOR;
++		/* Whole aligned sectors: up to 128 KiB per CMD18, straight into the buffer. */
++		uint32_t whole = (count - done) / SECTOR;
++		if (is_read && !dm.nomulti && skip == 0 && whole >= 2 &&
++		    ((uintptr_t)(vaddr + done) & 3) == 0) {
++			uint32_t n = MIN(whole, MULTI_MAX);
++			error = msdc_read_blocks(lba, n, (uint32_t *)(void *)(vaddr + done));
++			if (!error) {
++				if (dm.multis++ == 0) {
++					printf("DANDELION MSDC: CMD18 multi-block reads OK (first: lba %llu x%u)\n", lba, n);
++				}
++				done += n * SECTOR;
++				buf_setresid(bp, count - done);
++				continue;
++			}
++			/* Never again: stop the card, clear the host, use CMD17 from now on. */
++			printf("DANDELION MSDC: CMD18 lba %llu x%u failed (%d): single blocks from now on\n",
++			    lba, n, error);
++			dm.nomulti = true;
++			(void)msdc_stop();
++			msdc_wr(MSDC_INT, msdc_rd(MSDC_INT));
++			msdc_wr(MSDC_FIFOCS, FIFOCS_CLR);
++			error = 0;
++		}
+ 		if (is_read) {
+ 			error = msdc_read_sector(lba, sec);
+ 			if (error) {
+@@ -898,6 +975,10 @@ dandelion_msdc_init(void)
+ 			printf("DANDELION MSDC: msdcwrite=1 ignored: \"%s\" is not a writable partition\n", want);
+ 		}
+ 	}
++	int multi = 1;
++	if (PE_parse_boot_argn("msdcmulti", &multi, sizeof(multi)) && !multi) {
++		dm.nomulti = true;
++	}
+ 	dm.ready = true;
+ 	printf("DANDELION MSDC: \"%s\": first sector 0x%llx, %llu MiB, %s\n",
+ 	    want, dm.first, dm.nsectors >> 11, dm.writable ? "READ-WRITE" : "read-only");

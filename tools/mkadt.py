@@ -161,6 +161,14 @@ def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False):
         ('effective-production-status-ap', u32(0)),
         ('certificate-security-mode', u32(1)),
         ('effective-security-mode-sep', u32(1)),
+        # MAC addresses (iBoot fills these from syscfg WMac/BMac/EMac). Without
+        # mac-address-wifi0 libMobileGestalt waits forever for an
+        # IONetworkController to read it from (we have no Wi-Fi driver), so
+        # lsd's first-boot seeding (installation identity) never finishes and
+        # SpringBoard blocks on lsd. Fixed locally administered addresses.
+        ('mac-address-wifi0', bytes.fromhex('02d4e1a50001')),
+        ('mac-address-bluetooth0', bytes.fromhex('02d4e1a50002')),
+        ('mac-address-ethernet0', bytes.fromhex('02d4e1a50003')),
     ], [node('memory-map', [ph()]),
         # Local boot policy (kern_csr.c): SIP relaxed like `csrutil disable`
         # (lp-sip0: untrusted kexts, unrestricted FS, task_for_pid, kernel

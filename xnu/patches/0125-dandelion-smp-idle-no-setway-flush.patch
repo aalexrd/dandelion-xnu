@@ -1,0 +1,40 @@
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index b082a10..57b5771 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -568,7 +568,14 @@ cpu_idle(void)
+ #endif /* MONOTONIC */
+ 
+ 	if (wfi) {
+-#if !defined(APPLE_ARM64_ARCH_FAMILY)
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !defined(ARM64_BOARD_CONFIG_DANDELION)
++		/*
++		 * Not on DANDELION (HackiOS mtk does the same for its generic PSCI
++		 * boards): the A53 clusters are coherent and keep their caches in
++		 * WFI. This would clean+invalidate the whole L1 by set/way at every
++		 * idle: slow, and set/way maintenance is not safe while other cores
++		 * run.
++		 */
+ 		platform_cache_idle_enter();
+ #endif
+ 
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index ad768ae..74039d8 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -252,6 +252,15 @@ pe_init_fiq()
+ 	__builtin_arm_wsr64("ICC_BPR0_EL1", 0);
+ #endif /* SWEET */
+ 	__builtin_arm_wsr64("ICC_PMR_EL1", 0xFF);
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	/*
++	 * No priority left active in this CPU interface (HackiOS mtk
++	 * gic_v3_irq_cpu_init): a core restarted by the firmware, or left in the
++	 * middle of an interrupt, would otherwise never see another one.
++	 */
++	__builtin_arm_wsr64("ICC_AP1R0_EL1", 0);
++	__builtin_arm_isb(ISB_SY);
++#endif
+ 
+ 	// Set EOI mode of this processor
+ 	uint64_t icc_ctlr = __builtin_arm_rsr64("ICC_CTLR_EL1");

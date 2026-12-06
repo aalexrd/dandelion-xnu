@@ -154,6 +154,7 @@ jobs:
                   '0122-dandelion-persistent-console-log.patch',
                   '0123-dandelion-sampler-empty-accelerator.patch',
                   '0124-dandelion-msdc-multiblock-reads.patch',
+                  '0125-dandelion-smp-idle-no-setway-flush.patch',
               ])
           failures = []
           for name in required:

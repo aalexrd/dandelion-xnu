@@ -68,6 +68,6 @@ This fork (`aalexrd/dandelion-xnu`) now targets **dandelion**; the cactus guidan
 
 ## Current next task
 
-**Dandelion:** boot `cpus=8 sweetfb_noconsole=1 sweetfb_hz=30` (MAX_CPU_CLUSTERS 2); find why SpringBoard never replaces the Apple logo (needs a log that survives the console mute), drop bluetoothd/fairplayd.H2 jobs, touch (HackiOS mtk).
+**Dandelion:** boot `cpus=8 sweetfb_noconsole=1 sweetfb_hz=30` (MAX_CPU_CLUSTERS 2); find why SpringBoard never replaces the Apple logo (needs a log that survives the console mute), drop bluetoothd/fairplayd.H2 jobs, touch (HackiOS mtk). NEXT KERNEL BUILD MUST ALSO INCLUDE (user request 2026-12-06): eMMC speed-up: multi-block CMD18 reads (+CMD12) like HackiOS `bsd/dev/redwood_emmc.c` (mtk branch), then DMA; boot to the Apple logo takes ~3 min with single-sector polled CMD17.
 
 Cactus (paused): Stage 26: fix actual XNU early page-table allocation for framebuffer `io_map()` using the observed Stage 25 VA/PA range; rebuild the XNU payload and diagnostic shim, retain COM25 first-exception telemetry, test that the previous `pmap_map_bd` panic is passed, then independently validate visible scanout.

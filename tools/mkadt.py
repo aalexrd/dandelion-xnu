@@ -285,6 +285,11 @@ def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False, w
     ])
 
     product_props = d22ap_product()
+    # The panel is 8-bit sRGB. With the iPhone X's 'P3', WebKit renders page
+    # tiles into 10-bit surfaces this kernel does not provide and Safari pages
+    # stay blank (ios-sunstone tools/mkadt.py).
+    if dandelion and product_props:
+        product_props = [(k, cstr('sRGB') if k == 'artwork-display-gamut' else v) for k, v in product_props]
     product = [node('product', [ph()] + product_props)] if product_props else []
 
     # Identity of the iPhone X whose userland runs here: compatible[0] is

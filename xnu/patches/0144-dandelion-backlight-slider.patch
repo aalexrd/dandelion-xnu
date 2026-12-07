@@ -1,0 +1,168 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index cae65ac..6d2796c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -97,8 +97,16 @@ dandelion_dsi_vm_dcs2(vm_offset_t dsi, uint8_t dcs_cmd, uint8_t a0, uint8_t a1)
+ 	}
+ }
+ 
++/* Panel level (DCS 0x51, 11 bits): what LK leaves us with until iOS sets one. */
++#define DANDELION_BL_PANEL_MAX  2047u
++#define DANDELION_BL_PANEL_MIN  24u             /* the slider's bottom stays readable */
++#define DANDELION_BL_SLIDER_MAX 1023u           /* IODisplayParameters brightness max */
++static uint32_t dandelion_bl_level = 0x5c2u;
++static bool dandelion_bl_lit = true;
++static IOLock *dandelion_bl_lock;               /* made in AppleCLCD::start */
++
+ static void
+-dandelion_set_backlight(bool on)
++dandelion_set_backlight_locked(bool on)
+ {
+ 	static vm_offset_t gpio, dsi;
+ 	static int disabled = -1;
+@@ -126,7 +134,8 @@ dandelion_set_backlight(bool on)
+ 			*(volatile uint32_t *)(gpio + DANDELION_BL_DOUT_SET) = DANDELION_BL_BIT;
+ 		}
+ 		if (dsi != 0) {
+-			dandelion_dsi_vm_dcs2(dsi, 0x51, 0x05, 0xc2);
++			dandelion_dsi_vm_dcs2(dsi, 0x51, (uint8_t)(dandelion_bl_level >> 8),
++			    (uint8_t)(dandelion_bl_level & 0xffu));
+ 		}
+ 	} else {
+ 		if (dsi != 0) {
+@@ -136,7 +145,42 @@ dandelion_set_backlight(bool on)
+ 			*(volatile uint32_t *)(gpio + DANDELION_BL_DOUT_CLR) = DANDELION_BL_BIT;
+ 		}
+ 	}
+-	IOLog("DANDELION BL: %s (dsi=%p)\n", on ? "on" : "off", (void *)dsi);
++	dandelion_bl_lit = on;
++}
++
++static void
++dandelion_set_backlight(bool on)
++{
++	if (dandelion_bl_lock != NULL) {
++		IOLockLock(dandelion_bl_lock);
++	}
++	dandelion_set_backlight_locked(on);
++	if (dandelion_bl_lock != NULL) {
++		IOLockUnlock(dandelion_bl_lock);
++	}
++	IOLog("DANDELION BL: %s (level %u)\n", on ? "on" : "off", dandelion_bl_level);
++}
++
++/* The slider: 0..DANDELION_BL_SLIDER_MAX. Applied now, or at the next display on. */
++static void
++dandelion_set_brightness(uint32_t value)
++{
++	uint32_t level = value * DANDELION_BL_PANEL_MAX / DANDELION_BL_SLIDER_MAX;
++
++	if (level < DANDELION_BL_PANEL_MIN) {
++		level = DANDELION_BL_PANEL_MIN;
++	}
++	if (dandelion_bl_lock == NULL) {
++		return;
++	}
++	IOLockLock(dandelion_bl_lock);
++	if (level != dandelion_bl_level) {
++		dandelion_bl_level = level;
++		if (dandelion_bl_lit) {
++			dandelion_set_backlight_locked(true);
++		}
++	}
++	IOLockUnlock(dandelion_bl_lock);
+ }
+ #endif
+ 
+@@ -223,6 +267,69 @@ class IOAcceleratorES : public IOService {
+ };
+ 
+ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++
++/*
++ * The brightness slider. iOS 16.7 CoreBrightness matches {backlight-control:
++ * true} on a service of class AppleARMBacklight, reads IODisplayParameters
++ * {brightness = {value, min, max}} from it, and writes {brightness = N} back
++ * (as found by github.com/xxcfreedom-creator/ios-sunstone, patch 0105).
++ * Boot-arg dbl=0 leaves the service out.
++ */
++class AppleARMBacklight : public IOService {
++	OSDeclareDefaultStructors(AppleARMBacklight);
++public:
++	void     publishParameters(uint32_t value);
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++void
++AppleARMBacklight::publishParameters(uint32_t value)
++{
++	OSDictionary *params = OSDictionary::withCapacity(1);
++	OSDictionary *br = OSDictionary::withCapacity(3);
++	OSNumber *v = OSNumber::withNumber((unsigned long long)value, 32);
++	OSNumber *mn = OSNumber::withNumber(0ULL, 32);
++	OSNumber *mx = OSNumber::withNumber((unsigned long long)DANDELION_BL_SLIDER_MAX, 32);
++
++	if (params != NULL && br != NULL && v != NULL && mn != NULL && mx != NULL) {
++		br->setObject("value", v);
++		br->setObject("min", mn);
++		br->setObject("max", mx);
++		params->setObject("brightness", br);
++		setProperty("IODisplayParameters", params);
++	}
++	OSSafeReleaseNULL(v);
++	OSSafeReleaseNULL(mn);
++	OSSafeReleaseNULL(mx);
++	OSSafeReleaseNULL(br);
++	OSSafeReleaseNULL(params);
++}
++
++IOReturn
++AppleARMBacklight::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	OSNumber *b = d != NULL ? OSDynamicCast(OSNumber, d->getObject("brightness")) : NULL;
++	static unsigned said;
++
++	/* brightness-nits and friends come too; only {brightness} drives the panel. */
++	if (b != NULL) {
++		uint64_t v = b->unsigned64BitValue();
++
++		if (v > DANDELION_BL_SLIDER_MAX) {
++			v = DANDELION_BL_SLIDER_MAX;
++		}
++		if (said < 16) {
++			said++;
++			IOLog("DANDELION BL: brightness %llu\n", (unsigned long long)v);
++		}
++		publishParameters((uint32_t)v);
++		dandelion_set_brightness((uint32_t)v);
++	}
++	return kIOReturnSuccess;
++}
+ #endif
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+@@ -339,6 +446,21 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	OSSafeReleaseNULL(accel);
+ 
++	uint32_t blOn = 1;
++	(void)PE_parse_boot_argn("dbl", &blOn, sizeof(blOn));
++	dandelion_bl_lock = IOLockAlloc();
++	AppleARMBacklight *bl = (blOn && dandelion_bl_lock != NULL) ? OSTypeAlloc(AppleARMBacklight) : NULL;
++	if (bl != NULL && bl->init()) {
++		bl->setName("backlight");
++		bl->setProperty("backlight-control", true);
++		bl->publishParameters(dandelion_bl_level * DANDELION_BL_SLIDER_MAX / DANDELION_BL_PANEL_MAX);
++		if (bl->attach(this)) {
++			bl->registerService();
++			IOLog("DANDELION BL: AppleARMBacklight published\n");
++		}
++	}
++	OSSafeReleaseNULL(bl);
++
+ 	/*
+ 	 * bluetoothd (boot-arg dbt=1) quits with "No bluetooth on this device" unless a
+ 	 * service named "bluetooth" gives it an address (FindLocalMacAddress). The

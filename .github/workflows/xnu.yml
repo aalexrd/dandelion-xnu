@@ -189,6 +189,7 @@ jobs:
                   '0152-dandelion-wlan-networkstack-keywrap.patch',
                   '0153-dandelion-boot-timing.patch',
                   '0154-dandelion-touch-release-debounce.patch',
+                  '0155-dandelion-skip-rtc-wait.patch',
               ])
           failures = []
           for name in required:

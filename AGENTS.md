@@ -166,3 +166,4 @@ Cactus (paused): Stage 26: fix actual XNU early page-table allocation for frameb
 - `0154-srgb-touchlog` (user): Spanish keyboard behaves the same (so not the English layout): opens shifted, `123` realigns, no number plane; Shift then `123` also drops the shift, i.e. the tap resets the keyboard to its default plane. Reading touch log.
 - **Safari renders pages: PASS** (sRGB gamut ADT fix, `0154-srgb-touchlog`).
 - Touch log of the `123` taps: clean single down/up at logical (65,2267), no moves or dropouts; Shift at (98,2146). The 0154 debounce was not the fix; the fault is in iOS.
+- **Slow start:** `DANDELION BOOT` shows the root search starts at ~45 s and takes no time (0153 guess wrong). `IOKitInitializeTime` waits 30 s for `IORTC`, which nothing publishes. **0155** (untested) skips it and prints `calendar init, no RTC wait`.

@@ -168,6 +168,7 @@ jobs:
                   '0136-dandelion-dsi-bl-rmw.patch',
                   '0137-dandelion-touch-read14-and-diag.patch',
                   '0138-dandelion-touch-irq0-and-poll.patch',
+                  '0139-dandelion-msdc-dma-reads.patch',
               ])
           failures = []
           for name in required:

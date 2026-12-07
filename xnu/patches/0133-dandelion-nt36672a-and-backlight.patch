@@ -1,0 +1,314 @@
+diff --git a/bsd/dev/dandelion_touch.c b/bsd/dev/dandelion_touch.c
+index 0422f4d..f17abb5 100644
+--- a/bsd/dev/dandelion_touch.c
++++ b/bsd/dev/dandelion_touch.c
+@@ -182,9 +182,21 @@ spi_xfer(const uint8_t *tx, uint8_t *rx, unsigned len)
+ 
+ struct nvt_map {
+ 	uint32_t event_buf, boot_rdy, por_cd, r_ilm_csum;
++	uint32_t ilm_des, ilm_len, g_ilm_csum;
++	uint32_t dlm_des, dlm_len, g_dlm_csum;
++	uint32_t bld_crc_en;
++	bool hw_crc;
+ };
+ static const struct nvt_map NT36525 = {
+ 	.event_buf = 0x11A00, .boot_rdy = 0x1F141, .por_cd = 0x1F61C, .r_ilm_csum = 0x1BF00,
++	.hw_crc = false,
++};
++static const struct nvt_map NT36672A = {
++	.event_buf = 0x21C00, .boot_rdy = 0x3F10D, .por_cd = 0, .r_ilm_csum = 0x3F120,
++	.ilm_des = 0x3F128, .ilm_len = 0x3F118, .g_ilm_csum = 0x3F100,
++	.dlm_des = 0x3F12C, .dlm_len = 0x3F130, .g_dlm_csum = 0x3F104,
++	.bld_crc_en = 0x3F30E,
++	.hw_crc = true,
+ };
+ static const struct nvt_map *mm = &NT36525;
+ 
+@@ -363,11 +375,15 @@ parse_bin(const uint8_t *fw, uint32_t fwsize)
+ 			b->bin_addr = le32(&fw[list * 12]);
+ 			b->sram_addr = le32(&fw[4 + list * 12]);
+ 			b->size = le32(&fw[8 + list * 12]);
++			b->crc = mm->hw_crc ? le32(&fw[0x18 + list * 4])
++			    : (b->size ? nvt_checksum(&fw[b->bin_addr], b->size) : 0);
+ 		} else if (list < ilm_dlm + info) {
+ 			pos = 0x30 + 0x10 * (list - ilm_dlm);
+ 			b->sram_addr = le32(&fw[pos]);
+ 			b->size = le32(&fw[pos + 4]);
+ 			b->bin_addr = le32(&fw[pos + 8]);
++			b->crc = mm->hw_crc ? le32(&fw[pos + 12])
++			    : (b->size ? nvt_checksum(&fw[b->bin_addr], b->size) : 0);
+ 		} else {
+ 			pos = bm[1].bin_addr + 0x10 * (list - ilm_dlm - info);
+ 			if (pos + 16 > fwsize) {
+@@ -376,17 +392,44 @@ parse_bin(const uint8_t *fw, uint32_t fwsize)
+ 			b->sram_addr = le32(&fw[pos]);
+ 			b->size = le32(&fw[pos + 4]);
+ 			b->bin_addr = le32(&fw[pos + 8]);
++			b->crc = mm->hw_crc ? le32(&fw[pos + 12])
++			    : (b->size ? nvt_checksum(&fw[b->bin_addr], b->size) : 0);
+ 		}
+ 		if ((uint64_t)b->bin_addr + b->size > fwsize) {
+ 			LOG("partition %u: 0x%x+0x%x beyond the file", list, b->bin_addr, b->size);
+ 			return false;
+ 		}
+-		b->crc = b->size ? nvt_checksum(&fw[b->bin_addr], b->size) : 0;
+ 		LOG("  [%u] bin 0x%x sram 0x%x size 0x%x crc 0x%08x", list, b->bin_addr, b->sram_addr, b->size, b->crc);
+ 	}
+ 	return true;
+ }
+ 
++static void
++nvt_set_bld_crc_bank(uint32_t des_addr, uint32_t sram_addr, uint32_t len_addr, uint32_t size,
++    uint32_t g_csum_addr, uint32_t crc)
++{
++	uint8_t b[5];
++
++	nvt_set_page(des_addr);
++	b[0] = (uint8_t)(des_addr & 0x7f);
++	b[1] = (uint8_t)(sram_addr & 0xff);
++	b[2] = (uint8_t)((sram_addr >> 8) & 0xff);
++	b[3] = (uint8_t)((sram_addr >> 16) & 0xff);
++	nvt_write(b, 4);
++
++	b[0] = (uint8_t)(len_addr & 0x7f);
++	b[1] = (uint8_t)(size & 0xff);
++	b[2] = (uint8_t)((size >> 8) & 0xff);
++	nvt_write(b, 3);
++
++	b[0] = (uint8_t)(g_csum_addr & 0x7f);
++	b[1] = (uint8_t)(crc & 0xff);
++	b[2] = (uint8_t)((crc >> 8) & 0xff);
++	b[3] = (uint8_t)((crc >> 16) & 0xff);
++	b[4] = (uint8_t)((crc >> 24) & 0xff);
++	nvt_write(b, 5);
++}
++
+ static bool
+ nvt_download(const uint8_t *fw, uint32_t fwsize)
+ {
+@@ -397,21 +440,37 @@ nvt_download(const uint8_t *fw, uint32_t fwsize)
+ 		return false;
+ 	}
+ 	for (int attempt = 0; attempt < 3; attempt++) {
+-		nvt_eng_reset();
++		if (!mm->hw_crc) {
++			nvt_eng_reset();
++		}
+ 		nvt_bootloader_reset();
+-		nvt_write_addr(mm->event_buf | 0x60, 0x00);	/* clear fw reset status */
+ 		for (unsigned i = 0; i < partitions; i++) {
+ 			if (bm[i].size) {
+ 				/* the stock driver writes size + 1 bytes */
+ 				nvt_write_block(bm[i].sram_addr, fw + bm[i].bin_addr, bm[i].size + 1);
+ 			}
+ 		}
+-		/* boot ready */
+-		nvt_write_addr(mm->boot_rdy, 1);
+-		delay_ms(5);
+-		nvt_write_addr(mm->boot_rdy, 0);
+-		nvt_write_addr(mm->por_cd, 0xa0);
+-		for (retry = 0; retry <= 10; retry++) {
++		if (mm->hw_crc) {
++			uint8_t en = 0;
++
++			nvt_set_bld_crc_bank(mm->ilm_des, bm[0].sram_addr, mm->ilm_len, bm[0].size,
++			    mm->g_ilm_csum, bm[0].crc);
++			nvt_set_bld_crc_bank(mm->dlm_des, bm[1].sram_addr, mm->dlm_len, bm[1].size,
++			    mm->g_dlm_csum, bm[1].crc);
++			nvt_read(mm->bld_crc_en, &en, 1);
++			nvt_write_addr(mm->bld_crc_en, en | 0x80u);
++			nvt_write_addr(mm->event_buf | 0x60, 0x00);
++			nvt_write_addr(mm->event_buf | 0x50, 0xae);
++			nvt_write_addr(mm->boot_rdy, 1);
++			delay_ms(5);
++		} else {
++			nvt_write_addr(mm->event_buf | 0x60, 0x00);
++			nvt_write_addr(mm->boot_rdy, 1);
++			delay_ms(5);
++			nvt_write_addr(mm->boot_rdy, 0);
++			nvt_write_addr(mm->por_cd, 0xa0);
++		}
++		for (retry = 0; retry <= 20; retry++) {
+ 			memset(st, 0, sizeof(st));
+ 			nvt_read(mm->event_buf | 0x60, st, 5);
+ 			if (st[0] >= 0xa0 && st[0] <= 0xaf) {
+@@ -420,9 +479,12 @@ nvt_download(const uint8_t *fw, uint32_t fwsize)
+ 			delay_ms(10);
+ 		}
+ 		LOG("attempt %d: reset state 0x%02x (%d polls), spi errors %d", attempt, st[0], retry, spi_failed);
+-		if (retry > 10) {
++		if (retry > 20) {
+ 			continue;
+ 		}
++		if (mm->hw_crc) {
++			return true;
++		}
+ 		uint8_t cs[MAX_PART * 4];
+ 		bool ok = true;
+ 		nvt_read(mm->r_ilm_csum, cs, partitions * 4);
+@@ -443,7 +505,7 @@ nvt_download(const uint8_t *fw, uint32_t fwsize)
+ 
+ #define PANEL_W         720
+ #define PANEL_H         1600
+-#define SCALE_TOP       21   /* SweetFramebuffer: 828x1792 shown at 20/23 from row 21 */
++#define SCALE_TOP       20   /* SweetFramebuffer: 1125x2436 shown at 16/25 from row 20 */
+ 
+ static int touch_log;
+ 
+@@ -475,8 +537,8 @@ touch_poll_loop(void)
+ 				continue;
+ 			}
+ 			if (x != last_x[f] || y != last_y[f] || !down[f]) {
+-				int lx = x * 23 / 20;
+-				int ly = (y - SCALE_TOP) * 23 / 20;
++				int lx = x * 25 / 16;
++				int ly = (y - SCALE_TOP) * 25 / 16;
+ 
+ 				if (touch_log) {
+ 					LOG("finger %d %s raw %d,%d -> %d,%d", f, down[f] ? "move" : "down", x, y, lx, ly);
+@@ -492,7 +554,7 @@ touch_poll_loop(void)
+ 				if (touch_log) {
+ 					LOG("finger %d up", f);
+ 				}
+-				sweet_hid_touch_logical(f, 0, last_x[f] * 23 / 20, (last_y[f] - SCALE_TOP) * 23 / 20);
++				sweet_hid_touch_logical(f, 0, last_x[f] * 25 / 16, (last_y[f] - SCALE_TOP) * 25 / 16);
+ 				down[f] = false;
+ 			}
+ 		}
+@@ -527,9 +589,18 @@ touch_thread(__unused void *arg, __unused wait_result_t wr_)
+ 	for (int r = 0; r < 5; r++) {
+ 		nvt_bootloader_reset();
+ 		nvt_read(0x1f64e, id, 7);
+-		LOG("chip id bytes %02x %02x %02x %02x %02x %02x %02x (want .. .. .. 25 65 03 for NT36525B), spi errors %d",
++		LOG("chip id bytes %02x %02x %02x %02x %02x %02x %02x, spi errors %d",
+ 		    id[0], id[1], id[2], id[3], id[4], id[5], id[6], spi_failed);
+-		if (id[3] == 0x25 && id[4] == 0x65 && id[5] == 0x03) {
++		if (id[3] == 0x25 && id[4] == 0x65 && id[5] == 0x03 && id[0] != 0x0b) {
++			mm = &NT36525;
++			break;
++		}
++		if ((id[3] == 0x72 && id[4] == 0x66 && id[5] == 0x03) ||
++		    (id[3] == 0x82 && id[4] == 0x66 && id[5] == 0x03) ||
++		    (id[3] == 0x70 && id[4] == 0x66 && id[5] == 0x03) ||
++		    (id[3] == 0x25 && id[4] == 0x65 && id[5] == 0x03 && id[0] == 0x0b)) {
++			mm = &NT36672A;
++			LOG("matched NT36672A map (hw_crc=1)");
+ 			break;
+ 		}
+ 		delay_ms(10);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 4436ecc..7c3f5fd 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -54,6 +54,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #if defined(ARM64_BOARD_CONFIG_DANDELION)
+ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ #define DANDELION_GPIO_PA       0x10005000u
++#define DANDELION_DISP_PWM_PA   0x1100e000u
+ /* lcd_bl_out (GPIO154): pinmux 0x9a00, bank 4 bit 26, mode reg 0x430 bits [11:8] */
+ #define DANDELION_BL_DIR_SET    0x044u
+ #define DANDELION_BL_DOUT_SET   0x144u
+@@ -61,11 +62,13 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ #define DANDELION_BL_MODE_CLR   0x438u
+ #define DANDELION_BL_BIT        (1u << 26)
+ #define DANDELION_BL_MODE_MASK  (0xfu << 8)
++#define DANDELION_DISP_PWM_EN   0x000u
+ 
+ static void
+ dandelion_set_backlight(bool on)
+ {
+-	static vm_offset_t gpio;
++	static vm_offset_t gpio, pwm;
++	static uint32_t pwm_saved = 1;
+ 	static int disabled = -1;
+ 
+ 	if (disabled < 0) {
+@@ -78,14 +81,28 @@ dandelion_set_backlight(bool on)
+ 	}
+ 	if (gpio == 0) {
+ 		gpio = ml_io_map(DANDELION_GPIO_PA, 0x1000);
+-		if (gpio == 0) {
+-			return;
++		if (gpio != 0) {
++			*(volatile uint32_t *)(gpio + DANDELION_BL_MODE_CLR) = DANDELION_BL_MODE_MASK;
++			*(volatile uint32_t *)(gpio + DANDELION_BL_DIR_SET) = DANDELION_BL_BIT;
+ 		}
+-		*(volatile uint32_t *)(gpio + DANDELION_BL_MODE_CLR) = DANDELION_BL_MODE_MASK;
+-		*(volatile uint32_t *)(gpio + DANDELION_BL_DIR_SET) = DANDELION_BL_BIT;
+ 	}
+-	*(volatile uint32_t *)(gpio + (on ? DANDELION_BL_DOUT_SET : DANDELION_BL_DOUT_CLR)) =
+-	    DANDELION_BL_BIT;
++	if (pwm == 0) {
++		pwm = ml_io_map(DANDELION_DISP_PWM_PA, 0x1000);
++		if (pwm != 0) {
++			uint32_t v = *(volatile uint32_t *)(pwm + DANDELION_DISP_PWM_EN);
++			if (v != 0) {
++				pwm_saved = v;
++			}
++		}
++	}
++	if (gpio != 0) {
++		*(volatile uint32_t *)(gpio + (on ? DANDELION_BL_DOUT_SET : DANDELION_BL_DOUT_CLR)) =
++		    DANDELION_BL_BIT;
++	}
++	if (pwm != 0) {
++		*(volatile uint32_t *)(pwm + DANDELION_DISP_PWM_EN) = on ? pwm_saved : 0;
++	}
++	IOLog("DANDELION BL: %s\n", on ? "on" : "off");
+ }
+ #endif
+ 
+@@ -107,15 +124,9 @@ enum {
+ #define SWEET_FB_NOTIFY_TYPES           8
+ #define SWEET_FB_NOTIFY_VSYNC           5
+ #define SWEET_FB_VSYNC_US               16667
+-#if defined(ARM64_BOARD_CONFIG_DANDELION)
+-#define SWEET_FB_DOT_PITCH              326     /* ppi, as the iPhone XR/11 panel */
+-#define SWEET_FB_LOGICAL_W              828
+-#define SWEET_FB_LOGICAL_H              1792
+-#else
+ #define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
+ #define SWEET_FB_LOGICAL_W              1125
+ #define SWEET_FB_LOGICAL_H              2436
+-#endif
+ #define SWEET_FB_FORMAT_BGRA            0x42475241
+ 
+ class IOMobileFramebuffer : public IOService {
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 36f4466..9a26a7b 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -435,17 +435,10 @@ SweetHIDTouch::start(IOService *provider)
+ 	}
+ 	int native = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+-#if defined(ARM64_BOARD_CONFIG_DANDELION)
+-	fLogicalW = native ? 720 : 828;
+-	fLogicalH = native ? 1600 : 1792;
+-	fOffX = 0;
+-	fOffY = 0;
+-#else
+ 	fLogicalW = native ? 1080 : 1125;
+ 	fLogicalH = native ? 2400 : 2436;
+ 	fOffX = (fLogicalW - 1080) / 2;
+ 	fOffY = (fLogicalH - 2400) / 2;
+-#endif
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+ 	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
+@@ -466,15 +459,9 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
+ 		return;
+ 	}
+-#if defined(ARM64_BOARD_CONFIG_DANDELION)
+-	/* Dandelion passes 0..fLogicalW-1 directly (fOffX == fOffY == 0). */
+-	x = x < 0 ? 0 : (x >= fLogicalW ? fLogicalW - 1 : x);
+-	y = y < 0 ? 0 : (y >= fLogicalH ? fLogicalH - 1 : y);
+-#else
+ 	/* sweet_hid_touch_logical() passes logical-display pixels shifted by -fOff*, so allow the margins. */
+ 	x = x < -fOffX ? -fOffX : (x > 1079 + fOffX ? 1079 + fOffX : x);
+ 	y = y < -fOffY ? -fOffY : (y > 2399 + fOffY ? 2399 + fOffY : y);
+-#endif
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];

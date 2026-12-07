@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+# Stands in for Xcode's iig on the Mac: Xcode 27's output does not compile with
+# xnu-8796, so hand out the files CI (Xcode 16) generated from the same inputs.
+import hashlib, pathlib, shutil, sys
+
+cache = pathlib.Path(__file__).resolve().parent.parent / 'iigcache'
+args = sys.argv[1:sys.argv.index('--')]
+opt = dict(zip(args[::2], args[1::2]))
+src = pathlib.Path(opt['--def'])
+digest = hashlib.sha256(src.read_bytes()).hexdigest()
+known = dict(l.split()[::-1] for l in (cache / 'inputs.sha256').read_text().splitlines())
+if known.get(src.name) != digest:
+    sys.exit(f'iig-cached: {src.name} differs from the cached input; refresh iigcache from CI')
+for key in ('--header', '--impl'):
+    if key in opt:
+        shutil.copyfile(cache / pathlib.Path(opt[key]).name, opt[key])

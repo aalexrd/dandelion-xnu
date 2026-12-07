@@ -416,3 +416,15 @@ int drmGetCap(int fd, uint64_t cap, uint64_t *value) { return fail(ENOTSUP); }
 int drmIsKMS(int fd) { return 0; }
 int drmDropMaster(int fd) { return 0; }
 int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime) { return fail(ENOTSUP); }
+
+/*
+ * Referenced by the upstream powervr DRM winsys, which is linked in but never
+ * used: the kernel only identifies itself as pvrsrvkm.
+ */
+int drmPrimeFDToHandle(int fd, int prime, uint32_t *handle) { return fail(ENOTSUP); }
+int drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle) { return fail(ENOTSUP); }
+int drmSyncobjDestroy(int fd, uint32_t handle) { return fail(ENOTSUP); }
+int drmSyncobjTransfer(int fd, uint32_t dst, uint64_t dst_point, uint32_t src,
+		uint64_t src_point, uint32_t flags) { return fail(ENOTSUP); }
+void vk_drm_syncobj_finish(void) { abort(); }
+void vk_drm_syncobj_get_type(void) { abort(); }

@@ -103,4 +103,14 @@ mkdir -p "$W/pkgconfig-empty"
 	-Dprecomp-compiler=system -Dllvm=disabled -Dzstd=disabled -Dglx=disabled \
 	-Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
 	-Dvulkan-layers= -Dtools= -Dperfetto=false -Dlibunwind=disabled
-ninja -C build-ios src/imagination/vulkan/libvulkan_powervr_mesa.dylib
+# Mesa leaves unimplemented Vulkan entrypoints as undefined weak symbols (NULL on
+# ELF); ld64 needs them looked up at load time. Only for this link, so that meson's
+# configure checks still see missing functions.
+lib=src/imagination/vulkan/libvulkan_powervr_mesa.dylib
+sed -i '' "/^build ${lib//\//\\/}:/,/^\$/ s/^ LINK_ARGS = /&-Wl,-undefined,dynamic_lookup /" build-ios/build.ninja
+grep -q 'dynamic_lookup' build-ios/build.ninja
+ninja -C build-ios $lib
+# a strong symbol looked up at load time would stop the library from loading
+if xcrun nm -m "build-ios/$lib" | grep 'dynamically looked up' | grep -v ' weak '; then
+	echo "unresolved symbols above"; exit 1
+fi

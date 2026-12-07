@@ -1,0 +1,42 @@
+diff --git a/bsd/dev/dandelion_touch.c b/bsd/dev/dandelion_touch.c
+index 65fee1d..f978045 100644
+--- a/bsd/dev/dandelion_touch.c
++++ b/bsd/dev/dandelion_touch.c
+@@ -544,6 +544,10 @@ touch_poll_loop(void)
+ 	uint8_t d[14];
+ 	uint8_t last_raw[6] = {0};
+ 	bool down[10] = {false};
++	/* A finger is up only after it has been missing for UP_TICKS (8 ms each). */
++	unsigned seen_at[10] = {0}, dropouts = 0;
++	bool missing[10] = {false};
++	const unsigned UP_TICKS = 5;
+ 	int last_x[10] = {0}, last_y[10] = {0};
+ 	unsigned bad = 0, raw_logs = 0, ticks = 0, irq_edges = 0, edge_logs = 0;
+ 	unsigned prev_irq0 = rd(gpio, 0x200u) & 1u;
+@@ -608,6 +612,14 @@ touch_poll_loop(void)
+ 				int y = (p[2] << 4) + (p[3] & 0xf);
+ 				int f = (int)id - 1;
+ 				seen[f] = true;
++				seen_at[f] = ticks;
++				if (missing[f]) {
++					missing[f] = false;
++					if (dropouts < 20) {
++						dropouts++;
++						LOG("finger %d dropout ignored", f);
++					}
++				}
+ 				if (x >= PANEL_W + 64 || y >= PANEL_H + 64) {
+ 					bad++;
+ 					continue;
+@@ -626,7 +638,10 @@ touch_poll_loop(void)
+ 				}
+ 			}
+ 			for (int f = 0; f < 10; f++) {
+-				if (down[f] && !seen[f]) {
++				if (down[f] && !seen[f] && ticks - seen_at[f] < UP_TICKS) {
++					missing[f] = true;
++				} else if (down[f] && !seen[f]) {
++					missing[f] = false;
+ 					if (touch_log) {
+ 						LOG("finger %d up", f);
+ 					}

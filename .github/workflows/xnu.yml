@@ -188,6 +188,7 @@ jobs:
                   '0151-dandelion-gpu-ddk-services.patch',
                   '0152-dandelion-wlan-networkstack-keywrap.patch',
                   '0153-dandelion-boot-timing.patch',
+                  '0154-dandelion-touch-release-debounce.patch',
               ])
           failures = []
           for name in required:

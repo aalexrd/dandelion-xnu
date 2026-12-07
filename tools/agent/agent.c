@@ -32,6 +32,8 @@
 #include <time.h>
 #include <unistd.h>
 
+int proc_kmsgbuf(void *buffer, uint32_t buffersize);	/* libsystem_kernel */
+
 #ifndef HOME_DIR	/* overridden for host testing */
 #define HOME_DIR	"/usr/local/dandelion"
 #define JOB_DIR		"/private/var/tmp/dandelion-job"
@@ -136,20 +138,27 @@ static void clear_job_dir(void)
 
 static void send_klog(int sock)
 {
-	size_t len = 0;
+	int size = 0, n;
+	size_t len = sizeof(size);
 	char *buf;
 
-	if (sysctlbyname("kern.msgbuf", NULL, &len, NULL, 0) != 0 ||
-	    (buf = malloc(len)) == NULL) {
+	/* kern.msgbuf is only the size of the ring; proc_kmsgbuf reads it */
+	if (sysctlbyname("kern.msgbuf", &size, &len, NULL, 0) != 0 || size <= 0 ||
+	    (buf = malloc(size)) == NULL) {
 		dprintf(sock, "kern.msgbuf: %s\n", strerror(errno));
 		return;
 	}
-	if (sysctlbyname("kern.msgbuf", buf, &len, NULL, 0) != 0)
-		dprintf(sock, "kern.msgbuf: %s\n", strerror(errno));
-	else
-		for (size_t i = 0; i < len; i++)	/* the ring holds NULs */
+	n = proc_kmsgbuf(buf, size);
+	if (n <= 0) {
+		dprintf(sock, "proc_kmsgbuf: %s\n", strerror(errno));
+	} else {
+		int out = 0;
+
+		for (int i = 0; i < n; i++)	/* the ring holds NULs */
 			if (buf[i])
-				write_all(sock, buf + i, 1);
+				buf[out++] = buf[i];
+		write_all(sock, buf, out);
+	}
 	free(buf);
 }
 

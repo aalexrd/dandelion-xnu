@@ -1,0 +1,35 @@
+diff --git a/dandelion_ddk/port/env/os_pmr.c b/dandelion_ddk/port/env/os_pmr.c
+index 65a4384..e17ad68 100644
+--- a/dandelion_ddk/port/env/os_pmr.c
++++ b/dandelion_ddk/port/env/os_pmr.c
+@@ -98,6 +98,7 @@ PVRSRV_ERROR PhysmemNewOSRamBackedPMR(PVRSRV_DEVICE_NODE *psDevNode, IMG_DEVMEM_
+ 	DGPU_PMR *p;
+ 	IMG_UINT64 backed = (IMG_UINT64)uiChunkSize * ui32NumPhysChunks;
+ 	PVRSRV_ERROR eError;
++	PHYS_HEAP *psPhysHeap;
+ 
+ 	PVR_UNREFERENCED_PARAMETER(uiPid);
+ 	if (uiLog2PageSize > 21 || backed > OSGetRAMSize() / 4 ||
+@@ -127,8 +128,21 @@ PVRSRV_ERROR PhysmemNewOSRamBackedPMR(PVRSRV_DEVICE_NODE *psDevNode, IMG_DEVMEM_
+ 		mb();
+ 	}
+ 
++	/*
++	 * The same choice as physmem_osmem_linux.c. The host-memory device node has
++	 * only a CPU_LOCAL heap, and PMRCreatePMR dereferences what it is given.
++	 */
++	psPhysHeap = psDevNode->apsPhysHeap[PVRSRV_CHECK_FW_LOCAL(uiFlags) ? PVRSRV_DEVICE_PHYS_HEAP_FW_LOCAL :
++	        PVRSRV_CHECK_CPU_LOCAL(uiFlags) ? PVRSRV_DEVICE_PHYS_HEAP_CPU_LOCAL :
++	        PVRSRV_DEVICE_PHYS_HEAP_GPU_LOCAL];
++	if (psPhysHeap == NULL)
++	{
++		Finalize(p);
++		return PVRSRV_ERROR_INVALID_PARAMS;
++	}
++
+ 	eError = PMRCreatePMR(psDevNode,
+-	                      psDevNode->apsPhysHeap[PVRSRV_DEVICE_PHYS_HEAP_GPU_LOCAL],
++	                      psPhysHeap,
+ 	                      uiSize, uiChunkSize, ui32NumPhysChunks, ui32NumVirtChunks,
+ 	                      pui32MappingTable, uiLog2PageSize,
+ 	                      (PMR_FLAGS_T)(uiFlags & PVRSRV_MEMALLOCFLAGS_PMRFLAGSMASK),

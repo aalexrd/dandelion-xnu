@@ -1,0 +1,44 @@
+# img-pvr's Vulkan driver for iOS arm64, over our PowerVR user client (gpu/userspace).
+# img-pvr's own AGENTS.md asks AI agents not to modify src/imagination: this
+# workflow only compiles it.
+name: mesa
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "gpu/**"
+      - ".github/workflows/mesa.yml"
+
+concurrency:
+  group: mesa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          brew install meson ninja bison flex pkg-config llvm libclc spirv-llvm-translator spirv-tools
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q mako packaging pyyaml
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Check tool
+        run: gpu/userspace/build-dpvrtest.sh "$RUNNER_TEMP/out"
+      - name: Vulkan driver
+        run: |
+          gpu/userspace/build-mesa-ios.sh "$RUNNER_TEMP/mesa"
+          cp "$RUNNER_TEMP/mesa/img-pvr/build-ios/src/imagination/vulkan/libvulkan_powervr_mesa.dylib" "$RUNNER_TEMP/out/"
+      - name: Meson logs
+        if: failure()
+        run: cat "$RUNNER_TEMP"/mesa/img-pvr/build-*/meson-logs/meson-log.txt 2>/dev/null | tail -150
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mesa-ios
+          path: ${{ runner.temp }}/out
+          if-no-files-found: warn

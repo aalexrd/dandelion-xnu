@@ -1,0 +1,875 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 88c4142..f61b164 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -108,6 +108,7 @@ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/dandelion_msdc.c		standard
+ bsd/dev/dandelion_keys.c		standard
+ bsd/dev/dandelion_wmt.c			standard
++bsd/dev/dandelion_bt.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/dandelion_bt.c b/bsd/dev/dandelion_bt.c
+new file mode 100644
+index 0000000..910c139
+--- /dev/null
++++ b/bsd/dev/dandelion_bt.c
+@@ -0,0 +1,819 @@
++/*
++ * Redmi 10A (dandelion, MT6765) -- Bluetooth HCI for iOS's bluetoothd, over
++ * the CONNSYS controller that bsd/dev/dandelion_wmt.c (0127) brings up.
++ *
++ * DRAFT (0128).  Not run on the phone yet.  Off unless BOTH dwifi=6 and
++ * dbt=1 are given; then, after the WMT thread's Bluetooth self-test, the
++ * thread stays here for good, carrying H4 packets both ways:
++ *
++ *   bluetoothd --PF_SYSTEM SOCK_STREAM--> kernel control "com.apple.uart.sk.bluetooth"
++ *              getsockopt 0x40105412 (IOAOSSKYGETCHANNELUUID) -> the nexus UUID below
++ *   bluetoothd --os_channel_create-----> Skywalk kernel pipe (NEXUS_TYPE_KERNEL_PIPE)
++ *              user TX ring: one H4 packet a slot -> STP task 0 (BT_TASK_INDX) -> BTIF
++ *              BTIF -> STP task 0 -> one H4 packet a slot -> user RX ring
++ *   also /dev/cu.bluetooth and /dev/uart.bluetooth: a plain byte stream of the same H4, for tests
++ *   (bluetoothd's "H4" serial transport does not match a driver on iOS 16; "H4BC" -- the control +
++ *   Skywalk path above -- is the one it uses.  [MX] run 612)
++ *
++ * What MediaTek's own stack does here: bt/mt66xx/legacy/stp_chrdev_bt.c ([JK]) -- /dev/stpbt carries raw H4
++ * (type byte first) as STP task 0 payloads (mtk_wcn_stp_send_data(buf, count, BT_TASK_INDX)); the controller
++ * is switched on by WMT_FUNC_CTRL(0, 1) (dandelion_wmt_func_ctrl).
++ *
++ * The iOS side ([MX] docs/bluetooth-x6826b.md, docs/bluetooth-mtk-porting.md, bsd/dev/redwood_btsk.c and
++ * redwood_connsys.c bt_quirks, MIT License, Copyright (c) 2026 Yousef13710 & HakiOS Contributors):
++ * bluetoothd from iOS 16.5 reached PoweredOn and LE scans on an MT6768 + MT6631 behind exactly this
++ * transport, given:
++ *   - the answers bt_quirks() below rewrites (Broadcom vendor commands answered as done, etc.);
++ *   - in user space: BlueTool's "boot"/"init" answered as done (Broadcom firmware loading is meaningless
++ *     here -- NOT in this kernel patch), keybagd/securityd up, and a Bluetooth address: the registry's
++ *     local-mac-address of a "bluetooth" node, or the boot-arg wlan.debug.generate-mac=1 ([MX] run 607).
++ * Those user-space parts are NOT part of this draft; see REPORT.md.  iOS 16.7 is assumed to behave as
++ * 16.5 (UNVERIFIED).
++ *
++ * Log prefix "DANDELION WMT: bt:".
++ */
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++#include <sys/select.h>
++#include <sys/ioctl.h>
++#include <sys/termios.h>
++#include <sys/ttycom.h>
++#include <sys/errno.h>
++#include <sys/kern_control.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/random.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <libkern/libkern.h>
++#include <miscfs/devfs/devfs.h>
++#include <pexpert/pexpert.h>
++#include <skywalk/os_skywalk_private.h>
++#include <uuid/uuid.h>
++#include "dandelion_wmt.h"
++
++#define LOG(fmt, ...) printf("DANDELION WMT: bt: " fmt "\n", ##__VA_ARGS__)
++
++static LCK_GRP_DECLARE(dbt_grp, "dandelion-bt");
++static LCK_MTX_DECLARE(dbt_mtx, &dbt_grp);
++
++#define DBT_TXQ         16384u          /* written by bluetoothd / the device, not yet sent */
++#define DBT_RXQ         65536u          /* from the controller, not yet read */
++static uint8_t dbt_txq[DBT_TXQ];
++static unsigned dbt_txq_n;
++static uint8_t dbt_dev[DBT_RXQ];        /* /dev/cu.bluetooth's byte stream */
++static unsigned dbt_dev_head, dbt_dev_n;
++static struct selinfo dbt_sel;
++static unsigned dbt_opens;
++static bool dbt_stop;
++static uint8_t dbt_vsc_sub;             /* first parameter of the last 0xfce2 command sent */
++static uint32_t dbt_said_in, dbt_said_out;
++
++/* ---- H4 framing ------------------------------------------------------------------------------------------ */
++
++/* the length of the H4 packet at the head of `b`, 0 while its header is incomplete, 1 for a stray byte */
++static unsigned
++dbt_h4_length(const uint8_t *b, unsigned have)
++{
++	if (have < 1) {
++		return 0;
++	}
++	switch (b[0]) {
++	case 1:         /* command: opcode 2, length 1 */
++		return have >= 4 ? 4u + b[3] : 0;
++	case 2:         /* ACL: handle 2, length 2 */
++		return have >= 5 ? 5u + ((unsigned)b[3] | ((unsigned)b[4] << 8)) : 0;
++	case 3:         /* SCO: handle 2, length 1 */
++		return have >= 4 ? 4u + b[3] : 0;
++	case 4:         /* event: code 1, length 1 */
++		return have >= 3 ? 3u + b[2] : 0;
++	case 5:         /* ISO: handle 2, length 2 (14 bits) */
++		return have >= 5 ? 5u + (((unsigned)b[3] | ((unsigned)b[4] << 8)) & 0x3fffu) : 0;
++	default:
++		return 1;
++	}
++}
++
++static void
++dbt_dump(const char *dir, const uint8_t *b, unsigned n, uint32_t *said)
++{
++	char hex[3 * 33 + 8];
++
++	if (*said >= 200u) {
++		return;
++	}
++	(*said)++;
++	dandelion_wmt_hex(hex, sizeof(hex), b, n);
++	LOG("%s %u:%s", dir, n, hex);
++}
++
++/*
++ * The answers Apple's (Broadcom-minded) stack will not take as the MediaTek controller gives them.
++ * Adapted from [MX] redwood_connsys.c bt_quirks (MIT), found against bluetoothd 16.5 on an MT6631:
++ *  1. vendor commands (OGF 0x3f) answered "Unknown HCI Command" (Command Status 04 0f 04 01 01 <op>) ->
++ *     Command Complete status 0, plus the data bluetoothd's parser reads: 1 byte for 0xfd48, 16 for
++ *     0xfce2 sub 0x15/0x36, 64 (first 0x51) for 0xfd1b, none otherwise ([MX] runs 626-673: "VSC stall",
++ *     reason 3602, restarts bluetoothd every ~17 s otherwise);
++ *  2. Write_Default_Erroneous_Data_Reporting (0x0c5b) unknown -> completed ([MX] run 619);
++ *  3. Read_Local_Supported_Commands: the LE octets 25-28, 18 bits 2-3 and 24 bits 5-6 OR-ed in ([MX] 616-617);
++ *  4. LE scan parameter/enable "command disallowed" (0x0c) -> 0 ([MX], same function).
++ * UNVERIFIED for MT6765's controller and iOS 16.7: each rule only fires on the exact bytes it matches.
++ */
++static unsigned
++dbt_quirks(uint8_t *p, unsigned n, unsigned room)
++{
++	static const uint8_t le_commands[4] = { 0xf7, 0xff, 0xff, 0x7f };
++
++	if (n == 7 && p[0] == 0x04 && p[1] == 0x0f && p[2] == 0x04 && p[3] == 0x01 && p[4] == 0x01 && (p[6] >> 2) == 0x3f) {
++		const bool antenna = p[5] == 0xe2 && p[6] == 0xfc && (dbt_vsc_sub == 0x15 || dbt_vsc_sub == 0x36);
++		const bool cal = p[5] == 0x1b && p[6] == 0xfd;
++		const bool one = p[5] == 0x48 && p[6] == 0xfd;
++		unsigned extra = cal ? 64u : (antenna ? 16u : (one ? 1u : 0u));
++
++		if (7u + extra > room) {
++			extra = room - 7u;
++		}
++		p[1] = 0x0e;
++		p[2] = (uint8_t)(4u + extra);
++		p[4] = p[5];
++		p[5] = p[6];
++		p[6] = 0x00;
++		for (unsigned i = 0; i < extra; i++) {
++			p[7 + i] = 0;
++		}
++		if (cal && extra > 0) {
++			p[7] = 0x51;
++		}
++		LOG("vendor command %02x%02x answered as done (+%u bytes)", p[5], p[4], extra);
++		return 7u + extra;
++	}
++	if (n == 7 && p[0] == 0x04 &&
++	    ((p[1] == 0x0f && p[2] == 0x04 && p[3] != 0x00 && p[4] == 0x01 && p[5] == 0x5b && p[6] == 0x0c) ||
++	    (p[1] == 0x0e && p[2] == 0x04 && p[4] == 0x5b && p[5] == 0x0c && p[6] != 0x00))) {
++		p[1] = 0x0e;
++		p[2] = 0x04;
++		p[3] = 0x01;
++		p[4] = 0x5b;
++		p[5] = 0x0c;
++		p[6] = 0x00;
++		return 7;
++	}
++	if (n >= 7u + 64u && memcmp(p, "\x04\x0e\x44\x01\x02\x10\x00", 7) == 0) {
++		for (unsigned i = 0; i < 4u; i++) {
++			p[7 + 25 + i] |= le_commands[i];
++		}
++		p[7 + 18] |= 0x0c;
++		p[7 + 24] |= 0x60;
++	}
++	if (n == 7 && p[0] == 0x04 && p[1] == 0x0e && p[2] == 0x04 && p[3] == 0x01 && p[5] == 0x20 &&
++	    (p[4] == 0x0b || p[4] == 0x0c) && p[6] == 0x0c) {
++		p[6] = 0x00;
++	}
++	return n;
++}
++
++/* ---- the Skywalk kernel pipe (adapted from [MX] redwood_btsk.c, MIT; pattern of nx_kpipe_loopback.c) ----- */
++
++#define DBT_SKQ         16384u
++static uint8_t dbt_skq[DBT_SKQ];        /* whole H4 packets, each preceded by its length (2 bytes LE) */
++static unsigned dbt_skq_head, dbt_skq_n;
++static nexus_controller_t dbt_ncd;
++static uuid_t dbt_dom_uuid, dbt_prov_uuid, dbt_nx_uuid;
++static bool dbt_nx_ready;
++static uintptr_t dbt_nx_ctx;
++static kern_channel_ring_t dbt_rxring;
++static kern_pbufpool_t dbt_tx_pp, dbt_rx_pp;
++
++static void dbt_queue_tx(const uint8_t *b, unsigned n);
++
++static errno_t
++dbt_dom_init(__unused kern_nexus_domain_provider_t d)
++{
++	return 0;
++}
++
++static void
++dbt_dom_fini(__unused kern_nexus_domain_provider_t d)
++{
++}
++
++static errno_t
++dbt_pre_connect(__unused kern_nexus_provider_t prov, proc_t p, kern_nexus_t nx, nexus_port_t port, kern_channel_t ch,
++    void **ch_ctx)
++{
++	errno_t e = kern_nexus_get_pbufpool(nx, &dbt_tx_pp, &dbt_rx_pp);
++
++	*ch_ctx = ch;
++	LOG("channel: pre_connect by pid %d port %u (pbufpools %d)", proc_pid(p), port, e);
++	return 0;
++}
++
++static errno_t
++dbt_connected(__unused kern_nexus_provider_t prov, __unused kern_nexus_t nx, __unused kern_channel_t ch)
++{
++	LOG("channel: connected");
++	return 0;
++}
++
++static void
++dbt_pre_disconnect(__unused kern_nexus_provider_t prov, __unused kern_nexus_t nx, __unused kern_channel_t ch)
++{
++	LOG("channel: pre_disconnect");
++}
++
++static void
++dbt_disconnected(__unused kern_nexus_provider_t prov, __unused kern_nexus_t nx, __unused kern_channel_t ch)
++{
++	LOG("channel: disconnected");
++}
++
++static errno_t
++dbt_ring_init(__unused kern_nexus_provider_t prov, __unused kern_nexus_t nx, __unused kern_channel_t ch,
++    kern_channel_ring_t ring, boolean_t is_tx, void **ring_ctx)
++{
++	lck_mtx_lock(&dbt_mtx);
++	if (!is_tx) {
++		dbt_rxring = ring;
++	}
++	lck_mtx_unlock(&dbt_mtx);
++	*ring_ctx = ring;
++	LOG("channel: %s ring made", is_tx ? "TX" : "RX");
++	return 0;
++}
++
++static void
++dbt_ring_fini(__unused kern_nexus_provider_t prov, __unused kern_nexus_t nx, kern_channel_ring_t ring)
++{
++	lck_mtx_lock(&dbt_mtx);
++	if (ring == dbt_rxring) {
++		dbt_rxring = NULL;
++	}
++	lck_mtx_unlock(&dbt_mtx);
++}
++
++static errno_t
++dbt_slot_init(__unused kern_nexus_provider_t prov, __unused kern_nexus_t nx, __unused kern_channel_ring_t ring,
++    channel_slot_t slot, __unused uint32_t slot_id, struct kern_slot_prop **prop, void **slot_ctx)
++{
++	*prop = NULL;
++	*slot_ctx = slot;
++	return 0;
++}
++
++static void
++dbt_slot_fini(__unused kern_nexus_provider_t prov, __unused kern_nexus_t nx, __unused kern_channel_ring_t ring,
++    __unused channel_slot_t slot, __unused uint32_t slot_id)
++{
++}
++
++/* bluetoothd's packets, one H4 packet a slot, into the TX queue the WMT thread drains */
++static errno_t
++dbt_sync_tx(__unused kern_nexus_provider_t prov, __unused kern_nexus_t nx, kern_channel_ring_t ring, __unused uint32_t flags)
++{
++	kern_channel_slot_t slot = kern_channel_get_next_slot(ring, NULL, NULL), last = NULL;
++
++	while (slot != NULL) {
++		kern_packet_t ph = kern_channel_slot_get_packet(ring, slot);
++
++		if (ph != 0) {
++			kern_buflet_t buf = kern_packet_get_next_buflet(ph, NULL);
++
++			if (buf != NULL) {
++				uint8_t *base = kern_buflet_get_data_address(buf);
++				uint16_t len = kern_buflet_get_data_length(buf), off = kern_buflet_get_data_offset(buf);
++
++				if (base != NULL && len > 0) {
++					dbt_queue_tx(base + off, len);
++				}
++			}
++			(void)kern_channel_slot_detach_packet(ring, slot, ph);
++			if (dbt_tx_pp != NULL) {
++				kern_pbufpool_free(dbt_tx_pp, ph);
++			}
++		}
++		last = slot;
++		slot = kern_channel_get_next_slot(ring, slot, NULL);
++	}
++	if (last != NULL) {
++		kern_channel_advance_slot(ring, last);
++	}
++	(void)kern_channel_reclaim(ring);
++	return 0;
++}
++
++/* the controller's packets to bluetoothd, one H4 packet a slot */
++static errno_t
++dbt_sync_rx(__unused kern_nexus_provider_t prov, __unused kern_nexus_t nx, kern_channel_ring_t ring, __unused uint32_t flags)
++{
++	kern_channel_slot_t slot, last = NULL;
++
++	(void)kern_channel_reclaim(ring);
++	slot = kern_channel_get_next_slot(ring, NULL, NULL);
++	lck_mtx_lock(&dbt_mtx);
++	while (slot != NULL && dbt_skq_n >= 2u && dbt_rx_pp != NULL) {
++		kern_packet_t ph = 0;
++		kern_buflet_t buf;
++		uint8_t *base;
++		unsigned room, n = (unsigned)dbt_skq[dbt_skq_head] | ((unsigned)dbt_skq[(dbt_skq_head + 1u) % DBT_SKQ] << 8);
++
++		if (kern_pbufpool_alloc_nosleep(dbt_rx_pp, 1, &ph) != 0 || ph == 0) {
++			break;
++		}
++		buf = kern_packet_get_next_buflet(ph, NULL);
++		base = buf != NULL ? kern_buflet_get_data_address(buf) : NULL;
++		room = buf != NULL ? kern_buflet_get_data_limit(buf) : 0;
++		if (base == NULL || room < n) {
++			LOG("channel: an RX packet of %u bytes does not fit a slot of %u: dropped", n, room);
++			kern_pbufpool_free(dbt_rx_pp, ph);
++			dbt_skq_head = (dbt_skq_head + 2u + n) % DBT_SKQ;
++			dbt_skq_n -= 2u + n;
++			continue;
++		}
++		for (unsigned i = 0; i < n; i++) {
++			base[i] = dbt_skq[(dbt_skq_head + 2u + i) % DBT_SKQ];
++		}
++		dbt_skq_head = (dbt_skq_head + 2u + n) % DBT_SKQ;
++		dbt_skq_n -= 2u + n;
++		(void)kern_buflet_set_data_offset(buf, 0);
++		(void)kern_buflet_set_data_length(buf, (uint16_t)n);
++		(void)kern_packet_finalize(ph);
++		if (kern_channel_slot_attach_packet(ring, slot, ph) != 0) {
++			kern_pbufpool_free(dbt_rx_pp, ph);
++			break;
++		}
++		last = slot;
++		slot = kern_channel_get_next_slot(ring, slot, NULL);
++	}
++	lck_mtx_unlock(&dbt_mtx);
++	if (last != NULL) {
++		kern_channel_advance_slot(ring, last);
++	}
++	return 0;
++}
++
++static void
++dbt_nexus_init(void)
++{
++	nexus_attr_t nxa = NULL;
++	errno_t e;
++	struct kern_nexus_domain_provider_init dom = {
++		.nxdpi_version = KERN_NEXUS_DOMAIN_PROVIDER_CURRENT_VERSION,
++		.nxdpi_flags = 0,
++		.nxdpi_init = dbt_dom_init,
++		.nxdpi_fini = dbt_dom_fini,
++	};
++	struct kern_nexus_provider_init prov = {
++		.nxpi_version = KERN_NEXUS_DOMAIN_PROVIDER_CURRENT_VERSION,
++		.nxpi_flags = NXPIF_VIRTUAL_DEVICE,
++		.nxpi_pre_connect = dbt_pre_connect,
++		.nxpi_connected = dbt_connected,
++		.nxpi_pre_disconnect = dbt_pre_disconnect,
++		.nxpi_disconnected = dbt_disconnected,
++		.nxpi_ring_init = dbt_ring_init,
++		.nxpi_ring_fini = dbt_ring_fini,
++		.nxpi_slot_init = dbt_slot_init,
++		.nxpi_slot_fini = dbt_slot_fini,
++		.nxpi_sync_tx = dbt_sync_tx,
++		.nxpi_sync_rx = dbt_sync_rx,
++		.nxpi_tx_doorbell = NULL,
++	};
++	struct kern_nexus_init nxi = {
++		.nxi_version = KERN_NEXUS_CURRENT_VERSION,
++		.nxi_flags = 0,
++		.nxi_tx_pbufpool = NULL,
++		.nxi_rx_pbufpool = NULL,
++	};
++
++	read_random(&dbt_nx_ctx, sizeof(dbt_nx_ctx));
++	e = kern_nexus_register_domain_provider(NEXUS_TYPE_KERNEL_PIPE, (const uint8_t *)"dandelion_bt", &dom, sizeof(dom),
++	    &dbt_dom_uuid);
++	if (e == 0) {
++		e = kern_nexus_controller_create(&dbt_ncd);
++	}
++	if (e == 0) {
++		e = kern_nexus_attr_create(&nxa);
++	}
++	if (e != 0) {
++		LOG("Skywalk: domain/controller/attr failed (%d)", e);
++		return;
++	}
++	(void)kern_nexus_attr_set(nxa, NEXUS_ATTR_ANONYMOUS, 1);
++	(void)kern_nexus_attr_set(nxa, NEXUS_ATTR_TX_RINGS, 1);
++	(void)kern_nexus_attr_set(nxa, NEXUS_ATTR_RX_RINGS, 1);
++	(void)kern_nexus_attr_set(nxa, NEXUS_ATTR_TX_SLOTS, 64);
++	(void)kern_nexus_attr_set(nxa, NEXUS_ATTR_RX_SLOTS, 64);
++	(void)kern_nexus_attr_set(nxa, NEXUS_ATTR_SLOT_BUF_SIZE, 2048);
++	e = kern_nexus_controller_register_provider(dbt_ncd, dbt_dom_uuid, (const uint8_t *)"com.apple.nexus.dandelion_bt", &prov,
++	    sizeof(prov), nxa, &dbt_prov_uuid);
++	kern_nexus_attr_destroy(nxa);
++	if (e == 0) {
++		e = kern_nexus_controller_alloc_provider_instance(dbt_ncd, dbt_prov_uuid, (const void *)dbt_nx_ctx, NULL,
++		    &dbt_nx_uuid, &nxi);
++	}
++	if (e != 0) {
++		LOG("Skywalk: provider/instance failed (%d)", e);
++		return;
++	}
++	lck_mtx_lock(&dbt_mtx);
++	dbt_nx_ready = true;
++	lck_mtx_unlock(&dbt_mtx);
++	{
++		uuid_string_t text;
++
++		uuid_unparse_upper(dbt_nx_uuid, text);
++		LOG("Skywalk kernel pipe %s up", text);
++	}
++}
++
++/* one packet to bluetoothd's RX ring */
++static void
++dbt_nexus_deliver(const uint8_t *b, unsigned n)
++{
++	kern_channel_ring_t ring;
++
++	lck_mtx_lock(&dbt_mtx);
++	if (!dbt_nx_ready || DBT_SKQ - dbt_skq_n < 2u + n) {
++		lck_mtx_unlock(&dbt_mtx);
++		return;
++	}
++	dbt_skq[(dbt_skq_head + dbt_skq_n) % DBT_SKQ] = (uint8_t)(n & 0xffu);
++	dbt_skq[(dbt_skq_head + dbt_skq_n + 1u) % DBT_SKQ] = (uint8_t)(n >> 8);
++	for (unsigned i = 0; i < n; i++) {
++		dbt_skq[(dbt_skq_head + dbt_skq_n + 2u + i) % DBT_SKQ] = b[i];
++	}
++	dbt_skq_n += 2u + n;
++	ring = dbt_rxring;
++	lck_mtx_unlock(&dbt_mtx);
++	if (ring != NULL) {
++		(void)kern_channel_notify(ring, 0);
++	}
++}
++
++/* ---- the kernel control bluetoothd's H4BC transport looks up ([MX] runs 611-613) ---------------------------- */
++
++static kern_ctl_ref dbt_ctl;
++
++static errno_t
++dbt_ctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, __unused void **unitinfo)
++{
++	char name[32] = "";
++
++	proc_selfname(name, sizeof(name));
++	LOG("control connected by %s (pid %d), unit %u", name, proc_selfpid(), sac->sc_unit);
++	return 0;
++}
++
++static errno_t
++dbt_ctl_disconnect(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitinfo)
++{
++	LOG("control unit %u disconnected", unit);
++	return 0;
++}
++
++/* bytes on the socket itself: the same H4 queue (bluetoothd uses the channel, [MX]) */
++static errno_t
++dbt_ctl_send(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *unitinfo, mbuf_t m, __unused int flags)
++{
++	for (mbuf_t part = m; part != NULL; part = mbuf_next(part)) {
++		dbt_queue_tx((const uint8_t *)mbuf_data(part), (unsigned)mbuf_len(part));
++	}
++	mbuf_freem(m);
++	return 0;
++}
++
++static errno_t
++dbt_ctl_setopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *unitinfo, int opt, void *data, size_t len)
++{
++	char hex[3 * 33 + 8];
++
++	dandelion_wmt_hex(hex, sizeof(hex), (const uint8_t *)data, (unsigned)(len > 32 ? 32 : len));
++	LOG("control setsockopt %#x, %zu bytes:%s (IOAOSSKYSETCHANNELSPEC is taken and ignored)", (unsigned)opt, len, hex);
++	return 0;
++}
++
++/* IOAOSSKYGETCHANNELUUID: getsockopt 0x40105412, 16 bytes -- the kernel pipe's nexus UUID */
++static errno_t
++dbt_ctl_getopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *unitinfo, int opt, void *data, size_t *len)
++{
++	bool have = (unsigned)opt == 0x40105412u && *len >= sizeof(uuid_t) && dbt_nx_ready;
++
++	LOG("control getsockopt %#x (room %zu): %s", (unsigned)opt, *len, have ? "the channel's UUID" : "nothing");
++	if (have) {
++		uuid_copy(*(uuid_t *)data, dbt_nx_uuid);
++		*len = sizeof(uuid_t);
++	} else {
++		*len = 0;
++	}
++	return 0;
++}
++
++static void
++dbt_ctl_register(void)
++{
++	struct kern_ctl_reg reg;
++	errno_t e;
++
++	bzero(&reg, sizeof(reg));
++	strlcpy(reg.ctl_name, "com.apple.uart.sk.bluetooth", sizeof(reg.ctl_name));
++	reg.ctl_flags = CTL_FLAG_REG_SOCK_STREAM;
++	reg.ctl_sendsize = 65536;
++	reg.ctl_recvsize = 65536;
++	reg.ctl_connect = dbt_ctl_connect;
++	reg.ctl_disconnect = dbt_ctl_disconnect;
++	reg.ctl_send = dbt_ctl_send;
++	reg.ctl_setopt = dbt_ctl_setopt;
++	reg.ctl_getopt = dbt_ctl_getopt;
++	e = ctl_register(&reg, &dbt_ctl);
++	LOG("kernel control com.apple.uart.sk.bluetooth %s (%d)", e == 0 ? "registered" : "NOT registered", e);
++}
++
++/* ---- /dev/cu.bluetooth, /dev/uart.bluetooth: a byte stream of H4 (tests; termios ioctls accepted) ---------- */
++
++static struct termios dbt_termios;
++
++static int
++dbt_open(dev_t dev, int flags, __unused int type, __unused proc_t p)
++{
++	char name[32] = "";
++
++	proc_selfname(name, sizeof(name));
++	lck_mtx_lock(&dbt_mtx);
++	dbt_opens++;
++	lck_mtx_unlock(&dbt_mtx);
++	LOG("/dev node %d opened by %s (pid %d), flags %#x", minor(dev), name, proc_selfpid(), flags);
++	return 0;
++}
++
++static int
++dbt_close(__unused dev_t dev, __unused int flags, __unused int type, __unused proc_t p)
++{
++	lck_mtx_lock(&dbt_mtx);
++	if (dbt_opens > 0) {
++		dbt_opens--;
++	}
++	lck_mtx_unlock(&dbt_mtx);
++	return 0;
++}
++
++static int
++dbt_read(__unused dev_t dev, struct uio *uio, int ioflag)
++{
++	int error = 0;
++
++	lck_mtx_lock(&dbt_mtx);
++	while (dbt_dev_n == 0) {
++		if (ioflag & IO_NDELAY) {
++			lck_mtx_unlock(&dbt_mtx);
++			return EWOULDBLOCK;
++		}
++		error = msleep(&dbt_dev_n, &dbt_mtx, PCATCH | PZERO, "dbtread", NULL);
++		if (error != 0) {
++			lck_mtx_unlock(&dbt_mtx);
++			return error;
++		}
++	}
++	while (error == 0 && dbt_dev_n > 0 && uio_resid(uio) > 0) {
++		uint8_t chunk[256];
++		unsigned n = 0;
++
++		while (n < sizeof(chunk) && n < dbt_dev_n && (user_ssize_t)n < uio_resid(uio)) {
++			chunk[n] = dbt_dev[(dbt_dev_head + n) % DBT_RXQ];
++			n++;
++		}
++		dbt_dev_head = (dbt_dev_head + n) % DBT_RXQ;
++		dbt_dev_n -= n;
++		lck_mtx_unlock(&dbt_mtx);
++		error = uiomove((caddr_t)chunk, (int)n, uio);
++		lck_mtx_lock(&dbt_mtx);
++	}
++	lck_mtx_unlock(&dbt_mtx);
++	return error;
++}
++
++static int
++dbt_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	int error = 0;
++
++	while (error == 0 && uio_resid(uio) > 0) {
++		uint8_t chunk[256];
++		unsigned n = uio_resid(uio) > (user_ssize_t)sizeof(chunk) ? (unsigned)sizeof(chunk) : (unsigned)uio_resid(uio);
++
++		error = uiomove((caddr_t)chunk, (int)n, uio);
++		if (error == 0) {
++			dbt_queue_tx(chunk, n);
++		}
++	}
++	return error;
++}
++
++static int
++dbt_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused proc_t p)
++{
++	switch (cmd) {
++	case TIOCGETA:
++		memcpy(data, &dbt_termios, sizeof(dbt_termios));
++		return 0;
++	case TIOCSETA:
++	case TIOCSETAW:
++	case TIOCSETAF:
++		memcpy(&dbt_termios, data, sizeof(dbt_termios));
++		LOG("termios set: ispeed %lu ospeed %lu cflag %#lx", (unsigned long)dbt_termios.c_ispeed,
++		    (unsigned long)dbt_termios.c_ospeed, (unsigned long)dbt_termios.c_cflag);
++		return 0;
++	case FIONBIO:
++	case FIOASYNC:
++	case TIOCEXCL:
++	case TIOCNXCL:
++	case TIOCSDTR:
++	case TIOCCDTR:
++	case TIOCFLUSH:
++		return 0;
++	case FIONREAD:
++		lck_mtx_lock(&dbt_mtx);
++		*(int *)(void *)data = (int)dbt_dev_n;
++		lck_mtx_unlock(&dbt_mtx);
++		return 0;
++	case TIOCMGET:
++		*(int *)(void *)data = TIOCM_DTR | TIOCM_RTS | TIOCM_CTS | TIOCM_DSR | TIOCM_CD;
++		return 0;
++	default:
++		LOG("ioctl %#lx taken (ignored)", (unsigned long)cmd);
++		return 0;
++	}
++}
++
++static int
++dbt_select(__unused dev_t dev, int which, void *wql, proc_t p)
++{
++	int ready = 0;
++
++	lck_mtx_lock(&dbt_mtx);
++	if (which == FREAD) {
++		ready = dbt_dev_n > 0;
++	} else if (which == FWRITE) {
++		ready = 1;
++	}
++	if (!ready) {
++		selrecord(p, &dbt_sel, wql);
++	}
++	lck_mtx_unlock(&dbt_mtx);
++	return ready;
++}
++
++static const struct cdevsw dbt_cdevsw = {
++	.d_open = dbt_open,
++	.d_close = dbt_close,
++	.d_read = dbt_read,
++	.d_write = dbt_write,
++	.d_ioctl = dbt_ioctl,
++	.d_stop = eno_stop,
++	.d_reset = eno_reset,
++	.d_ttys = NULL,
++	.d_select = dbt_select,
++	.d_mmap = eno_mmap,
++	.d_strategy = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type = 0,
++};
++
++static bool
++dbt_nodes(void)
++{
++	int major = cdevsw_add(-1, &dbt_cdevsw);
++	bool ok;
++
++	if (major < 0) {
++		LOG("cdevsw_add failed (%d)", major);
++		return false;
++	}
++	(void)cdevsw_setkqueueok(major, &dbt_cdevsw, CDEVSW_SELECT_KQUEUE);
++	dbt_termios.c_ispeed = 3000000;
++	dbt_termios.c_ospeed = 3000000;
++	dbt_termios.c_cflag = CS8 | CREAD | CLOCAL | CRTSCTS;
++	ok = devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "cu.bluetooth") != NULL;
++	ok = devfs_make_node(makedev(major, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "uart.bluetooth") != NULL && ok;
++	LOG("/dev/cu.bluetooth and /dev/uart.bluetooth %s (major %d)", ok ? "made" : "NOT made", major);
++	return ok;
++}
++
++/* ---- the pump on the WMT thread --------------------------------------------------------------------------- */
++
++static void
++dbt_queue_tx(const uint8_t *b, unsigned n)
++{
++	lck_mtx_lock(&dbt_mtx);
++	if (dbt_txq_n + n <= DBT_TXQ) {
++		memcpy(dbt_txq + dbt_txq_n, b, n);
++		dbt_txq_n += n;
++	} else {
++		LOG("TX queue full: %u bytes dropped", n);
++	}
++	lck_mtx_unlock(&dbt_mtx);
++}
++
++static void
++dbt_deliver(const uint8_t *b, unsigned n)
++{
++	lck_mtx_lock(&dbt_mtx);
++	for (unsigned i = 0; i < n && dbt_dev_n < DBT_RXQ; i++) {
++		dbt_dev[(dbt_dev_head + dbt_dev_n) % DBT_RXQ] = b[i];
++		dbt_dev_n++;
++	}
++	wakeup(&dbt_dev_n);
++	selwakeup(&dbt_sel);
++	lck_mtx_unlock(&dbt_mtx);
++	dbt_nexus_deliver(b, n);
++}
++
++/*
++ * The WMT thread's last job (dandelion_wmt.c, dwifi=6 and dbt=1).  Every 2 ms: whole H4 packets from the
++ * queue go out as STP task 0 frames (BTIF_WAK pulsed first, as [MX] does before each send); whatever comes
++ * in on task 0 is checked against its own header, rewritten by dbt_quirks and delivered; frames of WMT's
++ * task (firmware events) are logged and dropped.
++ */
++void
++dandelion_bt_run(void)
++{
++	static uint8_t frame[2048 + 80];
++	uint32_t on = 0, wake_always = 0, last_traffic = 0;
++
++	if (!PE_parse_boot_argn("dbt", &on, sizeof(on)) || on == 0) {
++		LOG("dbt=1 not given: no transport for bluetoothd");
++		return;
++	}
++	if (!dbt_nodes()) {
++		return;
++	}
++	(void)PE_parse_boot_argn("dbt_wake", &wake_always, sizeof(wake_always));
++	dbt_ctl_register();
++	dbt_nexus_init();
++	LOG("[%u ms] bridge runs", dandelion_wmt_ms());
++	while (!dbt_stop) {
++		for (;;) {
++			uint8_t pkt[1100];
++			unsigned n;
++
++			lck_mtx_lock(&dbt_mtx);
++			n = dbt_h4_length(dbt_txq, dbt_txq_n);
++			if (n == 0 || n > dbt_txq_n) {
++				lck_mtx_unlock(&dbt_mtx);
++				break;
++			}
++			if (n > sizeof(pkt)) {
++				LOG("a %u-byte packet is more than STP carries here: queue dropped", n);
++				dbt_txq_n = 0;
++				lck_mtx_unlock(&dbt_mtx);
++				break;
++			}
++			memcpy(pkt, dbt_txq, n);
++			memmove(dbt_txq, dbt_txq + n, dbt_txq_n - n);
++			dbt_txq_n -= n;
++			lck_mtx_unlock(&dbt_mtx);
++			if (n == 1 && pkt[0] > 5) {
++				continue;       /* not H4 */
++			}
++			if (n >= 5 && pkt[0] == 1 && pkt[1] == 0xe2 && pkt[2] == 0xfc) {
++				dbt_vsc_sub = pkt[4];
++			}
++			dbt_dump("out", pkt, n, &dbt_said_out);
++			/*
++			 * BTIF_WAK costs ~20 ms (dandelion_wmt_wake); [MX] pulses it before every packet.  Here only after
++			 * 100 ms of silence, when the firmware may have gone to sleep (its STP-PSM sleep events are not
++			 * tracked: UNVERIFIED that this is enough -- dbt_wake=1 restores [MX]'s every-packet pulse).
++			 */
++			if (wake_always || dandelion_wmt_ms() - last_traffic > 100u) {
++				dandelion_wmt_wake();
++			}
++			dandelion_wmt_stp_send(DWMT_TASK_BT, pkt, n);
++			last_traffic = dandelion_wmt_ms();
++		}
++		{
++			unsigned task = 0;
++			int got = dandelion_wmt_stp_recv(&task, frame, 2048, 2);
++
++			if (got <= 0) {
++				continue;
++			}
++			last_traffic = dandelion_wmt_ms();
++			if (task != DWMT_TASK_BT) {
++				dbt_dump("other task", frame, (unsigned)got, &dbt_said_in);
++				continue;
++			}
++			if (dbt_h4_length(frame, (unsigned)got) != (unsigned)got) {
++				LOG("controller sent %d bytes that are not one whole H4 packet: dropped", got);
++				dbt_dump("bad", frame, (unsigned)got, &dbt_said_in);
++				continue;
++			}
++			got = (int)dbt_quirks(frame, (unsigned)got, sizeof(frame));
++			dbt_dump("in ", frame, (unsigned)got, &dbt_said_in);
++			dbt_deliver(frame, (unsigned)got);
++		}
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_DANDELION */
+diff --git a/bsd/dev/dandelion_wmt.c b/bsd/dev/dandelion_wmt.c
+index 921e0eb..1995ac3 100644
+--- a/bsd/dev/dandelion_wmt.c
++++ b/bsd/dev/dandelion_wmt.c
+@@ -15,7 +15,8 @@
+  *   dwifi=4  + MCU patch through PDA, WMT reset, STP full mode
+  *   dwifi=5  + the WMT start-up script (chip ID .. A-die .. RF calibration ..
+  *            FM strap .. UTC)
+- *   dwifi=6  + WMT_FUNC_CTRL(BT, on) and six HCI commands as a self-test
++ *   dwifi=6  + WMT_FUNC_CTRL(BT, on) and six HCI commands as a self-test;
++ *            with dbt=1 the thread then carries HCI for bluetoothd (dandelion_bt.c, 0128)
+  *
+  * Other boot-args:
+  *   dwifi_fw=<dir>      firmware directory on the root fs
+@@ -1659,7 +1660,8 @@ dwmt_thread(__unused void *arg, __unused wait_result_t wr_)
+ 	/* level 6 */
+ 	dwmt_bt_selftest();
+ 	dwmt_state("level 6: Bluetooth self-test done");
+-	/* (0128: the Bluetooth transport for bluetoothd takes the thread over here) */
++	/* the Bluetooth transport for bluetoothd (dandelion_bt.c) takes the thread over with dbt=1 */
++	dandelion_bt_run();
+ out:
+ 	LOG("WMT thread ends");
+ 	thread_terminate(current_thread());
+diff --git a/bsd/dev/dandelion_wmt.h b/bsd/dev/dandelion_wmt.h
+index c076424..0dec45f 100644
+--- a/bsd/dev/dandelion_wmt.h
++++ b/bsd/dev/dandelion_wmt.h
+@@ -71,6 +71,9 @@ bool dandelion_wmt_func_ctrl(uint8_t type, bool on);
+ /* hex dump of up to 32 bytes into `out` (for log lines) */
+ void dandelion_wmt_hex(char *out, size_t room, const uint8_t *bytes, unsigned length);
+ 
++/* bsd/dev/dandelion_bt.c (0128): the Bluetooth transport; runs on the WMT thread until the end (dbt=1) */
++void dandelion_bt_run(void);
++
+ /* entry from bsd/dev/dandelion_msdc.c (msdc_log_start) */
+ void dandelion_wmt_init(void);
+ 

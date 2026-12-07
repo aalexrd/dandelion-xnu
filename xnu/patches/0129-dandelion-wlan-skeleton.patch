@@ -1,0 +1,721 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index f61b164..705359f 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,7 @@ bsd/dev/dandelion_msdc.c		standard
+ bsd/dev/dandelion_keys.c		standard
+ bsd/dev/dandelion_wmt.c			standard
+ bsd/dev/dandelion_bt.c			standard
++bsd/dev/dandelion_wlan.c		standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/dandelion_wlan.c b/bsd/dev/dandelion_wlan.c
+new file mode 100644
+index 0000000..62ae965
+--- /dev/null
++++ b/bsd/dev/dandelion_wlan.c
+@@ -0,0 +1,656 @@
++/*
++ * Redmi 10A (dandelion, MT6765) -- Wi-Fi skeleton above WMT (dandelion_wmt.c, 0127).
++ *
++ * DRAFT (0129).  Not run on the phone yet.  Needs dwifi=5 (or 6: WMT up) and then dwlan=N:
++ *
++ *   dwlan=1  WLAN host interface: driver own (CONN_HIF_ON_LPCTL), WPDMA rings set up as gen4m's
++ *            halWpdmaInitRing does, and the WLAN ROM asked for TOP_HVR / TOP_FVR (INIT_CMD_ID_ACCESS_REG)
++ *   dwlan=2  + WIFI_RAM_CODE_soc1_0_1_1.bin downloaded region by region (DOWNLOAD_CONFIG + 2 KiB pieces on
++ *            TX ring 3, or copied into CONNSYS EMI for FW_FEATURE_DL_TO_EMI regions), WIFI_START, sw_sync0
++ *   dwlan=3  + an "en0" BSD interface (IFNET_SUBFAMILY_WIFI, link down, frames dropped and counted): the
++ *            place the data path and the Apple80211 layer attach to.  NOT the data path itself.
++ *
++ * What is NOT here (the plan, REPORT.md section "Wi-Fi"): the running firmware's command/event channel
++ * (TX ring 15 with a 64-byte WIFI_CMD header, events on RX ring 1 behind a 16-byte RXD), NIC capability,
++ * scan (CMD_ID_SCAN_REQ_V2), join (BSS_INFO / STA_REC / CH_PRIVILEGE, auth/assoc frames, WPA2 4-way with
++ * ADD_REMOVE_KEY), data TX (TXD + TXP on ring 0) / RX (ring 0), and above it en0's Apple80211 ioctls
++ * (SIOCGA80211/SIOCSA80211) + IO80211Controller / IONetworkInterface / IONetworkStack stand-ins so that
++ * wifid and configd take en0.  [MX] redwood_mtkwifi.c (MIT) does all of the former for the same CONNAC
++ * "soc1_0" firmware on MT6768 and reached HTTPS + Safari; ios-topaz's patch 0900 (redwood_net.c,
++ * redwood_apple80211.c, RedwoodWLAN.cpp, MiniIONetworkStack.cpp) is the latter.  Porting both is the next
++ * step and is mostly mechanical once dwlan=2 answers.
++ *
++ * Wi-Fi is not a WMT function on a SoC: mtk_wcn_wmt_func_on(WIFI) only calls the WLAN driver's probe
++ * ([JK] wmt_core.c opfunc_func_on -> WMT_OPID_WLAN_PROBE; [MX] docs/wifi-x6826b.md "Включение Wi-Fi --
++ * не команда WMT"); the WLAN driver then talks to CONNSYS over its own AXI host interface at 0x18000000.
++ *
++ * SOURCES: [DTS] wifi@18000000 (1 MiB, SPI 0x10c, memory-region wifi-reserve 3 MiB);
++ * [JK] drivers/misc/mediatek/connectivity/wlan/core/gen4m: chips/connac/connac.c (firmware names :153-215,
++ * connac_bus2chip_cr_mapping :91-130), include/nic/mt66xx_reg.h (PCIE_HIF_BASE 0x4000 :471, WPDMA_* :484-550,
++ * TOP_HVR/FVR :114-120), include/nic/connac_reg.h (CONN_HIF_BASE 0x7000 :118-121, CONN_CFG_ON_BASE 0x81021000
++ * :80, CONN_ON_MISC +0x140 :82, DRV_FM_STAT_SYNC shift 1 :111), os/linux/hif/common/hal_pdma.c
++ * (halWpdmaInitRing), chips/common/cmm_asic_connac.c (asicPdmaConfig, asicFillInitCmdTxdInfo),
++ * common/fw_dl.c (wlanGetConnacTailerInfo, wlanDownloadSection, wlanConfigWifiFunc);
++ * [MX] xnu/files/bsd/dev/redwood_mtkwifi.c wf_* (the same steps, verified against Android's dmesg on MT6768).
++ * UNVERIFIED on MT6765: every value the WLAN ROM answers; the firmware's region list.
++ *
++ * Log prefix "DANDELION WMT: wlan:".
++ */
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/socket.h>
++#include <sys/sockio.h>
++#include <sys/kpi_mbuf.h>
++#include <net/if.h>
++#include <net/if_types.h>
++#include <net/ethernet.h>
++#include <net/if_ether.h>
++#include <net/kpi_interface.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <libkern/libkern.h>
++#include <pexpert/pexpert.h>
++#include "dandelion_wmt.h"
++
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++
++#define LOG(fmt, ...) printf("DANDELION WMT: wlan: " fmt "\n", ##__VA_ARGS__)
++
++#define WMT_VM_WIMG_IO          0x7u            /* osfmk/arm/memory_types.h */
++#define WMT_VM_WIMG_WCOMB       0x6u
++
++#define WF_CSR_PA               0x18000000u     /* [DTS] wifi@18000000 */
++#define WF_CSR_SIZE             0x100000u
++#define WF_DMA_OFF              0x100000u       /* the Wi-Fi's 1 MiB in the 3 MiB DMA area (BTIF's vFIFO is at +0) */
++#define WF_DMA_SIZE             0x100000u
++#define WF_DESC                 0x00000u        /* descriptors, 0x200 a ring */
++#define WF_BUFS                 0x10000u        /* buffers, 4 KiB a slot */
++#define WF_SLOTS                32u
++#define WF_SLOT_SIZE            0x1000u
++#define WF_RX_BUF_SIZE          3840u           /* RX_BUFFER_NORMSIZE */
++
++/* host-side offsets (below 0x40000) and CONNSYS addresses (translated by wf_bus) */
++#define WPDMA_APSRC_ACK         0x4160u         /* WPDMA_APSRC_ACK_LOCK_SLPPROT */
++#define MCU2HOST_SW_INT_ENA     0x41f4u
++#define WPDMA_INT_STA           0x4200u
++#define WPDMA_INT_MSK           0x4204u
++#define WPDMA_GLO_CFG           0x4208u
++#define WPDMA_RST_PTR           0x420cu
++#define WPDMA_PAUSE_TX_Q        0x4224u
++#define WPDMA_TX_RING           0x4300u         /* + 0x10 a ring: base, count, CPU idx, DMA idx */
++#define WPDMA_RX_RING           0x4400u
++#define WPDMA_TX_RING_EXT       0x4500u
++#define WPDMA_RX_RING_EXT       0x4580u
++#define CONN_HIF_ON_LPCTL       0x7000u         /* bit 0 FW owns; write bit 1 = driver asks (CLR_OWN) */
++#define CONN_HIF_ON_IRQ_ENA     0x7008u
++#define GLO_TX_DMA_EN           (1u << 0)
++#define GLO_TX_DMA_BUSY         (1u << 1)
++#define GLO_RX_DMA_EN           (1u << 2)
++#define GLO_RX_DMA_BUSY         (1u << 3)
++#define GLO_BT_SIZE_3           (3u << 4)
++#define GLO_TX_WB_DDONE         (1u << 6)
++#define GLO_BYPASS_DMASHDL_TX3  (1u << 9)
++#define GLO_MULTI_DMA_EN_2      (2u << 10)
++#define GLO_FIFO_LITTLE_ENDIAN  (1u << 12)
++#define GLO_ADDR_EXT_EN         (1u << 26)
++#define GLO_CLK_GATE_DIS        (1u << 30)
++#define TOP_HVR                 0x80021000u
++#define TOP_FVR                 0x80021004u
++#define SW_SYNC0                0x81021140u     /* CONN_CFG_ON_CONN_ON_MISC */
++#define SW_READY_BITS           (0x3u << 1)
++
++#define INIT_CMD_ID_DOWNLOAD_CONFIG     1
++#define INIT_CMD_ID_WIFI_START          2
++#define INIT_CMD_ID_ACCESS_REG          3
++#define INIT_EVENT_ID_CMD_RESULT        1
++#define INIT_EVENT_ID_ACCESS_REG        2
++#define INIT_RXD_SIZE                   16u
++#define INIT_EVENT_SIZE                 8u
++#define FW_CHUNK                        2048u
++#define FW_FEATURE_SET_ENCRY            (1u << 0)
++#define FW_FEATURE_SET_KEY_MASK         (3u << 1)
++#define FW_FEATURE_ENCRY_MODE           (1u << 4)
++#define FW_FEATURE_NOT_DOWNLOAD         (1u << 6)
++#define FW_FEATURE_DL_TO_EMI            (1u << 7)
++#define DL_VALID_RAM_ENTRY              (1u << 5)
++#define DL_ENCRYPTION_MODE              (1u << 0)
++#define DL_RESET_OPTION                 (1u << 3)
++#define DL_ENCRY_MODE_SEL               (1u << 6)
++#define DL_ACK_OPTION                   (1u << 31)
++
++static vm_offset_t wf_csr, wf_dma;
++static uint64_t wf_dma_pa;
++static uint8_t wf_seq;
++static bool wf_tx_ok;
++
++/* rings: gen4m's TX_RING_DATA0 (hw 0), TX_RING_CMD (hw 15), TX_RING_FWDL (hw 3); RX 0 data, RX 1 events */
++enum { WF_TX_DATA = 0, WF_TX_CMD = 1, WF_TX_FWDL = 2, WF_TX_COUNT = 3 };
++static const uint32_t wf_tx_hw[WF_TX_COUNT] = { 0, 15, 3 };
++static const uint32_t wf_tx_ext[WF_TX_COUNT] = { 0, 2, 3 };
++static uint32_t wf_tx_cidx[WF_TX_COUNT];
++enum { WF_RX_DATA = 0, WF_RX_EVENT = 1, WF_RX_COUNT = 2 };
++static uint32_t wf_rx_cidx[WF_RX_COUNT];
++
++/* connac_bus2chip_cr_mapping ([JK] chips/connac/connac.c:91-130): CONNSYS address -> offset in the 1 MiB */
++static uint32_t
++wf_bus(uint32_t chip)
++{
++	static const uint32_t map[][3] = {
++		{ 0x80000000u, 0x00002000u, 0x00001000u }, { 0x50000000u, 0x00004000u, 0x00004000u },
++		{ 0x50002000u, 0x00005000u, 0x00001000u }, { 0x5000a000u, 0x00006000u, 0x00001000u },
++		{ 0x000e0000u, 0x00007000u, 0x00001000u }, { 0x82060000u, 0x00008000u, 0x00004000u },
++		{ 0x82068000u, 0x0000c000u, 0x00002000u }, { 0x8206c000u, 0x0000e000u, 0x00002000u },
++		{ 0x82070000u, 0x00010000u, 0x00010000u }, { 0x820f0000u, 0x00020000u, 0x00010000u },
++		{ 0x820e0000u, 0x00030000u, 0x00010000u }, { 0x81000000u, 0x00050000u, 0x00010000u },
++		{ 0x80070000u, 0x00060000u, 0x00010000u }, { 0x40000000u, 0x00070000u, 0x00010000u },
++		{ 0x00300000u, 0x00080000u, 0x00010000u }, { 0x80010000u, 0x000a1000u, 0x00001000u },
++		{ 0x80030000u, 0x000a2000u, 0x00001000u }, { 0x81030000u, 0x000a3000u, 0x00001000u },
++		{ 0x80050000u, 0x000a4000u, 0x00001000u }, { 0x81040000u, 0x000a5000u, 0x00001000u },
++		{ 0x81050000u, 0x000a6000u, 0x00001000u }, { 0x81060000u, 0x000a7000u, 0x00001000u },
++		{ 0x81080000u, 0x000a8000u, 0x00001000u }, { 0x81090000u, 0x000a9000u, 0x00001000u },
++		{ 0x810a0000u, 0x000aa000u, 0x00001000u }, { 0x810b0000u, 0x000ab000u, 0x00001000u },
++		{ 0x810c0000u, 0x000ac000u, 0x00001000u }, { 0x810d0000u, 0x000ad000u, 0x00001000u },
++		{ 0x820d0000u, 0x000ae000u, 0x00001000u }, { 0x60000000u, 0x000af000u, 0x00001000u },
++		{ 0x80020000u, 0x000b0000u, 0x00010000u }, { 0x81020000u, 0x000c0000u, 0x00010000u },
++	};
++
++	if (chip < 0x40000u) {
++		return chip;
++	}
++	for (unsigned i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
++		if (chip >= map[i][0] && chip - map[i][0] < map[i][2]) {
++			return map[i][1] + (chip - map[i][0]);
++		}
++	}
++	return 0;
++}
++
++static uint32_t
++wf_rd(uint32_t chip)
++{
++	uint32_t bus = wf_bus(chip);
++
++	return bus != 0 ? *(volatile uint32_t *)(wf_csr + bus) : 0xdeadbeefu;
++}
++
++static void
++wf_wr(uint32_t chip, uint32_t v)
++{
++	uint32_t bus = wf_bus(chip);
++
++	if (bus != 0) {
++		*(volatile uint32_t *)(wf_csr + bus) = v;
++	}
++}
++
++static inline void
++wf_dsb(void)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static volatile uint32_t *
++wf_desc(bool tx, unsigned ring, unsigned slot)
++{
++	return (volatile uint32_t *)(wf_dma + WF_DESC + ((tx ? 0u : (unsigned)WF_TX_COUNT) + ring) * 0x200u + slot * 16u);
++}
++
++static uint32_t
++wf_buf(bool tx, unsigned ring, unsigned slot)
++{
++	return WF_BUFS + ((tx ? 0u : (unsigned)WF_TX_COUNT) + ring) * (WF_SLOTS * WF_SLOT_SIZE) + slot * WF_SLOT_SIZE;
++}
++
++static uint32_t
++wf_pa(uint32_t off)
++{
++	return (uint32_t)(wf_dma_pa + off);
++}
++
++/* halWpdmaInitRing + asicPdmaConfig ([JK] hal_pdma.c, cmm_asic_connac.c; [MX] wf_rings_init) */
++static void
++wf_rings_init(void)
++{
++	uint32_t glo;
++
++	wf_wr(WPDMA_INT_MSK, 0);
++	wf_wr(WPDMA_GLO_CFG, wf_rd(WPDMA_GLO_CFG) & ~(GLO_TX_DMA_EN | GLO_RX_DMA_EN));
++	wf_wr(WPDMA_PAUSE_TX_Q, 0);
++	wf_wr(MCU2HOST_SW_INT_ENA, 0x3cu);
++	wf_wr(WPDMA_APSRC_ACK, wf_rd(WPDMA_APSRC_ACK) | (1u << 4));
++	for (unsigned i = 0; i < 100u && (wf_rd(WPDMA_GLO_CFG) & (GLO_TX_DMA_BUSY | GLO_RX_DMA_BUSY)); i++) {
++		delay(1000);
++	}
++	wf_wr(WPDMA_RST_PTR, 0xffffffffu);
++	for (unsigned r = 0; r < (unsigned)WF_TX_COUNT; r++) {
++		uint32_t at = WPDMA_TX_RING + wf_tx_hw[r] * 0x10u;
++
++		for (unsigned s = 0; s < WF_SLOTS; s++) {
++			volatile uint32_t *d = wf_desc(true, r, s);
++
++			d[0] = 0;
++			d[1] = 1u << 31;        /* DMADONE: free */
++			d[2] = 0;
++			d[3] = 0;
++		}
++		wf_tx_cidx[r] = 0;
++		wf_wr(at + 0x0u, wf_pa(WF_DESC + r * 0x200u));
++		wf_wr(at + 0x8u, 0);
++		wf_wr(at + 0x4u, WF_SLOTS);
++		wf_wr(WPDMA_TX_RING_EXT + wf_tx_ext[r] * 4u, 0);
++	}
++	for (unsigned r = 0; r < (unsigned)WF_RX_COUNT; r++) {
++		uint32_t at = WPDMA_RX_RING + r * 0x10u;
++
++		for (unsigned s = 0; s < WF_SLOTS; s++) {
++			volatile uint32_t *d = wf_desc(false, r, s);
++
++			d[0] = wf_pa(wf_buf(false, r, s));
++			d[1] = WF_RX_BUF_SIZE << 16;
++			d[2] = 0;
++			d[3] = 0;
++		}
++		wf_rx_cidx[r] = WF_SLOTS - 1u;
++		wf_wr(at + 0x0u, wf_pa(WF_DESC + ((unsigned)WF_TX_COUNT + r) * 0x200u));
++		wf_wr(at + 0x8u, WF_SLOTS - 1u);
++		wf_wr(at + 0x4u, WF_SLOTS);
++		wf_wr(WPDMA_RX_RING_EXT + r * 4u, 0);
++	}
++	wf_dsb();
++	wf_wr(WPDMA_INT_MSK, (1u << 0) | (1u << 1) | (1u << 4) | (1u << 7) | (1u << 19) | (1u << 29));
++	glo = wf_rd(WPDMA_GLO_CFG) & ~((3u << 4) | (3u << 10));
++	glo |= GLO_TX_DMA_EN | GLO_RX_DMA_EN | GLO_BT_SIZE_3 | GLO_ADDR_EXT_EN | GLO_TX_WB_DDONE | GLO_MULTI_DMA_EN_2 |
++	    GLO_FIFO_LITTLE_ENDIAN | GLO_CLK_GATE_DIS;
++	wf_wr(WPDMA_GLO_CFG, glo);
++}
++
++static bool
++wf_tx(unsigned ring, const uint8_t *frame, uint32_t length)
++{
++	const uint32_t hw = WPDMA_TX_RING + wf_tx_hw[ring] * 0x10u;
++	uint32_t slot = wf_tx_cidx[ring], next = (slot + 1u) % WF_SLOTS;
++	volatile uint32_t *d = wf_desc(true, ring, slot);
++	volatile uint8_t *buf = (volatile uint8_t *)(wf_dma + wf_buf(true, ring, slot));
++
++	if (length > WF_SLOT_SIZE) {
++		return false;
++	}
++	for (uint32_t i = 0; i < length; i++) {
++		buf[i] = frame[i];
++	}
++	d[0] = wf_pa(wf_buf(true, ring, slot));
++	d[2] = 0;
++	d[3] = 0;
++	d[1] = (length << 16) | (1u << 30);     /* SDLen0, LastSec0 */
++	wf_dsb();
++	wf_tx_cidx[ring] = next;
++	wf_wr(hw + 0x8u, next);
++	for (unsigned i = 0; i < 2000u; i++) {
++		if (wf_rd(hw + 0xcu) == next) {
++			return true;
++		}
++		delay(50);
++	}
++	return false;
++}
++
++static int
++wf_rx(unsigned ring, uint8_t *frame, uint32_t room, unsigned wait_ms)
++{
++	const uint32_t hw = WPDMA_RX_RING + ring * 0x10u;
++	uint32_t slot = (wf_rx_cidx[ring] + 1u) % WF_SLOTS, length;
++	volatile uint32_t *d = wf_desc(false, ring, slot);
++	volatile uint8_t *buf = (volatile uint8_t *)(wf_dma + wf_buf(false, ring, slot));
++
++	for (unsigned t = 0; !(d[1] & (1u << 31)); t++) {
++		if (t >= wait_ms * 10u) {
++			return -1;
++		}
++		delay(100);
++	}
++	wf_dsb();
++	length = (d[1] >> 16) & 0x3fffu;
++	if (length > room) {
++		length = room;
++	}
++	for (uint32_t i = 0; i < length; i++) {
++		frame[i] = buf[i];
++	}
++	d[0] = wf_pa(wf_buf(false, ring, slot));
++	d[1] = WF_RX_BUF_SIZE << 16;
++	wf_dsb();
++	wf_rx_cidx[ring] = slot;
++	wf_wr(hw + 0x8u, slot);
++	return (int)length;
++}
++
++/* asicFillInitCmdTxdInfo ([JK] cmm_asic_connac.c): 32-byte TXD, 32-byte INIT header, body */
++static uint8_t
++wf_init_cmd(uint8_t cid, const uint8_t *body, uint32_t body_length)
++{
++	static uint8_t frame[64 + FW_CHUNK];
++	const uint32_t length = 64u + body_length;
++
++	bzero(frame, 64);
++	frame[0] = (uint8_t)(length & 0xffu);
++	frame[1] = (uint8_t)((length >> 8) & 0xffu);
++	frame[3] = cid != 0 ? 0x80 : 0xf8;      /* u2PQ_ID: command / firmware data */
++	frame[5] = 0xa0;                        /* ucHeaderFormat */
++	frame[7] = cid != 0 ? 2 : 3;            /* ucPktFt */
++	frame[32] = (uint8_t)((length - 32u) & 0xffu);
++	frame[33] = (uint8_t)(((length - 32u) >> 8) & 0xffu);
++	frame[36] = cid;
++	frame[37] = 0xa0;                       /* ucPktTypeID */
++	frame[39] = ++wf_seq;
++	memcpy(frame + 64, body, body_length);
++	wf_tx_ok = wf_tx(WF_TX_FWDL, frame, length);
++	return wf_seq;
++}
++
++static int
++wf_init_event(uint8_t seq, uint8_t *eid, uint8_t *body, uint32_t room, unsigned wait_ms)
++{
++	uint8_t frame[256];
++	int got;
++
++	while ((got = wf_rx(WF_RX_EVENT, frame, sizeof(frame), wait_ms)) >= 0) {
++		if ((uint32_t)got < INIT_RXD_SIZE + INIT_EVENT_SIZE) {
++			continue;
++		}
++		if (frame[INIT_RXD_SIZE + 5] != seq) {
++			LOG("event %#x of sequence %u, not %u", frame[INIT_RXD_SIZE + 4], frame[INIT_RXD_SIZE + 5], seq);
++			continue;
++		}
++		*eid = frame[INIT_RXD_SIZE + 4];
++		got -= (int)(INIT_RXD_SIZE + INIT_EVENT_SIZE);
++		if ((uint32_t)got > room) {
++			got = (int)room;
++		}
++		memcpy(body, frame + INIT_RXD_SIZE + INIT_EVENT_SIZE, (size_t)got);
++		return got;
++	}
++	return -1;
++}
++
++static int
++wf_init_cmd_result(uint8_t cid, const uint8_t *body, uint32_t body_length, unsigned wait_ms)
++{
++	uint8_t seq = wf_init_cmd(cid, body, body_length), eid = 0, result[4] = { 0xff, 0, 0, 0 };
++
++	if (!wf_tx_ok || wf_init_event(seq, &eid, result, sizeof(result), wait_ms) < 1 || eid != INIT_EVENT_ID_CMD_RESULT) {
++		return -1;
++	}
++	return result[0];
++}
++
++static bool
++wf_access_reg(uint32_t chip, uint32_t *value)
++{
++	uint8_t body[12], answer[8], eid = 0, seq;
++
++	bzero(body, sizeof(body));
++	memcpy(body + 4, &chip, 4);
++	seq = wf_init_cmd(INIT_CMD_ID_ACCESS_REG, body, sizeof(body));
++	if (!wf_tx_ok || wf_init_event(seq, &eid, answer, sizeof(answer), 1000) < 8 || eid != INIT_EVENT_ID_ACCESS_REG) {
++		return false;
++	}
++	memcpy(value, answer + 4, 4);
++	return true;
++}
++
++/* halSetDriverOwn: CLR_OWN (LPCTL bit 1) asked every 200 ms until FW_OWN (bit 0) drops; 2 s */
++static bool
++wf_driver_own(void)
++{
++	const uint32_t began = dandelion_wmt_ms();
++	uint32_t asked = 0;
++
++	while (dandelion_wmt_ms() - began < 2000u) {
++		if (asked != 0 && (wf_rd(CONN_HIF_ON_LPCTL) & 1u) == 0) {
++			return true;
++		}
++		if (asked == 0 || dandelion_wmt_ms() - asked >= 200u) {
++			wf_wr(CONN_HIF_ON_LPCTL, 1u << 1);
++			asked = dandelion_wmt_ms() | 1u;
++		}
++		delay(100);
++	}
++	return false;
++}
++
++static bool
++wf_host_up(void)
++{
++	uint32_t lpctl, hvr = 0, fvr = 0;
++	bool own, hv, fv = false;
++
++	wf_dma_pa = dandelion_wmt_dma_phys() + WF_DMA_OFF;
++	wf_csr = ml_io_map_unmappable(WF_CSR_PA, WF_CSR_SIZE, WMT_VM_WIMG_IO);
++	wf_dma = ml_io_map_unmappable((vm_offset_t)wf_dma_pa, WF_DMA_SIZE, WMT_VM_WIMG_WCOMB);
++	if (wf_csr == 0 || wf_dma == 0) {
++		LOG("no window for the registers or the DMA memory");
++		return false;
++	}
++	lpctl = wf_rd(CONN_HIF_ON_LPCTL);
++	own = wf_driver_own();
++	LOG("[%u ms] driver own %s (LPCTL %#x -> %#x), sw_sync0 %#x, GLO_CFG %#x", dandelion_wmt_ms(), own ? "taken" : "NOT TAKEN",
++	    lpctl, wf_rd(CONN_HIF_ON_LPCTL), wf_rd(SW_SYNC0), wf_rd(WPDMA_GLO_CFG));
++	if (!own) {
++		return false;
++	}
++	wf_wr(CONN_HIF_ON_IRQ_ENA, 1);          /* asicCapInit */
++	wf_rings_init();
++	wf_wr(WPDMA_GLO_CFG, wf_rd(WPDMA_GLO_CFG) | GLO_BYPASS_DMASHDL_TX3);    /* asicEnableFWDownload */
++	hv = wf_access_reg(TOP_HVR, &hvr);
++	if (hv) {
++		fv = wf_access_reg(TOP_FVR, &fvr);
++	}
++	LOG("[%u ms] rings at %#x; WLAN ROM: TOP_HVR %s %#x, TOP_FVR %s %#x; INT_STA %#x", dandelion_wmt_ms(), wf_pa(WF_DESC),
++	    hv ? "=" : "NOT ANSWERED", hvr, fv ? "=" : "NOT ANSWERED", fvr, wf_rd(WPDMA_INT_STA));
++	return hv && fv;
++}
++
++/*
++ * WIFI_RAM_CODE download (wlanGetConnacTailerInfo / wlanDownloadSection / wlanConfigWifiFunc in [JK] fw_dl.c,
++ * as [MX] wf_step13 does it): the tailer is the file's last 36 bytes (region count at +2, version at +7,
++ * build date at +17), the regions' 40-byte descriptors before it (address +16, length +20, feature +24).
++ */
++static bool
++wf_firmware(void)
++{
++	uint32_t size = 0, entry = 0, at = 0, sync = 0, regions;
++	uint8_t *f = dandelion_wmt_file("WIFI_RAM_CODE_soc1_0_1_1.bin", &size);
++	int status = -1;
++	bool ok = true;
++
++	if (f == NULL) {
++		f = dandelion_wmt_file("WIFI_RAM_CODE_soc1_0_1a_1.bin", &size);
++	}
++	if (f == NULL || size < 36u + 40u) {
++		LOG("no WIFI_RAM_CODE_soc1_0_1_1.bin in the firmware directory");
++		if (f != NULL) {
++			kfree_data(f, size);
++		}
++		return false;
++	}
++	regions = f[size - 36u + 2u];
++	if (regions == 0 || regions > 8u || size < 36u + regions * 40u) {
++		LOG("tailer says %u regions: not a CONNAC image", regions);
++		kfree_data(f, size);
++		return false;
++	}
++	LOG("WIFI_RAM_CODE: %u bytes, %u regions, version %.10s built %.14s", size, regions, (const char *)f + size - 36u + 7u,
++	    (const char *)f + size - 36u + 17u);
++	for (unsigned i = 0; i < regions && ok; i++) {
++		const uint8_t *r = f + size - 36u - (regions - i) * 40u;
++		uint32_t address = 0, length = 0, mode = 0;
++		uint8_t feature = r[24];
++
++		memcpy(&address, r + 16, 4);
++		memcpy(&length, r + 20, 4);
++		if (feature & DL_VALID_RAM_ENTRY) {
++			entry = address;
++		}
++		if ((feature & FW_FEATURE_NOT_DOWNLOAD) || length == 0) {
++			at += length;
++			continue;
++		}
++		if (at + length > size - 36u - regions * 40u) {
++			LOG("region %u runs past the file", i);
++			ok = false;
++			break;
++		}
++		if (feature & FW_FEATURE_DL_TO_EMI) {
++			ok = dandelion_wmt_emi_write(address & 0xffffffu, f + at, length);
++			LOG("region %u: %u bytes to %#x copied into CONNSYS EMI: %s", i, length, address, ok ? "ok" : "FAILED");
++		} else {
++			uint8_t config[12];
++			unsigned pieces = 0;
++
++			if (feature & FW_FEATURE_SET_ENCRY) {
++				mode |= DL_RESET_OPTION | (feature & FW_FEATURE_SET_KEY_MASK) | DL_ENCRYPTION_MODE;
++				if (feature & FW_FEATURE_ENCRY_MODE) {
++					mode |= DL_ENCRY_MODE_SEL;
++				}
++			}
++			mode |= DL_ACK_OPTION;
++			memcpy(config, &address, 4);
++			memcpy(config + 4, &length, 4);
++			memcpy(config + 8, &mode, 4);
++			status = wf_init_cmd_result(INIT_CMD_ID_DOWNLOAD_CONFIG, config, sizeof(config), 1000);
++			for (uint32_t done = 0; status == 0 && done < length; done += FW_CHUNK, pieces++) {
++				(void)wf_init_cmd(0, f + at + done, length - done < FW_CHUNK ? length - done : FW_CHUNK);
++				if (!wf_tx_ok) {
++					status = -2;
++				}
++			}
++			ok = status == 0;
++			LOG("region %u: %u bytes to %#x (feature %#x mode %#x): %s, %u pieces", i, length, address, feature, mode,
++			    status == 0 ? "sent" : status == -2 ? "DMA STUCK" : status < 0 ? "CONFIG NOT ANSWERED" : "CONFIG REFUSED", pieces);
++		}
++		at += length;
++	}
++	kfree_data(f, size);
++	if (!ok) {
++		return false;
++	}
++	{
++		uint8_t start[8];
++		uint32_t override = entry != 0 ? 1u : 0u;
++		const uint32_t asked = dandelion_wmt_ms();
++
++		memcpy(start, &override, 4);
++		memcpy(start + 4, &entry, 4);
++		status = wf_init_cmd_result(INIT_CMD_ID_WIFI_START, start, sizeof(start), 3000);
++		for (unsigned i = 0; status == 0 && i < 500u && ((sync = wf_rd(SW_SYNC0)) & SW_READY_BITS) != SW_READY_BITS; i++) {
++			delay(10000);
++		}
++		LOG("WIFI_START (entry %#x) %s in %u ms; sw_sync0 %#x: %s", entry, status == 0 ? "answered" : "FAILED",
++		    dandelion_wmt_ms() - asked, sync, (sync & SW_READY_BITS) == SW_READY_BITS ? "Wi-Fi FIRMWARE READY" : "not ready");
++	}
++	return status == 0 && (sync & SW_READY_BITS) == SW_READY_BITS;
++}
++
++/* ---- en0 skeleton (the ifnet half of ios-topaz 0900 redwood_net.c, without the data path) ------------------ */
++
++static ifnet_t wf_ifp;
++static uint64_t wf_dropped;
++
++static errno_t
++wf_output(__unused ifnet_t ifp, mbuf_t m)
++{
++	/* TODO (plan): TXD + TXP on TX ring 0 ([MX] wf_tx_data), once a BSS is joined */
++	wf_dropped++;
++	mbuf_freem(m);
++	return 0;
++}
++
++static errno_t
++wf_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
++{
++	switch (cmd) {
++	case SIOCSIFFLAGS:
++	case SIOCADDMULTI:
++	case SIOCDELMULTI:
++		return 0;
++	default:
++		/* TODO (plan): SIOCGA80211 / SIOCSA80211 -> the Apple80211 layer (ios-topaz redwood_apple80211.c) */
++		return ether_ioctl(ifp, (u_int32_t)cmd, data);
++	}
++}
++
++static void
++wf_en0(void)
++{
++	static uint8_t mac[ETHER_ADDR_LEN] = { 0x02, 0x00, 0x00, 0x65, 0x76, 0x01 };   /* locally administered */
++	struct ifnet_init_eparams init;
++	errno_t e;
++
++	bzero(&init, sizeof(init));
++	init.ver = IFNET_INIT_CURRENT_VERSION;
++	init.len = sizeof(init);
++	init.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
++	init.uniqueid = "dandelion-wlan0";
++	init.uniqueid_len = 15;
++	init.name = "en";
++	init.unit = 0;
++	init.family = IFNET_FAMILY_ETHERNET;
++	init.subfamily = IFNET_SUBFAMILY_WIFI;
++	init.type = IFT_ETHER;
++	init.output = wf_output;
++	init.demux = ether_demux;
++	init.add_proto = ether_add_proto;
++	init.del_proto = ether_del_proto;
++	init.check_multi = ether_check_multi;
++	init.framer_extended = ether_frameout_extended;
++	init.ioctl = wf_ioctl;
++	init.broadcast_addr = etherbroadcastaddr;
++	init.broadcast_len = ETHER_ADDR_LEN;
++	e = ifnet_allocate_extended(&init, &wf_ifp);
++	if (e != 0) {
++		LOG("en0: ifnet_allocate_extended %d", e);
++		return;
++	}
++	(void)ifnet_set_addrlen(wf_ifp, ETHER_ADDR_LEN);
++	(void)ifnet_set_mtu(wf_ifp, ETHERMTU);
++	(void)ifnet_set_hdrlen(wf_ifp, ETHER_HDR_LEN);
++	(void)ifnet_set_flags(wf_ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
++	e = ifnet_attach(wf_ifp, NULL);
++	if (e != 0) {
++		LOG("en0: ifnet_attach %d", e);
++		ifnet_release(wf_ifp);
++		wf_ifp = NULL;
++		return;
++	}
++	(void)ifnet_set_lladdr(wf_ifp, mac, ETHER_ADDR_LEN);
++	/* (the MAC is a placeholder: [MX] found the eFuse empty on MT6768 and NVRAM is Android's; boot-arg TODO) */
++	LOG("en0 attached (link down, no data path, no Apple80211 yet)");
++}
++
++void
++dandelion_wlan_start(void)
++{
++	uint32_t lvl = 0;
++
++	if (!PE_parse_boot_argn("dwlan", &lvl, sizeof(lvl)) || lvl == 0) {
++		return;
++	}
++	LOG("dwlan=%u", lvl);
++	if (!wf_host_up()) {
++		LOG("stopped at the host interface");
++		return;
++	}
++	if (lvl < 2u) {
++		return;
++	}
++	if (!wf_firmware()) {
++		LOG("stopped at the firmware");
++		return;
++	}
++	if (lvl < 3u) {
++		return;
++	}
++	wf_en0();
++}
++#endif /* ARM64_BOARD_CONFIG_DANDELION */
+diff --git a/bsd/dev/dandelion_wmt.c b/bsd/dev/dandelion_wmt.c
+index 1995ac3..1a0e0a9 100644
+--- a/bsd/dev/dandelion_wmt.c
++++ b/bsd/dev/dandelion_wmt.c
+@@ -767,6 +767,16 @@ dwmt_emi_write(uint32_t off, const uint8_t *src, uint32_t len)
+ 	return true;
+ }
+ 
++bool
++dandelion_wmt_emi_write(uint32_t off, const uint8_t *src, uint32_t len)
++{
++	if ((uint64_t)off + len > DWMT_EMI_SIZE) {
++		LOG("EMI write of %u bytes at %#x is past the carve-out", len, off);
++		return false;
++	}
++	return dwmt_emi_write(off, src, len);
++}
++
+ /* zero the carve-out ([JK] mtk_wmt_probe "Clearing Connsys EMI"; [MX] run 425: stale RAM in the control area) */
+ static void
+ dwmt_emi_clear(void)
+@@ -1653,6 +1663,8 @@ dwmt_thread(__unused void *arg, __unused wait_result_t wr_)
+ 		goto out;
+ 	}
+ 	dwmt_state("level 5: WMT up");
++	/* Wi-Fi (dandelion_wlan.c): nothing unless dwlan=N */
++	dandelion_wlan_start();
+ 	if (dwmt_lvl < DWMT_LVL_BT) {
+ 		goto out;
+ 	}
+diff --git a/bsd/dev/dandelion_wmt.h b/bsd/dev/dandelion_wmt.h
+index 0dec45f..e12a897 100644
+--- a/bsd/dev/dandelion_wmt.h
++++ b/bsd/dev/dandelion_wmt.h
+@@ -74,6 +74,12 @@ void dandelion_wmt_hex(char *out, size_t room, const uint8_t *bytes, unsigned le
+ /* bsd/dev/dandelion_bt.c (0128): the Bluetooth transport; runs on the WMT thread until the end (dbt=1) */
+ void dandelion_bt_run(void);
+ 
++/* bytes into CONNSYS's EMI carve-out at `off` (0 = CONNSYS address 0xf0000000); WMT-thread only */
++bool dandelion_wmt_emi_write(uint32_t off, const uint8_t *src, uint32_t len);
++
++/* bsd/dev/dandelion_wlan.c (0129): the Wi-Fi skeleton, on the WMT thread after the WMT script (dwlan=N) */
++void dandelion_wlan_start(void);
++
+ /* entry from bsd/dev/dandelion_msdc.c (msdc_log_start) */
+ void dandelion_wmt_init(void);
+ 

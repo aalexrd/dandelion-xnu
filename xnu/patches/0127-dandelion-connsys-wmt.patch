@@ -1,0 +1,1907 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 220827f..88c4142 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -107,6 +107,7 @@ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/dandelion_msdc.c		standard
+ bsd/dev/dandelion_keys.c		standard
++bsd/dev/dandelion_wmt.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/dandelion_keys.c b/bsd/dev/dandelion_keys.c
+index 5008939..d055c8c 100644
+--- a/bsd/dev/dandelion_keys.c
++++ b/bsd/dev/dandelion_keys.c
+@@ -23,6 +23,8 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <kern/locks.h>
++#include "dandelion_wmt.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+@@ -64,9 +66,42 @@ wr(vm_offset_t base, uint32_t off, uint32_t v)
+ 	*(volatile uint32_t *)(base + off) = v;
+ }
+ 
++/*
++ * WACS2 is one channel: dandelion_wmt.c (0127) writes the PMIC's LDO and
++ * clock-buffer registers through it while this thread polls the keys, so
++ * every WACS2 transaction of either holds this mutex (thread context only).
++ */
++static LCK_GRP_DECLARE(dandelion_pwrap_grp, "dandelion-pwrap");
++static LCK_MTX_DECLARE(dandelion_pwrap_mtx, &dandelion_pwrap_grp);
++
++void
++dandelion_pwrap_lock(void)
++{
++	lck_mtx_lock(&dandelion_pwrap_mtx);
++}
++
++void
++dandelion_pwrap_unlock(void)
++{
++	lck_mtx_unlock(&dandelion_pwrap_mtx);
++}
++
++static bool pmic_read_locked(uint32_t adr, uint16_t *out);
++
+ /* One 16-bit PMIC register read through WACS2 (mtk-pmic-wrap pwrap_read16). */
+ static bool
+ pmic_read(uint32_t adr, uint16_t *out)
++{
++	bool ok;
++
++	dandelion_pwrap_lock();
++	ok = pmic_read_locked(adr, out);
++	dandelion_pwrap_unlock();
++	return ok;
++}
++
++static bool
++pmic_read_locked(uint32_t adr, uint16_t *out)
+ {
+ 	uint32_t v = 0;
+ 	int i;
+diff --git a/bsd/dev/dandelion_msdc.c b/bsd/dev/dandelion_msdc.c
+index 9f6af61..9600927 100644
+--- a/bsd/dev/dandelion_msdc.c
++++ b/bsd/dev/dandelion_msdc.c
+@@ -42,6 +42,7 @@ extern void thread_deallocate(thread_t);
+ extern int hz;
+ extern void sweet_sample_start(void);  /* bsd/dev/sweet_sample.c (0054) */
+ extern void dandelion_keys_init(void);  /* bsd/dev/dandelion_keys.c (0126) */
++extern void dandelion_wmt_init(void);   /* bsd/dev/dandelion_wmt.c (0127), boot-arg dwifi=, default off */
+ 
+ extern void fbcon_stage53_progress(const char *);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+@@ -924,6 +925,8 @@ msdc_log_start(void)
+ 	sweet_sample_start();
+ 	/* Power / volume keys (bsd/dev/dandelion_keys.c). */
+ 	dandelion_keys_init();
++	/* CONNSYS / WMT (bsd/dev/dandelion_wmt.c): nothing unless dwifi=N. */
++	dandelion_wmt_init();
+ 	if (dm.nsectors < 4 * MSDC_LOG_AREA) {
+ 		return;
+ 	}
+diff --git a/bsd/dev/dandelion_wmt.c b/bsd/dev/dandelion_wmt.c
+new file mode 100644
+index 0000000..921e0eb
+--- /dev/null
++++ b/bsd/dev/dandelion_wmt.c
+@@ -0,0 +1,1724 @@
++/*
++ * Redmi 10A (dandelion: MT6765 SoC, MT6357 PMIC) -- CONNSYS power-on and the
++ * WMT bring-up, the common base of Bluetooth (0128) and Wi-Fi (0129).
++ *
++ * DRAFT (0127).  Not run on the phone yet.  Everything is gated by the
++ * boot-arg dwifi=N (default 0: this file does nothing at all):
++ *
++ *   dwifi=1  read-only probe: SPM / INFRA / RGU / PMIC LDO / DCXO state, and
++ *            CONNSYS' own registers only if its power domain is already on
++ *   dwifi=2  + PMIC LDOs (VCN18, VCN33, VCN28), XO_WCN if co-clock, pinmux,
++ *            CONN power domain, bus protection off, EMI remap, the three RAM
++ *            images into EMI, CONNSYS CPU released (wait MCU+0x600 = 0x1D1E)
++ *   dwifi=3  + BTIF (TX through AP DMA, RX polled) and the first WMT command
++ *            (register read of GEN_HCR 0x80000008, STP mandatory mode)
++ *   dwifi=4  + MCU patch through PDA, WMT reset, STP full mode
++ *   dwifi=5  + the WMT start-up script (chip ID .. A-die .. RF calibration ..
++ *            FM strap .. UTC)
++ *   dwifi=6  + WMT_FUNC_CTRL(BT, on) and six HCI commands as a self-test
++ *
++ * Other boot-args:
++ *   dwifi_fw=<dir>      firmware directory on the root fs
++ *                       (default /usr/share/firmware/connsys)
++ *   dwifi_emi=<phys>    CONNSYS EMI carve-out, 4 MiB, 16 MiB aligned
++ *                       (default 0xbe000000)
++ *   dwifi_dma=<phys>    3 MiB DMA area (default 0xbf000000)
++ *   dwifi_coclk=0|1     override WMT_SOC.cfg co_clock_flag
++ *   dwifi_pda=<addr>    override the PDA target of the MCU patch
++ *   dwifi_txdma=0       BTIF TX by PIO instead of AP DMA (known to lose bytes)
++ *   dwifi_wake=0|1|2    BTIF_WAK pulse: never / before the first command and
++ *                       each resend (default) / before every command
++ *   dwifi_clear=0       do not zero the EMI carve-out first
++ *
++ * Log lines all begin "DANDELION WMT:"; sysctl kern.dandelion_wmt holds the
++ * last state line for user space.
++ *
++ * SOURCES (every address and sequence below cites one of these):
++ *  [DTS]   the phone's own device tree, dtb_extract/live_dandelion.dts:
++ *          consys@18002000 ("mediatek,mt6765-consys") reg list, btif@1100c000
++ *          (+ APDMA 0x11000880/0x11000900), wifi@18000000,
++ *          clock_buffer_ctrl (pmic-xo-mode / pmic-xo-en),
++ *          pmic_clock_buffer_ctrl (pwrap-dcxo-en)
++ *  [IOMEM] dtb_extract/live_iomem.txt: Linux leaves 0xbe000000-0xbe3fffff
++ *          (4 MiB, consys) and 0xbf000000-0xbf2fffff (3 MiB, wifi) out of
++ *          System RAM; XNU manages only 0xd0000000+ (tools/mkadt.py)
++ *  [JK]    github.com/Iam-nishan/Jujutsu-kernel branch V6 (the stock 4.19
++ *          "Jujutsu" kernel the phone runs), paths relative to
++ *          drivers/misc/mediatek/connectivity/common/common_main/ unless
++ *          they start with drivers/ or include/:
++ *            platform/mt6765.c, platform/include/mt6765.h,
++ *            platform/mtk_wcn_consys_hw.c, core/wmt_ic_soc.c,
++ *            core/wmt_core.c, core/stp_core.c, core/include/wmt_core.h,
++ *            drivers/clk/mediatek/clk-mt6765-pg.c, clk-mt6765.c,
++ *            drivers/misc/mediatek/btif/common/btif_plat.c,
++ *            btif_dma_plat.c, plat_inc/btif_priv.h, plat_inc/btif_dma_priv.h,
++ *            drivers/misc/mediatek/clkbuf/src/mtk-clkbuf-hw.c,
++ *            include/linux/mfd/mt6357/registers.h,
++ *            drivers/regulator/mt6357-regulator.c
++ *  [MX]    github.com/Yousef13710/IOS-for-Merlinx (MIT), xnu/files/bsd/dev/
++ *          redwood_connsys.c and docs/wifi-x6826b.md: the same CONNSYS
++ *          generation (soc1_0, MT6768 + MT6631) brought up under XNU on a
++ *          real phone.  Its run-by-run findings are used where MediaTek's
++ *          source is silent or misleading; each use is marked [MX].
++ *
++ * UNCERTAIN (marked "UNVERIFIED" where used): whether LK leaves 0xbe000000 /
++ * 0xbf000000 untouched when it boots XNU; whether the EMI MPU lets CONNSYS
++ * reach 0xbe000000 (Linux programs it: consys_emi_mpu_set_region_protection,
++ * not done here); the MT6765 MCU's idle pc (0xb04 on MT6768); the firmware
++ * file suffix ("_1_1" on MT6765 phones, "_1a_1" on MT6768); co_clock_flag.
++ */
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/sysctl.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/proc.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include "dandelion_wmt.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern kern_return_t thread_terminate(thread_t);
++
++#define LOG(fmt, ...) printf("DANDELION WMT: " fmt "\n", ##__VA_ARGS__)
++
++#define DWMT_VM_WIMG_IO         0x7u    /* osfmk/mach/vm_param.h VM_WIMG_IO */
++#define DWMT_PAGE               0x4000u /* arm64 kernel page: windows that are unmapped again are 16 KiB aligned */
++
++#define DWMT_FW_DIR             "/usr/share/firmware/connsys"
++
++/* ---- physical addresses ---------------------------------------------------------------------------------- */
++
++/* [DTS] consys@18002000 reg[] (index order: platform/include/mtk_wcn_consys_hw.h CONSYS_BASE_ADDRESS_INDEX) */
++#define MCU_PA                  0x18002000u     /* reg[0]  MCU */
++#define TOPRGU_PA               0x10007000u     /* reg[1]  TOP_RGU */
++#define INFRACFG_AO_PA          0x10001000u     /* reg[2]  INFRACFG_AO */
++#define SPM_PA                  0x10006000u     /* reg[3]  SPM */
++#define CONN_HIF_ON_PA          0x18007000u     /* reg[4]  CONN_HIF_ON */
++#define MCU_TOP_MISC_OFF_PA     0x180b1000u     /* reg[5]  MCU_TOP_MISC_OFF */
++/* [JK] platform/include/mt6765.h: IF pinmux base and the co-clock block */
++#define GPIO_PA                 0x10005000u     /* CONSYS_IF_PINMUX_REG_BASE */
++#define COCLOCK_PA              0x180c1200u     /* CONSYS_COCLOCK_STABLE_TIME_BASE (in MCU_TOP_MISC_ON, [DTS] reg[8]) */
++/* [DTS] btif@1100c000: BTIF, then its AP DMA TX and RX channels */
++#define BTIF_PA                 0x1100c000u
++#define APDMA_BTIF_TX_PA        0x11000880u     /* = AP_DMA + BTIF_TX_DMA_OFFSET 0x880, btif_dma_priv.h:35 */
++/* [JK] the PMIC wrapper (same block dandelion_keys.c uses) */
++#define PWRAP_PA                0x1000d000u
++
++/* [IOMEM] defaults; [DTS] reserved-memory consys: 4 MiB, 16 MiB aligned; wifi: 3 MiB */
++#define DWMT_EMI_DEFAULT        0xbe000000ull
++#define DWMT_EMI_SIZE           0x400000u
++#define DWMT_DMA_DEFAULT        0xbf000000ull
++#define DWMT_DMA_SIZE           0x300000u
++
++/* ---- register offsets ------------------------------------------------------------------------------------ */
++
++/* SPM: [JK] clk-mt6765-pg.c:132-136, 157, 315 and platform/include/mt6765.h */
++#define SPM_POWERON_CONFIG_EN   0x000u          /* write key 0x0b16 in [31:16] (mt6765.h CONSYS_PWRON_CONFG_EN_VALUE 0x0b160001) */
++#define SPM_PWR_STATUS          0x180u          /* mt6765.h CONSYS_PWR_CONN_ACK_OFFSET */
++#define SPM_PWR_STATUS_2ND      0x184u          /* mt6765.h CONSYS_PWR_CONN_ACK_S_OFFSET */
++#define SPM_CONN_PWR_CON        0x32cu          /* CONN_PWR_CON / mt6765.h CONSYS_TOP1_PWR_CTRL_OFFSET */
++#define PWR_RST_B               (1u << 0)
++#define PWR_ISO                 (1u << 1)
++#define PWR_ON                  (1u << 2)
++#define PWR_ON_2ND              (1u << 3)
++#define PWR_CLK_DIS             (1u << 4)
++#define CONN_PWR_STA_MASK       (1u << 1)
++
++/* INFRACFG_AO: [JK] clk-mt6765-pg.c:173-185, 229-236; clk-mt6765.c:942-952, 1043, 1053; mt6765.h */
++#define INFRA_PROTECTEN         0x220u
++#define INFRA_PROTECTEN_STA1    0x228u
++#define INFRA_PROTECTEN_1       0x250u
++#define INFRA_PROTECTEN_STA1_1  0x258u
++#define INFRA_PROTECTEN_CLR     0x2a4u
++#define INFRA_PROTECTEN_1_CLR   0x2acu
++#define CONN_PROT_STEP1_0       (1u << 13)
++#define CONN_PROT_STEP1_1       (1u << 18)              /* on PROTECTEN_1 */
++#define CONN_PROT_STEP2_0       ((1u << 14) | (1u << 16))
++#define INFRA_EMI_REMAP         0x380u                  /* mt6765.h CONSYS_EMI_MAPPING_OFFSET */
++#define INFRA_EMI_PERI_REMAP    0x388u                  /* mt6765.h CONSYS_EMI_PERI_MAPPING_OFFSET */
++#define INFRA_CG2_CLR           0x084u                  /* ifr2_cg_regs.clr_ofs */
++#define INFRA_CG2_STA           0x090u
++#define INFRA_CG3_CLR           0x08cu                  /* ifr3_cg_regs.clr_ofs */
++#define INFRA_CG3_STA           0x094u
++#define CG2_BTIF                (1u << 31)              /* GATE_IFR2(CLK_IFR_BTIF, ..., 31) */
++#define CG3_AP_DMA              (1u << 18)              /* GATE_IFR3(CLK_IFR_AP_DMA, ..., 18) */
++
++/* TOP_RGU: [JK] mt6765.h CONSYS_CPU_SW_RST_OFFSET 0x18, bit 12, key 0x88 << 24; CONSYS_SW_RST_BIT bit 9 */
++#define RGU_SW_RST              0x18u
++#define RGU_CONN_CPU_RST        (1u << 12)
++#define RGU_CONN_AP_SW_RST      (1u << 9)
++#define RGU_KEY                 (0x88u << 24)
++
++/* MCU / MCU_TOP_MISC_OFF / CONN_HIF_ON: [JK] mt6765.h, mt6765.c polling_consys_chipid (705) and consys_hw_reset_bit_set (496) */
++#define MCU_HW_ID               0x000u
++#define MCU_FW_ID               0x004u
++#define MCU_ROM_DELSEL          0x114u                  /* low 16 bits = CONSYS_MCU_ROM_DELSEL_VALUE */
++#define MCU_ROM_DELSEL_VALUE    0x17u
++#define MCU_SW_IRQ              0x150u                  /* CONSYS_SW_IRQ_OFFSET */
++#define MCU_EMI_CTRL_VALUE      ((1u << 0) | (1u << 15) | (1u << 21))   /* CONSYS_EMI_CTRL_VALUE, SET on MT6765 */
++#define MCU_ROM_READY           0x600u                  /* reads 0x1D1E once the ROM runs */
++#define MCU_ROM_READY_VALUE     0x1d1eu
++#define MISC_IP_VER             0x010u
++#define MISC_CONF_ID            0x01cu
++#define MT6765_IP_VER           0x10020300u             /* polling_consys_chipid: "consys_ver_id == 0x10020300" */
++#define HIF_ON_CLK_CHECK        0x000u                  /* write 0x30000, bit16 HCLK, 17 OSC, 18 sleep: consys_check_reg_readable */
++#define HIF_ON_CPUPCR           0x104u                  /* CONSYS_CPUPCR_OFFSET */
++#define COCLOCK_ACK_EN          0x004u                  /* CONSYS_COCLOCK_ACK_ENABLE_OFFSET, bit 0 cleared */
++
++/* IF pinmux: [JK] mt6765.h CONSYS_IF_PINMUX_01/02 */
++#define PINMUX_01               0x3f0u
++#define PINMUX_01_MASK          0xffffff88u
++#define PINMUX_01_VALUE         0x00000011u
++#define PINMUX_02               0x3e0u
++#define PINMUX_02_MASK          0x8888888fu
++#define PINMUX_02_VALUE         0x11111110u
++
++/* EMI layout: [JK] mt6765.h CONSYS_EMI_COREDUMP_OFFSET 0x68000 and the *_BUILDTIME_OFFSETs; log rings: mt6765.c:234 */
++#define EMI_CTRL                0x68000u
++#define EMI_BUILDTIME_BT        0x68300u
++#define EMI_BUILDTIME_WIFI      0x68310u
++#define EMI_BUILDTIME_MCU       0x68320u
++#define EMI_BUILDTIME_PATCH     0x68330u
++#define EMI_FWLOG               0x36500u
++
++/* BTIF: [JK] btif/common/plat_inc/btif_priv.h; hal_btif_hw_init btif_plat.c:493 */
++#define BTIF_RBR                0x00u
++#define BTIF_THR                0x00u
++#define BTIF_IER                0x04u
++#define BTIF_FIFOCTRL           0x08u
++#define BTIF_FAKELCR            0x0cu
++#define BTIF_LSR                0x14u
++#define BTIF_DMA_EN             0x4cu
++#define BTIF_TRI_LVL            0x60u
++#define BTIF_WAK                0x64u
++#define BTIF_HANDSHAKE          0x6cu
++#define LSR_DR                  (1u << 0)
++#define LSR_TEMT                (1u << 6)
++#define FIFOCTRL_CLR_RX         (1u << 1)
++#define FIFOCTRL_CLR_TX         (1u << 2)
++#define DMA_EN_TX               (1u << 1)
++#define DMA_EN_AUTORST          (1u << 2)
++
++/* AP DMA channel: [JK] btif_dma_priv.h:40-55, 134-138; hal_btif_dma_hw_init btif_dma_plat.c:401 */
++#define TXDMA_INT_FLAG          0x00u
++#define TXDMA_INT_EN            0x04u
++#define TXDMA_EN                0x08u
++#define TXDMA_RST               0x0cu
++#define TXDMA_FLUSH             0x14u
++#define TXDMA_VFF_ADDR          0x1cu
++#define TXDMA_VFF_LEN           0x24u
++#define TXDMA_VFF_THRE          0x28u
++#define TXDMA_VFF_WPT           0x2cu
++#define TXDMA_VFF_RPT           0x30u
++#define TXDMA_VFF_VALID         0x3cu
++#define TXDMA_VFF_LEFT          0x40u
++#define TXDMA_VFF_ADDR_H        0x54u
++#define TXDMA_WARM_RST          (1u << 0)
++#define TXDMA_HARD_RST          (1u << 1)
++#define TXDMA_WPT_WRAP          0x10000u
++#define TX_VFF_SIZE             8192u                   /* TX_DMA_VFF_SIZE */
++
++/* MT6357 PMIC: [JK] include/linux/mfd/mt6357/registers.h; drivers/regulator/mt6357-regulator.c */
++#define MT6357_HWCID            0x0008u
++#define MT6357_DCXO_CW00        0x0788u                 /* [DTS] pmic-dcxo-cw = <0x788> */
++#define MT6357_LDO_VCN18_CON0   0x1a58u
++#define MT6357_LDO_VCN18_CON1   0x1a66u
++#define MT6357_LDO_VCN33_CON0_0 0x1b1cu                 /* EN_0 (bit 0): ldo_vcn33_bt */
++#define MT6357_LDO_VCN33_CON0_1 0x1b2au                 /* EN_1 (bit 0): ldo_vcn33_wifi */
++#define MT6357_LDO_VCN33_CON1   0x1b2cu
++#define MT6357_LDO_VCN28_CON0   0x1b88u
++#define MT6357_LDO_VCN28_OP_EN_SET 0x1b8cu
++#define MT6357_LDO_VCN28_OP_EN_CLR 0x1b8eu
++#define MT6357_LDO_VCN28_OP_CFG_CLR 0x1b94u
++#define MT6357_LDO_VCN28_CON1   0x1b96u
++#define MT6357_VCN33_ANA_CON0   0x1c1cu                 /* VOSEL bits [9:8]: 1 = 3.3 V (vcn33_bt_voltages idx) */
++/* [DTS] clock_buffer_ctrl pmic-xo-mode / pmic-xo-en, XO index 1 = XO_WCN (mtk-clkbuf-hw.c XO_NAME[]) */
++#define DCXO_XO_WCN_MODE_SHIFT  3u                      /* <0x788 0x03>, mask 3 (clkbuf_dts XO_HW_SEL) */
++#define DCXO_XO_WCN_EN_BIT      (1u << 5)               /* <0x788 0x05> (clkbuf_dts XO_SW_EN) */
++/* [DTS] pmic_clock_buffer_ctrl pwrap-dcxo-en = <0x188 0 0x188 1 0x188 0>: PWRAP_CONN_EN = pwrap+0x188 bit 1 */
++#define PWRAP_DCXO_EN           0x188u
++#define PWRAP_DCXO_CONN_EN      (1u << 1)
++#define PWRAP_WACS2_CMD         0xc20u
++#define PWRAP_WACS2_RDATA       0xc24u
++#define PWRAP_WACS2_VLDCLR      0xc28u
++#define WACS_FSM(x)             (((x) >> 16) & 7u)
++#define WACS_FSM_IDLE           0u
++#define WACS_FSM_WFVLDCLR       6u
++
++/* ---- state ----------------------------------------------------------------------------------------------- */
++
++static uint32_t dwmt_lvl;
++static uint64_t dwmt_emi_pa = DWMT_EMI_DEFAULT;
++static uint64_t dwmt_dma_pa = DWMT_DMA_DEFAULT;
++static char dwmt_fw_dir[96] = DWMT_FW_DIR;
++static uint32_t dwmt_wake_mode = 1, dwmt_txdma = 1;
++static int dwmt_coclk = -1;                     /* -1: from WMT_SOC.cfg */
++
++static vm_offset_t va_spm, va_infra, va_rgu, va_gpio, va_pwrap;
++static vm_offset_t va_mcu, va_hif, va_misc, va_btif, va_txdma, va_vff;
++static uint32_t dwmt_vff_wpt, dwmt_vff_wrap;
++
++static bool stp_full;
++static uint8_t stp_seq, stp_ack, stp_expect;
++static bool dwmt_woken;
++
++/* WMT_SOC.cfg values used by the start-up script ([JK] core/wmt_conf.c keys) */
++static struct {
++	bool exists;
++	int co_clock_flag;
++	int bt_tssi_from_wifi, bt_tssi_target;
++	int coex_wmt_ext_elna_gain_p1_support;
++	int coex_config_bt_ctrl, coex_config_bt_ctrl_mode, coex_config_bt_ctrl_rw;
++	int coex_config_addjust_opp_time_ratio, coex_config_addjust_opp_time_ratio_bt_slot,
++	    coex_config_addjust_opp_time_ratio_wifi_slot;
++	int coex_config_addjust_ble_scan_time_ratio, coex_config_addjust_ble_scan_time_ratio_bt_slot,
++	    coex_config_addjust_ble_scan_time_ratio_wifi_slot;
++} dwmt_cfg;
++
++static char dwmt_status[256] = "off";
++SYSCTL_STRING(_kern, OID_AUTO, dandelion_wmt, CTLFLAG_RD | CTLFLAG_LOCKED, dwmt_status, sizeof(dwmt_status),
++    "DANDELION WMT state");
++
++static inline uint32_t
++rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++}
++
++static inline void
++dsb(void)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++dwmt_sleep_ms(uint32_t ms)
++{
++	delay_for_interval(ms, NSEC_PER_MSEC);
++}
++
++static void
++dwmt_state(const char *s)
++{
++	strlcpy(dwmt_status, s, sizeof(dwmt_status));
++	LOG("[%u ms] STATE: %s", dandelion_wmt_ms(), s);
++}
++
++uint32_t
++dandelion_wmt_ms(void)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return (uint32_t)(ns / NSEC_PER_MSEC);
++}
++
++uint32_t
++dandelion_wmt_level(void)
++{
++	return dwmt_lvl;
++}
++
++uint64_t
++dandelion_wmt_dma_phys(void)
++{
++	return dwmt_dma_pa;
++}
++
++void
++dandelion_wmt_hex(char *out, size_t room, const uint8_t *bytes, unsigned length)
++{
++	size_t used = 0;
++
++	out[0] = 0;
++	for (unsigned i = 0; i < length && i < 32u && used + 4 < room; i++) {
++		used += (size_t)snprintf(out + used, room - used, " %02x", bytes[i]);
++	}
++	if (length > 32u && used + 5 < room) {
++		strlcat(out, " ...", room);
++	}
++}
++
++/* ---- PMIC through the wrapper (WACS2), shared with dandelion_keys.c ----------------------------------------- */
++
++static bool
++pwrap_wait(uint32_t state)
++{
++	for (unsigned i = 0; i < 100000u; i++) {
++		if (WACS_FSM(rd(va_pwrap, PWRAP_WACS2_RDATA)) == state) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* [JK] drivers/soc/mediatek/mtk-pmic-wrap.c pwrap_read16 / pwrap_write16 (WACS2): the same form dandelion_keys.c reads with */
++static bool
++pmic_read(uint32_t reg, uint32_t *value)
++{
++	bool ok = false;
++
++	dandelion_pwrap_lock();
++	if (WACS_FSM(rd(va_pwrap, PWRAP_WACS2_RDATA)) == WACS_FSM_WFVLDCLR) {
++		wr(va_pwrap, PWRAP_WACS2_VLDCLR, 1);
++	}
++	if (pwrap_wait(WACS_FSM_IDLE)) {
++		wr(va_pwrap, PWRAP_WACS2_CMD, (reg >> 1) << 16);
++		if (pwrap_wait(WACS_FSM_WFVLDCLR)) {
++			*value = rd(va_pwrap, PWRAP_WACS2_RDATA) & 0xffffu;
++			wr(va_pwrap, PWRAP_WACS2_VLDCLR, 1);
++			ok = true;
++		}
++	}
++	dandelion_pwrap_unlock();
++	return ok;
++}
++
++static bool
++pmic_write(uint32_t reg, uint32_t value)
++{
++	bool ok = false;
++
++	dandelion_pwrap_lock();
++	if (pwrap_wait(WACS_FSM_IDLE)) {
++		wr(va_pwrap, PWRAP_WACS2_CMD, (1u << 31) | ((reg >> 1) << 16) | (value & 0xffffu));
++		ok = pwrap_wait(WACS_FSM_IDLE);
++	}
++	dandelion_pwrap_unlock();
++	return ok;
++}
++
++static bool
++pmic_update(uint32_t reg, uint32_t mask, uint32_t value)
++{
++	uint32_t now = 0;
++
++	return pmic_read(reg, &now) && pmic_write(reg, (now & ~mask) | (value & mask));
++}
++
++static uint32_t
++pmic_get(uint32_t reg)
++{
++	uint32_t v = 0xdeadu;
++
++	(void)pmic_read(reg, &v);
++	return v;
++}
++
++/* ---- files ----------------------------------------------------------------------------------------------- */
++
++uint8_t *
++dandelion_wmt_file(const char *name, uint32_t *size)
++{
++	char path[160];
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	uint8_t *data = NULL;
++	int resid = 0;
++
++	*size = 0;
++	snprintf(path, sizeof(path), "%s/%s", dwmt_fw_dir, name);
++	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
++		return NULL;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	if (vnode_getattr(vp, &va, ctx) != 0 || va.va_data_size == 0 || va.va_data_size > 4u * 1024u * 1024u) {
++		LOG("%s: no size or too big", path);
++		vnode_put(vp);
++		return NULL;
++	}
++	data = kalloc_data((vm_size_t)va.va_data_size, Z_WAITOK | Z_ZERO);
++	if (data != NULL && (vn_rdwr(UIO_READ, vp, (caddr_t)data, (int)va.va_data_size, 0, UIO_SYSSPACE, 0,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) != 0 || resid != 0)) {
++		LOG("%s: read failed (resid %d)", path, resid);
++		kfree_data(data, (vm_size_t)va.va_data_size);
++		data = NULL;
++	}
++	vnode_put(vp);
++	if (data != NULL) {
++		*size = (uint32_t)va.va_data_size;
++		LOG("read %s: %u bytes", path, *size);
++	}
++	return data;
++}
++
++/* the first of two names that exists (MT6765 phones ship "_1_1", MT6768 ones "_1a_1": UNVERIFIED for this phone) */
++static uint8_t *
++dwmt_file2(const char *a, const char *b, uint32_t *size, const char **used)
++{
++	uint8_t *p = dandelion_wmt_file(a, size);
++
++	*used = a;
++	if (p == NULL) {
++		p = dandelion_wmt_file(b, size);
++		*used = b;
++	}
++	if (p == NULL) {
++		LOG("firmware %s/%s (or %s) NOT FOUND", dwmt_fw_dir, a, b);
++	}
++	return p;
++}
++
++static int
++cfg_int(const char *text, size_t len, const char *key, int dflt)
++{
++	size_t klen = strlen(key);
++
++	for (size_t at = 0; at + klen < len; at++) {
++		if ((at == 0 || text[at - 1] == '\n') && strncmp(text + at, key, klen) == 0) {
++			size_t p = at + klen;
++			long v = 0;
++			bool neg = false, any = false;
++
++			while (p < len && (text[p] == ' ' || text[p] == '\t')) {
++				p++;
++			}
++			if (p >= len || text[p] != '=') {
++				continue;
++			}
++			p++;
++			while (p < len && (text[p] == ' ' || text[p] == '\t')) {
++				p++;
++			}
++			if (p < len && text[p] == '-') {
++				neg = true;
++				p++;
++			}
++			if (p + 1 < len && text[p] == '0' && (text[p + 1] == 'x' || text[p + 1] == 'X')) {
++				for (p += 2; p < len; p++) {
++					char c = text[p];
++					int d = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 :
++					    (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
++					if (d < 0) {
++						break;
++					}
++					v = v * 16 + d;
++					any = true;
++				}
++			} else {
++				for (; p < len && text[p] >= '0' && text[p] <= '9'; p++) {
++					v = v * 10 + (text[p] - '0');
++					any = true;
++				}
++			}
++			if (any) {
++				return (int)(neg ? -v : v);
++			}
++		}
++	}
++	return dflt;
++}
++
++/* WMT_SOC.cfg ([JK] core/wmt_conf.c): only the keys the start-up script reads */
++static void
++dwmt_read_cfg(void)
++{
++	uint32_t size = 0;
++	uint8_t *p = dandelion_wmt_file("WMT_SOC.cfg", &size);
++	const char *t = (const char *)p;
++
++	bzero(&dwmt_cfg, sizeof(dwmt_cfg));
++	dwmt_cfg.co_clock_flag = 1;     /* UNVERIFIED default; [MX] MT6768 phone: co_clock_flag=1 */
++	if (p == NULL) {
++		LOG("WMT_SOC.cfg not found: defaults (co_clock_flag 1, no coex/TSSI settings)");
++		return;
++	}
++	dwmt_cfg.exists = true;
++	dwmt_cfg.co_clock_flag = cfg_int(t, size, "co_clock_flag", 1);
++	dwmt_cfg.bt_tssi_from_wifi = cfg_int(t, size, "bt_tssi_from_wifi", 0);
++	dwmt_cfg.bt_tssi_target = cfg_int(t, size, "bt_tssi_target", 0);
++	dwmt_cfg.coex_wmt_ext_elna_gain_p1_support = cfg_int(t, size, "coex_wmt_ext_elna_gain_p1_support", 0);
++	dwmt_cfg.coex_config_bt_ctrl = cfg_int(t, size, "coex_config_bt_ctrl", 0);
++	dwmt_cfg.coex_config_bt_ctrl_mode = cfg_int(t, size, "coex_config_bt_ctrl_mode", 0);
++	dwmt_cfg.coex_config_bt_ctrl_rw = cfg_int(t, size, "coex_config_bt_ctrl_rw", 0);
++	dwmt_cfg.coex_config_addjust_opp_time_ratio = cfg_int(t, size, "coex_config_addjust_opp_time_ratio", 0);
++	dwmt_cfg.coex_config_addjust_opp_time_ratio_bt_slot = cfg_int(t, size, "coex_config_addjust_opp_time_ratio_bt_slot", 0);
++	dwmt_cfg.coex_config_addjust_opp_time_ratio_wifi_slot = cfg_int(t, size, "coex_config_addjust_opp_time_ratio_wifi_slot", 0);
++	dwmt_cfg.coex_config_addjust_ble_scan_time_ratio = cfg_int(t, size, "coex_config_addjust_ble_scan_time_ratio", 0);
++	dwmt_cfg.coex_config_addjust_ble_scan_time_ratio_bt_slot =
++	    cfg_int(t, size, "coex_config_addjust_ble_scan_time_ratio_bt_slot", 0);
++	dwmt_cfg.coex_config_addjust_ble_scan_time_ratio_wifi_slot =
++	    cfg_int(t, size, "coex_config_addjust_ble_scan_time_ratio_wifi_slot", 0);
++	LOG("WMT_SOC.cfg: co_clock_flag %d, bt_tssi_from_wifi %d target %d, elna_gain_p1 %d",
++	    dwmt_cfg.co_clock_flag, dwmt_cfg.bt_tssi_from_wifi, dwmt_cfg.bt_tssi_target,
++	    dwmt_cfg.coex_wmt_ext_elna_gain_p1_support);
++	kfree_data(p, size);
++}
++
++/* ---- level 1: read-only probe ---------------------------------------------------------------------------- */
++
++static bool
++dwmt_conn_powered(void)
++{
++	uint32_t both = rd(va_spm, SPM_PWR_STATUS) & rd(va_spm, SPM_PWR_STATUS_2ND);
++
++	return (both & CONN_PWR_STA_MASK) != 0;
++}
++
++static void
++dwmt_probe(const char *when)
++{
++	uint32_t ctl = rd(va_spm, SPM_CONN_PWR_CON);
++
++	LOG("probe (%s): SPM CONN_PWR_CON %#x (rst_b %u iso %u on %u/%u clk_dis %u) PWR_STATUS %#x/%#x",
++	    when, ctl, ctl & 1u, (ctl >> 1) & 1u, (ctl >> 2) & 1u, (ctl >> 3) & 1u, (ctl >> 4) & 1u,
++	    rd(va_spm, SPM_PWR_STATUS), rd(va_spm, SPM_PWR_STATUS_2ND));
++	LOG("probe (%s): INFRA PROTECTEN %#x STA1 %#x PROTECTEN_1 %#x STA1_1 %#x, EMI remap %#x peri %#x, CG2 %#x CG3 %#x",
++	    when, rd(va_infra, INFRA_PROTECTEN), rd(va_infra, INFRA_PROTECTEN_STA1), rd(va_infra, INFRA_PROTECTEN_1),
++	    rd(va_infra, INFRA_PROTECTEN_STA1_1), rd(va_infra, INFRA_EMI_REMAP), rd(va_infra, INFRA_EMI_PERI_REMAP),
++	    rd(va_infra, INFRA_CG2_STA), rd(va_infra, INFRA_CG3_STA));
++	LOG("probe (%s): RGU+0x18 %#x, GPIO+0x3f0 %#x +0x3e0 %#x, pwrap DCXO_EN %#x",
++	    when, rd(va_rgu, RGU_SW_RST), rd(va_gpio, PINMUX_01), rd(va_gpio, PINMUX_02), rd(va_pwrap, PWRAP_DCXO_EN));
++	LOG("probe (%s): PMIC hwcid %#x VCN18 con0 %#x (DA %#x) VCN33 bt %#x wifi %#x (DA %#x) VOSEL %#x VCN28 con0 %#x (DA %#x) DCXO_CW00 %#x",
++	    when, pmic_get(MT6357_HWCID), pmic_get(MT6357_LDO_VCN18_CON0), pmic_get(MT6357_LDO_VCN18_CON1),
++	    pmic_get(MT6357_LDO_VCN33_CON0_0), pmic_get(MT6357_LDO_VCN33_CON0_1), pmic_get(MT6357_LDO_VCN33_CON1),
++	    pmic_get(MT6357_VCN33_ANA_CON0), pmic_get(MT6357_LDO_VCN28_CON0), pmic_get(MT6357_LDO_VCN28_CON1),
++	    pmic_get(MT6357_DCXO_CW00));
++	/* a read of a powered-off or clock-gated block can hang the bus: only when SPM / CG say it is on */
++	if (dwmt_conn_powered()) {
++		LOG("probe (%s): CONNSYS IP_VER %#x (want %#x) CONF %#x HW %#x FW %#x ROM %#x CPUPCR %#x", when,
++		    rd(va_misc, MISC_IP_VER), MT6765_IP_VER, rd(va_misc, MISC_CONF_ID) & 0xfu, rd(va_mcu, MCU_HW_ID) & 0xffffu,
++		    rd(va_mcu, MCU_FW_ID) & 0xffffu, rd(va_mcu, MCU_ROM_READY), rd(va_hif, HIF_ON_CPUPCR));
++	} else {
++		LOG("probe (%s): CONN power domain off: CONNSYS registers not read", when);
++	}
++	if ((rd(va_infra, INFRA_CG2_STA) & CG2_BTIF) == 0 && va_btif != 0) {
++		LOG("probe (%s): BTIF LSR %#x DMA_EN %#x WAK %#x", when, rd(va_btif, BTIF_LSR), rd(va_btif, BTIF_DMA_EN),
++		    rd(va_btif, BTIF_WAK));
++	}
++}
++
++/* ---- level 2: supplies, power domain, EMI, firmware images, CPU release ------------------------------------- */
++
++/*
++ * [JK] mtk_wcn_consys_hw_reg_ctrl (platform/mtk_wcn_consys_hw.c:601) order:
++ *   vcn18_ctrl(on) -- mt6765.c consys_hw_vcn18_ctrl (800): VCN18 1.8 V, VCN33_BT 3.3 V (no external LDO)
++ *   set_if_pinmux, udelay(150)
++ *   co-clock: clock_buffer_ctrl(on) = clk_buf_ctrl(CLK_BUF_CONN, true) (mt6765.c:456), then vcn28_hw_mode_ctrl(off)
++ *   else:     vcn28_hw_mode_ctrl(on) + vcn28 on
++ *   efuse_paldo_ctrl(on): co-clock -> vcn28 on
++ * The regulator framework's enable is the EN bit of each LDO (mt6357-regulator.c:624-643); the clock buffer
++ * is clkbuf_update(PWRAP_CONN_EN, 0) + XO_WCN mode BUF_MAN_M (0) + XO_WCN EN_M 1 (mtk-clkbuf-hw.c, CLK_BUF_ON,
++ * register positions from [DTS]).  Each write is read back and logged.
++ */
++static void
++dwmt_supplies_on(bool coclk)
++{
++	bool ok = true;
++
++	ok = pmic_update(MT6357_LDO_VCN18_CON0, 1u, 1u) && ok;
++	ok = pmic_update(MT6357_VCN33_ANA_CON0, 0x300u, 0x100u) && ok;         /* VOSEL idx 1 = 3.3 V */
++	ok = pmic_update(MT6357_LDO_VCN33_CON0_0, 1u, 1u) && ok;               /* EN_0: ldo_vcn33_bt */
++	delay(150);
++	if (coclk) {
++		uint32_t before = rd(va_pwrap, PWRAP_DCXO_EN);
++
++		wr(va_pwrap, PWRAP_DCXO_EN, before & ~PWRAP_DCXO_CONN_EN);
++		ok = pmic_update(MT6357_DCXO_CW00, (3u << DCXO_XO_WCN_MODE_SHIFT) | DCXO_XO_WCN_EN_BIT, DCXO_XO_WCN_EN_BIT) && ok;
++		LOG("XO_WCN on: pwrap DCXO_EN %#x -> %#x, DCXO_CW00 now %#x", before, rd(va_pwrap, PWRAP_DCXO_EN),
++		    pmic_get(MT6357_DCXO_CW00));
++		ok = pmic_write(MT6357_LDO_VCN28_OP_EN_CLR, 2u) && ok;          /* vcn28_hw_mode_ctrl(DISABLE), mt6765.c:852 */
++		ok = pmic_write(MT6357_LDO_VCN28_OP_CFG_CLR, 2u) && ok;
++	} else {
++		ok = pmic_write(MT6357_LDO_VCN28_OP_EN_SET, 2u) && ok;          /* vcn28_hw_mode_ctrl(ENABLE), mt6765.c:849 */
++		ok = pmic_write(MT6357_LDO_VCN28_OP_CFG_CLR, 2u) && ok;
++	}
++	ok = pmic_update(MT6357_LDO_VCN28_CON0, 1u, 1u) && ok;                 /* vcn28 on (hw_vcn28_ctrl / efuse paldo) */
++	delay(1000);
++	LOG("supplies (%s): %s; VCN18 DA %#x VCN33 DA %#x VCN28 DA %#x (bit 15 = output on)", coclk ? "co-clock" : "TCXO",
++	    ok ? "written" : "A PWRAP TRANSACTION FAILED", pmic_get(MT6357_LDO_VCN18_CON1), pmic_get(MT6357_LDO_VCN33_CON1),
++	    pmic_get(MT6357_LDO_VCN28_CON1));
++}
++
++static bool
++dwmt_wait_bits(vm_offset_t base, uint32_t off, uint32_t bits, const char *what)
++{
++	for (unsigned i = 0; i < 10000u; i++) {
++		if ((rd(base, off) & bits) == bits) {
++			return true;
++		}
++		delay(10);
++	}
++	LOG("TIMEOUT 100 ms: %s (%#x = %#x)", what, off, rd(base, off));
++	return false;
++}
++
++/*
++ * The CONN power domain, as Linux's scpsys does it for MT6765 -- the path Android takes
++ * (mt6765.h CONSYS_PWR_ON_OFF_API_AVAILABLE 1: clk_prepare_enable(clk_scp_conn_main)):
++ *   spm_mtcmos_ctrl_conn (clk-mt6765-pg.c ~920): PWR_ON, wait STA bit 1; PWR_ON_2ND, wait STA_2ND bit 1;
++ *       CLK_DIS off; ISO off; RST_B on
++ *   spm_mtcmos_ctrl_conn_bus_prot (clk-mt6765-pg.c:846, power-on branch ~886): CLR step2_0 (14,16),
++ *       CLR step1_0 (13), 1_CLR step1_1 (18)
++ * POWERON_CONFIG_EN gets its key first (pg_prepare / mt6765.c manual branch).  The CPU is held in reset
++ * before (consys_hw_reset_bit_set(ENABLE), mt6765.c:496).  The manual branch's ap_sw_rst_b release
++ * (RGU+0x18 bit 9 cleared with the key) is done too, as [MX] does it on MT6768 (runs 305-307).
++ */
++static bool
++dwmt_power_on(void)
++{
++	uint32_t v;
++
++	wr(va_gpio, PINMUX_01, (rd(va_gpio, PINMUX_01) & PINMUX_01_MASK) | PINMUX_01_VALUE);
++	wr(va_gpio, PINMUX_02, (rd(va_gpio, PINMUX_02) & PINMUX_02_MASK) | PINMUX_02_VALUE);
++	delay(150);
++	LOG("pinmux: +0x3f0 %#x +0x3e0 %#x", rd(va_gpio, PINMUX_01), rd(va_gpio, PINMUX_02));
++
++	wr(va_rgu, RGU_SW_RST, rd(va_rgu, RGU_SW_RST) | RGU_CONN_CPU_RST | RGU_KEY);
++	LOG("CONNSYS CPU held in reset: RGU+0x18 %#x", rd(va_rgu, RGU_SW_RST));
++
++	if (dwmt_conn_powered()) {
++		LOG("CONN power domain already on (LK or a previous boot left it): power sequence skipped");
++	} else {
++		wr(va_spm, SPM_POWERON_CONFIG_EN, (rd(va_spm, SPM_POWERON_CONFIG_EN) & 0xffffu) | 0x0b160001u);
++		wr(va_spm, SPM_CONN_PWR_CON, rd(va_spm, SPM_CONN_PWR_CON) | PWR_ON);
++		if (!dwmt_wait_bits(va_spm, SPM_PWR_STATUS, CONN_PWR_STA_MASK, "CONN PWR_STATUS")) {
++			return false;
++		}
++		wr(va_spm, SPM_CONN_PWR_CON, rd(va_spm, SPM_CONN_PWR_CON) | PWR_ON_2ND);
++		if (!dwmt_wait_bits(va_spm, SPM_PWR_STATUS_2ND, CONN_PWR_STA_MASK, "CONN PWR_STATUS_2ND")) {
++			return false;
++		}
++		wr(va_spm, SPM_CONN_PWR_CON, rd(va_spm, SPM_CONN_PWR_CON) & ~PWR_CLK_DIS);
++		delay(1);
++		wr(va_spm, SPM_CONN_PWR_CON, rd(va_spm, SPM_CONN_PWR_CON) & ~PWR_ISO);
++		wr(va_spm, SPM_CONN_PWR_CON, rd(va_spm, SPM_CONN_PWR_CON) | PWR_RST_B);
++		delay(10);
++	}
++	wr(va_infra, INFRA_PROTECTEN_CLR, CONN_PROT_STEP2_0);
++	wr(va_infra, INFRA_PROTECTEN_CLR, CONN_PROT_STEP1_0);
++	wr(va_infra, INFRA_PROTECTEN_1_CLR, CONN_PROT_STEP1_1);
++	v = rd(va_rgu, RGU_SW_RST);
++	if (v & RGU_CONN_AP_SW_RST) {
++		wr(va_rgu, RGU_SW_RST, (v & ~RGU_CONN_AP_SW_RST) | RGU_KEY);
++	}
++	delay(10);
++	LOG("power domain: CONN_PWR_CON %#x PWR_STATUS %#x/%#x, protect %#x (sta %#x) / %#x (sta %#x), RGU %#x",
++	    rd(va_spm, SPM_CONN_PWR_CON), rd(va_spm, SPM_PWR_STATUS), rd(va_spm, SPM_PWR_STATUS_2ND),
++	    rd(va_infra, INFRA_PROTECTEN), rd(va_infra, INFRA_PROTECTEN_STA1), rd(va_infra, INFRA_PROTECTEN_1),
++	    rd(va_infra, INFRA_PROTECTEN_STA1_1), rd(va_rgu, RGU_SW_RST));
++	if (!dwmt_conn_powered()) {
++		LOG("CONN power domain did NOT come up: CONNSYS registers will not be touched");
++		return false;
++	}
++	/* consys_check_reg_readable (mt6765.c:1226): HCLK and OSC on, not asleep */
++	wr(va_hif, HIF_ON_CLK_CHECK, 0x30000u);
++	v = rd(va_hif, HIF_ON_CLK_CHECK);
++	LOG("CONN_HIF_ON clock check %#x: HCLK %u OSC %u SLEEP %u", v, (v >> 16) & 1u, (v >> 17) & 1u, (v >> 18) & 1u);
++	return true;
++}
++
++/* EMI through 512 KiB windows taken back after use: 4 MiB at once does not fit the 8 MiB I/O map ([MX] run 308) */
++static bool
++dwmt_emi_write(uint32_t off, const uint8_t *src, uint32_t len)
++{
++	while (len > 0) {
++		uint32_t base = off & ~(DWMT_PAGE - 1u), in = off - base;
++		uint32_t span = 512u * 1024u, n;
++		vm_offset_t w;
++
++		if (base >= DWMT_EMI_SIZE) {
++			LOG("EMI+%#x is past the 4 MiB carve-out", base);
++			return false;
++		}
++		if (base + span > DWMT_EMI_SIZE) {
++			span = DWMT_EMI_SIZE - base;
++		}
++		n = span - in;
++		if (n > len) {
++			n = len;
++		}
++		w = ml_io_map_unmappable((vm_offset_t)(dwmt_emi_pa + base), span, DWMT_VM_WIMG_IO);
++		if (w == 0) {
++			LOG("EMI+%#x: no window", base);
++			return false;
++		}
++		for (uint32_t i = 0; i < n; i += 4) {
++			uint32_t word = 0;
++
++			memcpy(&word, src + i, (n - i) >= 4 ? 4 : (n - i));
++			*(volatile uint32_t *)(w + in + i) = word;
++		}
++		dsb();
++		ml_io_unmap(w, span);
++		off += n;
++		src += n;
++		len -= n;
++	}
++	return true;
++}
++
++/* zero the carve-out ([JK] mtk_wmt_probe "Clearing Connsys EMI"; [MX] run 425: stale RAM in the control area) */
++static void
++dwmt_emi_clear(void)
++{
++	const uint32_t span = 512u * 1024u;
++	uint32_t began = dandelion_wmt_ms(), dirty = 0;
++
++	for (uint32_t at = 0; at < DWMT_EMI_SIZE; at += span) {
++		vm_offset_t w = ml_io_map_unmappable((vm_offset_t)(dwmt_emi_pa + at), span, DWMT_VM_WIMG_IO);
++
++		if (w == 0) {
++			LOG("EMI+%#x: no window to clear", at);
++			return;
++		}
++		for (uint32_t i = 0; i < span; i += 8) {
++			if (at + i >= EMI_CTRL && at + i < EMI_CTRL + 0x400u && *(volatile uint64_t *)(w + i) != 0) {
++				dirty++;
++			}
++			*(volatile uint64_t *)(w + i) = 0;
++		}
++		dsb();
++		ml_io_unmap(w, span);
++	}
++	LOG("EMI %#llx cleared (4 MiB, %u ms; control area had %u of 128 non-zero words)",
++	    (unsigned long long)dwmt_emi_pa, dandelion_wmt_ms() - began, dirty);
++}
++
++/*
++ * The firmware log ring header ([JK] connsys_dedicated_log_path_apsoc_init with mt6765.c:234
++ * connsys_fw_log_parameter: EMI+0x36500, MCU 16K, Wi-Fi 64K, BT 64K, GPS 32K; base 64, each ring after
++ * the previous + 64; "EMIFWLOG" at +56).  [MX] runs 434-435: not the cause of anything, but Android has it.
++ */
++static void
++dwmt_log_ring(void)
++{
++	uint8_t hdr[64];
++	uint32_t words[8] = {
++		0x40u, 16u * 1024u,
++		0x40u + 16u * 1024u + 64u, 64u * 1024u,
++		0x40u + 16u * 1024u + 64u + 64u * 1024u + 64u, 64u * 1024u,
++		0x40u + 16u * 1024u + 64u + 2u * (64u * 1024u + 64u), 32u * 1024u,
++	};
++
++	bzero(hdr, sizeof(hdr));
++	memcpy(hdr, words, sizeof(words));
++	memcpy(hdr + 56, "EMIFWLOG", 8);
++	(void)dwmt_emi_write(EMI_FWLOG, hdr, sizeof(hdr));
++}
++
++/* the image's build time where Android writes it ([JK] wmt_ic_soc.c:3615-3633, 3285; mt6765.h *_BUILDTIME_OFFSET) */
++static void
++dwmt_build_time(const uint8_t *file, uint32_t off)
++{
++	uint8_t t[16];
++
++	memcpy(t, file, 15);
++	t[15] = 0;
++	(void)dwmt_emi_write(off, t, sizeof(t));
++}
++
++/*
++ * The three RAM images into EMI, as consys_dl_rom_patch -> mtk_wcn_soc_rom_patch_dwn
++ * ([JK] wmt_ic_soc.c:3510-3640): file = struct wmt_rom_patch (48 bytes, core/include/wmt_core.h:438) +
++ * body; the EMI offset is addressByte[2] << 16 | addressByte[1] << 8 | addressByte[0] (wmt_ic_soc.c:3600),
++ * where the launcher's addressByte = {0, p[1], p[2], p[3]} of the 8 bytes at file offset 0x18
++ * (= the header's u4PatchAddr): i.e. (LE32(file + 0x18) & 0x00ffff00).  [MX]/Android dmesg on MT6768:
++ * ram_mcu at 0, ram_bt at 0x80000, ram_wifi at 0x140000.  The MCU patch is NOT put in EMI on this chip
++ * (pda_dl_patch_flag = 1, mt6765.c emi_addr_info): it goes over BTIF later.
++ */
++static unsigned
++dwmt_ram_images(void)
++{
++	static const struct {
++		const char *a, *b;
++		uint32_t buildtime;
++	} img[] = {
++		{ "soc1_0_ram_mcu_1_1_hdr.bin", "soc1_0_ram_mcu_1a_1_hdr.bin", EMI_BUILDTIME_MCU },
++		{ "soc1_0_ram_bt_1_1_hdr.bin", "soc1_0_ram_bt_1a_1_hdr.bin", EMI_BUILDTIME_BT },
++		{ "soc1_0_ram_wifi_1_1_hdr.bin", "soc1_0_ram_wifi_1a_1_hdr.bin", EMI_BUILDTIME_WIFI },
++	};
++	unsigned done = 0;
++
++	for (unsigned i = 0; i < sizeof(img) / sizeof(img[0]); i++) {
++		uint32_t size = 0, addr = 0, off, type = 0;
++		const char *name = NULL;
++		uint8_t *f = dwmt_file2(img[i].a, img[i].b, &size, &name);
++
++		if (f == NULL) {
++			continue;
++		}
++		if (size <= 48u) {
++			LOG("%s: %u bytes, shorter than its header", name, size);
++			kfree_data(f, size);
++			continue;
++		}
++		memcpy(&addr, f + 0x18, 4);
++		memcpy(&type, f + 0x1c, 4);
++		off = addr & 0x00ffff00u;
++		if ((uint64_t)off + (size - 48u) > DWMT_EMI_SIZE) {
++			LOG("%s: %u bytes at EMI+%#x do not fit in 4 MiB", name, size - 48u, off);
++			kfree_data(f, size);
++			continue;
++		}
++		LOG("%s: built %.15s platform %.4s hw %02x%02x sw %02x%02x addr %#x type %#x -> EMI+%#x (%u bytes)", name,
++		    (const char *)f, (const char *)f + 16, f[20], f[21], f[22], f[23], addr, type, off, size - 48u);
++		if (dwmt_emi_write(off, f + 48, size - 48u)) {
++			dwmt_build_time(f, img[i].buildtime);
++			done++;
++		}
++		kfree_data(f, size);
++	}
++	return done;
++}
++
++/*
++ * polling_consys_chipid ([JK] mt6765.c:705): IP_VER == 0x10020300, HW/FW ids, (ROM patches: above),
++ * CONF_ID, ROM_DELSEL low half = 0x17, co-clock: COCLOCK+4 bit 0 cleared, SW_IRQ |= EMI_CTRL_VALUE.
++ * Then consys_emi_set_remapping_reg (mt6765.c:1020) -- Android does it at probe time, before power-on.
++ */
++static bool
++dwmt_chipid(void)
++{
++	uint32_t ip = 0;
++
++	for (unsigned i = 0; i < 10u; i++) {
++		ip = rd(va_misc, MISC_IP_VER);
++		if (ip == MT6765_IP_VER) {
++			break;
++		}
++		dwmt_sleep_ms(20);
++	}
++	LOG("IP_VER %#x (%s), CONF_ID %#x, HW %#x, FW %#x", ip, ip == MT6765_IP_VER ? "MT6765 CONNSYS is alive" : "NOT 0x10020300",
++	    rd(va_misc, MISC_CONF_ID) & 0xfu, rd(va_mcu, MCU_HW_ID) & 0xffffu, rd(va_mcu, MCU_FW_ID) & 0xffffu);
++	return ip == MT6765_IP_VER;
++}
++
++static void
++dwmt_post_chipid(bool coclk)
++{
++	uint32_t a = rd(va_mcu, MCU_ROM_DELSEL), b = rd(va_mcu, MCU_SW_IRQ);
++	uint32_t remap = rd(va_infra, INFRA_EMI_REMAP), peri = rd(va_infra, INFRA_EMI_PERI_REMAP);
++
++	wr(va_mcu, MCU_ROM_DELSEL, (a & 0xffff0000u) | MCU_ROM_DELSEL_VALUE);
++	if (coclk) {
++		vm_offset_t w = ml_io_map_unmappable(COCLOCK_PA & ~(DWMT_PAGE - 1u), DWMT_PAGE, DWMT_VM_WIMG_IO);
++
++		if (w != 0) {
++			vm_offset_t c = w + (COCLOCK_PA & (DWMT_PAGE - 1u));
++			uint32_t ack = rd(c, COCLOCK_ACK_EN);
++
++			wr(c, COCLOCK_ACK_EN, ack & ~1u);
++			LOG("co-clock ack enable %#x -> %#x", ack, rd(c, COCLOCK_ACK_EN));
++			ml_io_unmap(w, DWMT_PAGE);
++		}
++	}
++	wr(va_mcu, MCU_SW_IRQ, b | MCU_EMI_CTRL_VALUE);
++	/* [JK] mt6765.c:1020: addrPhy = (base >> 24) & 0xfff into [11:0] of +0x380; +0x388 [27:16] = 0x10003000 >> 24 */
++	wr(va_infra, INFRA_EMI_REMAP, (remap & 0xfffff000u) | (uint32_t)((dwmt_emi_pa >> 24) & 0xfffu));
++	wr(va_infra, INFRA_EMI_PERI_REMAP, (peri & 0xf000ffffu) | (((0x10003000u >> 24) & 0xfffu) << 16));
++	dsb();
++	LOG("ROM_DELSEL %#x -> %#x, SW_IRQ %#x -> %#x, EMI remap %#x -> %#x, peri %#x -> %#x", a, rd(va_mcu, MCU_ROM_DELSEL),
++	    b, rd(va_mcu, MCU_SW_IRQ), remap, rd(va_infra, INFRA_EMI_REMAP), peri, rd(va_infra, INFRA_EMI_PERI_REMAP));
++}
++
++/* consys_hw_reset_bit_set(DISABLE) (mt6765.c:496): reset bit cleared with the key, poll MCU+0x600 == 0x1D1E */
++static bool
++dwmt_release_cpu(void)
++{
++	uint32_t ready = 0, pcs[6];
++
++	wr(va_rgu, RGU_SW_RST, (rd(va_rgu, RGU_SW_RST) & ~RGU_CONN_CPU_RST) | RGU_KEY);
++	for (unsigned i = 0; i <= 10u && ready != MCU_ROM_READY_VALUE; i++) {
++		dwmt_sleep_ms(20);
++		ready = rd(va_mcu, MCU_ROM_READY);
++	}
++	for (unsigned i = 0; i < 6u; i++) {
++		pcs[i] = rd(va_hif, HIF_ON_CPUPCR);
++		dwmt_sleep_ms(5);
++	}
++	LOG("CPU released: MCU+0x600 %#x (%s), CPUPCR %#x %#x %#x %#x %#x %#x (MT6768 idles at 0xb04 [MX]; MT6765 UNVERIFIED)",
++	    ready, ready == MCU_ROM_READY_VALUE ? "ROM is running" : "NOT 0x1D1E", pcs[0], pcs[1], pcs[2], pcs[3], pcs[4], pcs[5]);
++	dwmt_sleep_ms(20);     /* mtk_wcn_consys_hw_reg_ctrl's dwmt_sleep_ms(20) */
++	return ready == MCU_ROM_READY_VALUE;
++}
++
++/* ---- level 3: BTIF (+ AP DMA TX), STP, WMT ---------------------------------------------------------------- */
++
++/*
++ * hal_btif_dma_hw_init TX branch ([JK] btif_dma_plat.c:401): warm reset (hard if EN stays), VFF base/len,
++ * WPT/RPT 0, threshold len-7, int flags cleared, TX IER off.  The vFIFO is the first 8 KiB of the DMA area
++ * (outside XNU's RAM).  [MX] run 392: PIO TX loses/corrupts bytes (0 of 20 WMT loopbacks whole), AP DMA 20/20.
++ */
++static void
++dwmt_txdma_init(void)
++{
++	wr(va_infra, INFRA_CG3_CLR, CG3_AP_DMA);
++	delay(10);
++	if (va_txdma == 0) {
++		va_txdma = ml_io_map(APDMA_BTIF_TX_PA, 0x80);
++	}
++	if (va_vff == 0) {
++		va_vff = ml_io_map_unmappable((vm_offset_t)dwmt_dma_pa, DWMT_PAGE, DWMT_VM_WIMG_IO);
++	}
++	if (va_txdma == 0 || va_vff == 0) {
++		LOG("AP DMA: no mapping, TX falls back to PIO");
++		dwmt_txdma = 0;
++		return;
++	}
++	wr(va_txdma, TXDMA_RST, rd(va_txdma, TXDMA_RST) | TXDMA_WARM_RST);
++	for (unsigned i = 0; i < 10u && (rd(va_txdma, TXDMA_EN) & 1u); i++) {
++		delay(100);
++	}
++	if (rd(va_txdma, TXDMA_EN) & 1u) {
++		wr(va_txdma, TXDMA_RST, rd(va_txdma, TXDMA_RST) | TXDMA_HARD_RST);
++		wr(va_txdma, TXDMA_RST, rd(va_txdma, TXDMA_RST) & ~TXDMA_HARD_RST);
++		LOG("AP DMA TX: hard reset");
++	}
++	wr(va_txdma, TXDMA_VFF_ADDR, (uint32_t)dwmt_dma_pa);
++	wr(va_txdma, TXDMA_VFF_ADDR_H, (uint32_t)(dwmt_dma_pa >> 32));
++	wr(va_txdma, TXDMA_VFF_LEN, TX_VFF_SIZE);
++	wr(va_txdma, TXDMA_VFF_WPT, 0);
++	wr(va_txdma, TXDMA_VFF_RPT, 0);
++	wr(va_txdma, TXDMA_VFF_THRE, TX_VFF_SIZE - 7u);
++	wr(va_txdma, TXDMA_INT_FLAG, 0);
++	wr(va_txdma, TXDMA_INT_EN, 0);
++	dwmt_vff_wpt = 0;
++	dwmt_vff_wrap = 0;
++	LOG("AP DMA TX ready: EN %#x WPT %#x RPT %#x LEFT %u, vFIFO %#llx", rd(va_txdma, TXDMA_EN), rd(va_txdma, TXDMA_VFF_WPT),
++	    rd(va_txdma, TXDMA_VFF_RPT), rd(va_txdma, TXDMA_VFF_LEFT), (unsigned long long)dwmt_dma_pa);
++}
++
++/*
++ * hal_btif_hw_init ([JK] btif_plat.c:493): BTIF clock ungated (CLK_IFR_BTIF), FAKELCR 0, new handshake,
++ * FIFOs cleared, TRI_LVL TX 8 / RX 1, DMA off (or TX DMA), auto-reset, interrupts off (polled here).
++ * Done only once the ROM runs: [MX] runs 373-378 -- BTIF up before CONNSYS power-on loses the first frame.
++ */
++static void
++dwmt_btif_init(void)
++{
++	wr(va_infra, INFRA_CG2_CLR, CG2_BTIF);
++	delay(10);
++	if (va_btif == 0) {
++		va_btif = ml_io_map(BTIF_PA, 0x1000);
++	}
++	wr(va_btif, BTIF_FAKELCR, 0);
++	wr(va_btif, BTIF_HANDSHAKE, rd(va_btif, BTIF_HANDSHAKE) | 1u);
++	wr(va_btif, BTIF_FIFOCTRL, FIFOCTRL_CLR_RX);
++	wr(va_btif, BTIF_FIFOCTRL, 0);
++	wr(va_btif, BTIF_FIFOCTRL, FIFOCTRL_CLR_TX);
++	wr(va_btif, BTIF_FIFOCTRL, 0);
++	wr(va_btif, BTIF_TRI_LVL, 8u | (1u << 4));
++	if (dwmt_txdma) {
++		dwmt_txdma_init();
++	}
++	wr(va_btif, BTIF_DMA_EN, DMA_EN_AUTORST | (dwmt_txdma ? DMA_EN_TX : 0u));
++	wr(va_btif, BTIF_IER, 0);
++	LOG("BTIF up (%s TX, polled RX): CG2 %#x LSR %#x DMA_EN %#x", dwmt_txdma ? "AP DMA" : "PIO",
++	    rd(va_infra, INFRA_CG2_STA), rd(va_btif, BTIF_LSR), rd(va_btif, BTIF_DMA_EN));
++}
++
++/* hal_dma_send_data ([JK] btif_dma_plat.c:829): copy into the vFIFO, WPT | wrap, flush if 0 < valid < 8 */
++static bool
++dwmt_dma_write(const uint8_t *bytes, unsigned length)
++{
++	unsigned at = 0;
++
++	while (at < length) {
++		unsigned n = length - at, left = rd(va_txdma, TXDMA_VFF_LEFT), t;
++
++		for (t = 0; left == 0 && t < 50000u; t++) {
++			delay(10);
++			left = rd(va_txdma, TXDMA_VFF_LEFT);
++		}
++		if (left == 0) {
++			LOG("AP DMA TX stuck at %u/%u (VALID %u LEFT 0 LSR %#x)", at, length, rd(va_txdma, TXDMA_VFF_VALID),
++			    rd(va_btif, BTIF_LSR));
++			return false;
++		}
++		if (n > left) {
++			n = left;
++		}
++		for (unsigned i = 0; i < n; i++) {
++			*(volatile uint8_t *)(va_vff + ((dwmt_vff_wpt + i) % TX_VFF_SIZE)) = bytes[at + i];
++		}
++		if (dwmt_vff_wpt + n >= TX_VFF_SIZE) {
++			dwmt_vff_wpt = dwmt_vff_wpt + n - TX_VFF_SIZE;
++			dwmt_vff_wrap ^= TXDMA_WPT_WRAP;
++		} else {
++			dwmt_vff_wpt += n;
++		}
++		at += n;
++		dsb();
++		wr(va_txdma, TXDMA_EN, rd(va_txdma, TXDMA_EN) | 1u);
++		wr(va_txdma, TXDMA_VFF_WPT, dwmt_vff_wpt | dwmt_vff_wrap);
++		{
++			uint32_t valid = rd(va_txdma, TXDMA_VFF_VALID);
++
++			if (valid > 0 && valid < 8u) {
++				wr(va_txdma, TXDMA_FLUSH, rd(va_txdma, TXDMA_FLUSH) | 1u);
++			}
++		}
++	}
++	for (unsigned t = 0; t < 50000u && rd(va_txdma, TXDMA_VFF_VALID) != 0; t++) {
++		uint32_t valid = rd(va_txdma, TXDMA_VFF_VALID);
++
++		if (valid > 0 && valid < 8u) {
++			wr(va_txdma, TXDMA_FLUSH, rd(va_txdma, TXDMA_FLUSH) | 1u);
++		}
++		delay(10);
++	}
++	for (unsigned t = 0; t < 50000u && !(rd(va_btif, BTIF_LSR) & LSR_TEMT); t++) {
++		delay(10);
++	}
++	return true;
++}
++
++/* PIO: 16 bytes whenever the TX FIFO is empty (hal_btif_send_data, btif_plat.c:885) */
++static bool
++dwmt_pio_write(const uint8_t *bytes, unsigned length)
++{
++	unsigned at = 0;
++
++	while (at < length) {
++		unsigned t;
++
++		for (t = 0; t < 50000u && !(rd(va_btif, BTIF_LSR) & LSR_TEMT); t++) {
++			delay(10);
++		}
++		if (t >= 50000u) {
++			LOG("BTIF PIO TX stuck at %u/%u (LSR %#x)", at, length, rd(va_btif, BTIF_LSR));
++			return false;
++		}
++		for (unsigned i = 0; i < 16u && at < length; i++, at++) {
++			*(volatile uint8_t *)(va_btif + BTIF_THR) = bytes[at];
++		}
++	}
++	return true;
++}
++
++static bool
++dwmt_btif_write(const uint8_t *bytes, unsigned length)
++{
++	return dwmt_txdma ? dwmt_dma_write(bytes, length) : dwmt_pio_write(bytes, length);
++}
++
++static int
++dwmt_btif_byte(unsigned wait_ms)
++{
++	for (unsigned t = 0; t <= wait_ms * 10u; t++) {
++		if (rd(va_btif, BTIF_LSR) & LSR_DR) {
++			return (int)(rd(va_btif, BTIF_RBR) & 0xffu);
++		}
++		delay(100);
++	}
++	return -1;
++}
++
++/* hal_btif_raise_wak_sig (btif_plat.c:1105): WAK low, ~150 us, high; [MX] 20 ms settle on a cold ROM */
++void
++dandelion_wmt_wake(void)
++{
++	wr(va_btif, BTIF_WAK, rd(va_btif, BTIF_WAK) & ~1u);
++	delay(150);
++	wr(va_btif, BTIF_WAK, rd(va_btif, BTIF_WAK) | 1u);
++	dwmt_sleep_ms(20);
++}
++
++/* osal crc16 table (reflected 0xA001, init 0): [JK] core/stp_core.c via osal.c crc16() */
++static uint16_t
++dwmt_crc16(const uint8_t *b, unsigned n)
++{
++	uint16_t crc = 0;
++
++	for (unsigned i = 0; i < n; i++) {
++		crc = (uint16_t)(crc ^ b[i]);
++		for (int k = 0; k < 8; k++) {
++			crc = (crc & 1u) ? (uint16_t)((crc >> 1) ^ 0xa001u) : (uint16_t)(crc >> 1);
++		}
++	}
++	return crc;
++}
++
++/*
++ * STP frame ([JK] stp_core.c mtk_wcn_stp_send_data, ~1140): header 0x80 | seq << 3 | ack, task << 4 | len[11:8],
++ * len[7:0], checksum (sum of the three) in full mode; 0x80, .., .., 0 in mandatory mode (seq NOT advanced:
++ * "for debug purpose", [MX] runs 361-362); payload; CRC16 LE (00 00 in mandatory mode).
++ */
++void
++dandelion_wmt_stp_send(unsigned task, const uint8_t *payload, unsigned length)
++{
++	static uint8_t frame[4 + 2048 + 2];
++	uint16_t crc = stp_full ? dwmt_crc16(payload, length) : 0;
++
++	if (length > 2048u) {
++		LOG("STP: %u bytes is more than a frame takes", length);
++		return;
++	}
++	frame[0] = (uint8_t)(0x80u | (stp_full ? (((unsigned)stp_seq << 3) | stp_ack) : 0u));
++	frame[1] = (uint8_t)((task << 4) | ((length >> 8) & 0xfu));
++	frame[2] = (uint8_t)(length & 0xffu);
++	frame[3] = stp_full ? (uint8_t)((frame[0] + frame[1] + frame[2]) & 0xffu) : 0;
++	memcpy(frame + 4, payload, length);
++	frame[4 + length] = (uint8_t)(crc & 0xffu);
++	frame[5 + length] = (uint8_t)(crc >> 8);
++	(void)dwmt_btif_write(frame, 6u + length);
++	if (stp_full) {
++		stp_seq = (uint8_t)((stp_seq + 1u) & 7u);
++	}
++}
++
++/*
++ * The next frame with a payload ([JK] stp_core.c receive state machine): ACK-only frames skipped; in full
++ * mode every frame acknowledged with ack = ITS seq (the last one taken -- "txack (=last rx seq)",
++ * stp_core.c:716; 7 before any: :632) and an out-of-order one dropped with the previous ack again
++ * (:1338, :1434).  [MX] run 438: acking seq + 1 makes CONNSYS resync (7f 7f 7f 7f) mid-calibration.
++ */
++int
++dandelion_wmt_stp_recv(unsigned *task, uint8_t *payload, unsigned room, unsigned first_ms)
++{
++	for (;;) {
++		int b0 = dwmt_btif_byte(first_ms), b1, b2, b3;
++		unsigned length;
++
++		if (b0 < 0) {
++			return -1;
++		}
++		if (b0 == 0x7f) {
++			LOG("STP: 7f from CONNSYS (resync)");
++			continue;
++		}
++		if (b0 == 0x55 || (b0 & 0xc0) != 0x80) {
++			continue;
++		}
++		if ((b1 = dwmt_btif_byte(50)) < 0 || (b2 = dwmt_btif_byte(50)) < 0 || (b3 = dwmt_btif_byte(50)) < 0) {
++			LOG("STP: header cut short after %02x", (unsigned)b0);
++			return -1;
++		}
++		length = (((unsigned)b1 & 0xfu) << 8) | (unsigned)b2;
++		if (length == 0) {
++			continue;               /* an ACK */
++		}
++		if (length > 2048u) {
++			LOG("STP: length %u is no frame (header %02x %02x %02x %02x)", length, (unsigned)b0, (unsigned)b1,
++			    (unsigned)b2, (unsigned)b3);
++			continue;
++		}
++		for (unsigned i = 0; i < length + 2u; i++) {
++			int b = dwmt_btif_byte(50);
++
++			if (b < 0) {
++				LOG("STP: frame cut short at %u of %u", i, length);
++				return -1;
++			}
++			if (i < length && i < room) {
++				payload[i] = (uint8_t)b;
++			}
++		}
++		if (stp_full) {
++			uint8_t seq = (uint8_t)(((unsigned)b0 >> 3) & 7u), ack[4];
++			bool again = seq != stp_expect;
++
++			if (!again) {
++				stp_ack = seq;
++				stp_expect = (uint8_t)((seq + 1u) & 7u);
++			}
++			ack[0] = (uint8_t)(0x80u | stp_ack);
++			ack[1] = 0;
++			ack[2] = 0;
++			ack[3] = ack[0];
++			(void)dwmt_btif_write(ack, 4);
++			if (again) {
++				LOG("STP: seq %u again (expected %u), dropped", seq, stp_expect);
++				continue;
++			}
++		}
++		*task = ((unsigned)b1 >> 4) & 7u;
++		return (int)(length < room ? length : room);
++	}
++}
++
++bool
++dandelion_wmt_cmd(const char *what, const uint8_t *cmd, unsigned length, const uint8_t *expect, unsigned expect_length,
++    unsigned wait_ms)
++{
++	uint8_t ev[512];
++	char hex[3 * 33 + 8];
++	int got = -1;
++	unsigned task = 0;
++	const unsigned wait = wait_ms != 0 ? wait_ms : (stp_full ? 1000u : 3000u);
++	const unsigned tries = stp_full ? 1u : 3u;
++
++	for (unsigned attempt = 0; attempt < tries && got < 0; attempt++) {
++		if (dwmt_wake_mode == 2 || (dwmt_wake_mode == 1 && (!dwmt_woken || attempt > 0))) {
++			dandelion_wmt_wake();
++			dwmt_woken = true;
++		}
++		dandelion_wmt_stp_send(DWMT_TASK_WMT, cmd, length);
++		for (unsigned skip = 0; skip < 12u; skip++) {
++			got = dandelion_wmt_stp_recv(&task, ev, sizeof(ev), wait);
++			if (got < 0) {
++				break;
++			}
++			if (task != DWMT_TASK_WMT) {
++				dandelion_wmt_hex(hex, sizeof(hex), ev, (unsigned)got);
++				LOG("%s: frame of task %u in between (%d bytes):%s", what, task, got, hex);
++				got = -1;
++				continue;
++			}
++			/* WMT_*_EVT power-save events 02 03 02 00 00 0x ([JK] wmt_core.c:184-191) and firmware-own events of
++			 * another opcode (02 16 ..: [MX] run 601) are not the answer */
++			if (got >= 2 && ev[0] == 0x02 && expect_length >= 2 && ev[1] != expect[1]) {
++				dandelion_wmt_hex(hex, sizeof(hex), ev, (unsigned)got);
++				LOG("%s: other event in between:%s", what, hex);
++				got = -1;
++				continue;
++			}
++			break;
++		}
++		if (got < 0) {
++			LOG("%s: no answer (attempt %u, LSR %#x, CPUPCR %#x)", what, attempt + 1, rd(va_btif, BTIF_LSR),
++			    rd(va_hif, HIF_ON_CPUPCR));
++		}
++	}
++	if (got < 0) {
++		return false;
++	}
++	dandelion_wmt_hex(hex, sizeof(hex), ev, (unsigned)got);
++	{
++		bool ok = (unsigned)got >= expect_length && memcmp(ev, expect, expect_length) == 0;
++
++		LOG("[%u ms] %s:%s (%s)", dandelion_wmt_ms(), what, hex, ok ? "as expected" : "NOT as expected");
++		return ok;
++	}
++}
++
++/* WMT_FUNC_CTRL ([JK] core/wmt_core.c wmt_core_func_ctrl_cmd): 01 06 02 00 <type> <on> -> 02 06 01 00 00 */
++bool
++dandelion_wmt_func_ctrl(uint8_t type, bool on)
++{
++	uint8_t cmd[6] = { 0x01, 0x06, 0x02, 0x00, type, (uint8_t)(on ? 1u : 0u) };
++	static const uint8_t done[] = { 0x02, 0x06, 0x01, 0x00, 0x00 };
++
++	return dandelion_wmt_cmd(on ? "FUNC_CTRL on" : "FUNC_CTRL off", cmd, sizeof(cmd), done, sizeof(done), 3000);
++}
++
++/* wmt_core_hw_check ([JK] wmt_core.c): WMT_SET_REG_CMD op 2 (read) of GEN_HCR 0x80000008 */
++static bool
++dwmt_hw_check(void)
++{
++	static const uint8_t cmd[] = {
++		0x01, 0x08, 0x10, 0x00, 0x02, 0x01, 0x00, 0x01, 0x08, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
++	};
++	static const uint8_t ev[] = { 0x02, 0x08, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x80 };
++
++	return dandelion_wmt_cmd("read GEN_HCR (0x80000008)", cmd, sizeof(cmd), ev, sizeof(ev), 0);
++}
++
++/*
++ * mtk_wcn_soc_pda_patch_dwn ([JK] wmt_ic_soc.c ~3091), all in mandatory mode:
++ *   WMT_PATCH_PDA_CFG_CMD 01 01 11 00 00 | addr[4] | size LE32 | key 0 | 2f 02 02 00  -> 02 01 01 00 00
++ *   raw header (no STP): LE32(size + 12), 8 zero bytes
++ *   raw body in 1000-byte pieces
++ *   init_table_3: WMT_RESET 01 07 01 00 04 -> 02 07 01 00 00
++ * Body = file - 28 (WMT_PATCH header) - 2 (OPT_PATCH_CHECKSUM: in MT6765's consys_get_options, mt6765.c:1422).
++ * Target: the launcher gives LE32(file + 24); [MX] run 437 (disassembly of the NDS32 patch): the patch is
++ * linked for that address WITHOUT its low byte (0x0001c011 -> 0x0001c000); sent as-is every ROM hook jumped
++ * 0x11 bytes off and the MCU died.  UNVERIFIED that MT6765's patch encodes it the same way: logged.
++ */
++static bool
++dwmt_pda_patch(void)
++{
++	static const uint8_t pda_done[] = { 0x02, 0x01, 0x01, 0x00, 0x00 };
++	static const uint8_t reset[] = { 0x01, 0x07, 0x01, 0x00, 0x04 };
++	static const uint8_t reset_done[] = { 0x02, 0x07, 0x01, 0x00, 0x00 };
++	uint8_t pda[21] = { 0x01, 0x01, 0x11, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x2f, 0x02, 0x02, 0x00 };
++	uint8_t head[12];
++	uint32_t size = 0, body, target = 0, override = 0, fwver = rd(va_mcu, MCU_FW_ID) & 0xffffu;
++	const char *name = NULL;
++	uint8_t *f = dwmt_file2("soc1_0_patch_mcu_1_1_hdr.bin", "soc1_0_patch_mcu_1a_1_hdr.bin", &size, &name);
++	bool ok = false;
++
++	if (f == NULL) {
++		return false;
++	}
++	if (size <= 30u) {
++		LOG("%s: %u bytes is no patch", name, size);
++		kfree_data(f, size);
++		return false;
++	}
++	body = size - 30u;
++	memcpy(&target, f + 24, 4);
++	LOG("%s: built %.16s platform %.4s, file version %02x%02x (chip FW_ID %#x; wmt_launcher compares them), "
++	    "patch info %02x %02x %02x %02x", name, (const char *)f, (const char *)f + 16, f[22], f[23], fwver,
++	    f[24], f[25], f[26], f[27]);
++	target &= ~0xffu;
++	if (PE_parse_boot_argn("dwifi_pda", &override, sizeof(override)) && override != 0) {
++		target = override;
++	}
++	memcpy(&pda[5], &target, 4);
++	for (unsigned i = 0; i < 4u; i++) {
++		pda[9 + i] = (uint8_t)((body >> (8u * i)) & 0xffu);
++	}
++	bzero(head, sizeof(head));
++	for (unsigned i = 0; i < 4u; i++) {
++		head[i] = (uint8_t)(((body + 12u) >> (8u * i)) & 0xffu);
++	}
++	LOG("MCU patch: %u bytes in %u pieces of 1000 to %#x", body, (body + 999u) / 1000u, target);
++	/* [MX] keeps BTIF_WAK low across the patch (run 431 suspicion, harmless) */
++	wr(va_btif, BTIF_WAK, rd(va_btif, BTIF_WAK) & ~1u);
++	dwmt_sleep_ms(5);
++	if (dandelion_wmt_cmd("PDA config", pda, sizeof(pda), pda_done, sizeof(pda_done), 0)) {
++		uint32_t pieces = 0;
++
++		ok = dwmt_btif_write(head, sizeof(head));
++		for (uint32_t at = 0; ok && at < body; at += 1000u, pieces++) {
++			ok = dwmt_btif_write(f + 30 + at, body - at < 1000u ? body - at : 1000u);
++		}
++		LOG("MCU patch: %u pieces sent (%s), LSR %#x, CPUPCR %#x", pieces, ok ? "all" : "STOPPED", rd(va_btif, BTIF_LSR),
++		    rd(va_hif, HIF_ON_CPUPCR));
++		dwmt_build_time(f, EMI_BUILDTIME_PATCH);
++		dwmt_sleep_ms(50);
++		ok = ok && dandelion_wmt_cmd("WMT reset", reset, sizeof(reset), reset_done, sizeof(reset_done), 0);
++	}
++	kfree_data(f, size);
++	return ok;
++}
++
++/*
++ * _wmt_soc_mode_ctrl ([JK] wmt_ic_soc.c): init_table_1_2 (QUERY_STP), init_table_4 (SET_STP), host to full
++ * mode (seq 0, ack 7 = none taken, expect 0), init_table_5 (QUERY_STP again, now answered with the set values).
++ */
++static bool
++dwmt_full_mode(void)
++{
++	static const uint8_t query[] = { 0x01, 0x04, 0x01, 0x00, 0x04 };
++	static const uint8_t query_default[] = { 0x02, 0x04, 0x06, 0x00, 0x00, 0x04, 0x11, 0x00, 0x00, 0x00 };
++	static const uint8_t set[] = { 0x01, 0x04, 0x05, 0x00, 0x03, 0xdb, 0x0e, 0x68, 0x01 };
++	static const uint8_t set_done[] = { 0x02, 0x04, 0x02, 0x00, 0x00, 0x03 };
++	static const uint8_t query_full[] = { 0x02, 0x04, 0x06, 0x00, 0x00, 0x04, 0xdb, 0x0e, 0x68, 0x01 };
++
++	if (!dandelion_wmt_cmd("STP query (defaults)", query, sizeof(query), query_default, sizeof(query_default), 0) ||
++	    !dandelion_wmt_cmd("STP set", set, sizeof(set), set_done, sizeof(set_done), 0)) {
++		return false;
++	}
++	stp_full = true;
++	stp_seq = 0;
++	stp_ack = 7;
++	stp_expect = 0;
++	delay(10000);
++	return dandelion_wmt_cmd("STP query (full mode)", query, sizeof(query), query_full, sizeof(query_full), 0);
++}
++
++/*
++ * mtk_wcn_soc_sw_init after the full mode ([JK] wmt_ic_soc.c:1184-1560) for MT6765's options (mt6765.c:1422:
++ * QUERY_ADIE, WIFI_LTE_COEX + TABLE_3, BT_TSSI_FROM_WIFI_CONFIG_NEW_OPID, INIT_COEX_BEFORE_RF_CALIBRATION,
++ * COEX_CONFIG_ADJUST + NEW_FLAG, COEX_EXT_ELNA_GAIN_P1_SUPPORT, NORMAL_PATCH_DWN_3, PATCH_CHECKSUM):
++ *   set chip ID       01 02 05 00 11 65 67 00 00     02 02 01 00 00
++ *   A-die             01 02 01 00 12                 02 02 05 00 00 ..       (must)
++ *   LTE coex table 3  01 10 02 00 15 01              02 10 01 00 00          (5 ms before; wmt_ic_soc.c:715, 896)
++ *   BT TSSI (cfg)     01 02 04 00 10 <mode> <tgt LE16> 02 02 01 00 00        (wmt_ic_soc.c:739, new op 0x10)
++ *   coex init         only when coex_wmt_ext_elna_gain_p1_support == 1 -> NOT implemented, logged
++ *   RF calibration    01 14 01 00 01                 02 14 ..  (only the opcode compared; ~1 s, 3 s allowed)
++ *   coex adjust x3    01 10 04 00 1e/1f/20 a b c     02 10 01 00 00          (wmt_ic_soc.c:633-638, new flags)
++ *   FM strap          01 05 02 00 02 02              02 05 02 00 00 02       (must; wmt_ic_soc.c:245)
++ *   UTC sync          01 f0 09 00 02 s[4] us[4]      02 f0 02 00 02 00       (wmt_core.c:279, 3308)
++ * [MX] runs 438-440: the same script answered 10/10 on MT6768.
++ */
++static bool
++dwmt_sw_init(void)
++{
++	static const uint8_t ok_wmt[] = { 0x02, 0x02, 0x01, 0x00, 0x00 };
++	static const uint8_t ok_coex[] = { 0x02, 0x10, 0x01, 0x00, 0x00 };
++	static const uint8_t chip[] = { 0x01, 0x02, 0x05, 0x00, 0x11, 0x65, 0x67, 0x00, 0x00 };
++	static const uint8_t adie[] = { 0x01, 0x02, 0x01, 0x00, 0x12 };
++	static const uint8_t adie_ev[] = { 0x02, 0x02, 0x05, 0x00, 0x00 };
++	static const uint8_t lte[] = { 0x01, 0x10, 0x02, 0x00, 0x15, 0x01 };
++	static const uint8_t cal[] = { 0x01, 0x14, 0x01, 0x00, 0x01 };
++	static const uint8_t cal_ev[] = { 0x02, 0x14 };
++	static const uint8_t fm[] = { 0x01, 0x05, 0x02, 0x00, 0x02, 0x02 };
++	static const uint8_t fm_ev[] = { 0x02, 0x05, 0x02, 0x00, 0x00, 0x02 };
++	static const uint8_t utc_ev[] = { 0x02, 0xf0, 0x02, 0x00, 0x02, 0x00 };
++	uint8_t adj[3][8];
++	uint8_t utc[13] = { 0x01, 0xf0, 0x09, 0x00, 0x02, 0, 0, 0, 0, 0, 0, 0, 0 };
++	clock_sec_t secs = 0;
++	clock_usec_t usecs = 0;
++	unsigned answered = 0, asked = 0;
++
++	asked++;
++	answered += dandelion_wmt_cmd("set chip ID 0x6765", chip, sizeof(chip), ok_wmt, sizeof(ok_wmt), 0);
++	asked++;
++	if (!dandelion_wmt_cmd("A-die query", adie, sizeof(adie), adie_ev, sizeof(adie_ev), 0)) {
++		LOG("stopped at the A-die query, as Android does (WMT_ERRCODE_ADIE_NOT_EXIST)");
++		return false;
++	}
++	answered++;
++	if (dwmt_cfg.exists) {
++		dwmt_sleep_ms(5);
++		asked++;
++		answered += dandelion_wmt_cmd("LTE coex (table 3)", lte, sizeof(lte), ok_coex, sizeof(ok_coex), 0);
++	}
++	if (dwmt_cfg.bt_tssi_from_wifi != 0) {
++		uint8_t tssi[8] = { 0x01, 0x02, 0x04, 0x00, 0x10, (uint8_t)(dwmt_cfg.bt_tssi_from_wifi & 0xff),
++			            (uint8_t)(dwmt_cfg.bt_tssi_target & 0xff), (uint8_t)((dwmt_cfg.bt_tssi_target >> 8) & 0xff) };
++
++		asked++;
++		answered += dandelion_wmt_cmd("BT TSSI from Wi-Fi", tssi, sizeof(tssi), ok_wmt, sizeof(ok_wmt), 0);
++	}
++	if (dwmt_cfg.coex_wmt_ext_elna_gain_p1_support == 1) {
++		LOG("WMT_SOC.cfg asks for coex init before calibration (elna_gain_p1_support 1): NOT IMPLEMENTED, skipped");
++	}
++	asked++;
++	if (!dandelion_wmt_cmd("RF calibration", cal, sizeof(cal), cal_ev, sizeof(cal_ev), 3000)) {
++		LOG("stopped at the RF calibration, as Android does");
++		return false;
++	}
++	answered++;
++	{
++		const int v[3][3] = {
++			{ dwmt_cfg.coex_config_bt_ctrl, dwmt_cfg.coex_config_bt_ctrl_mode, dwmt_cfg.coex_config_bt_ctrl_rw },
++			{ dwmt_cfg.coex_config_addjust_opp_time_ratio, dwmt_cfg.coex_config_addjust_opp_time_ratio_bt_slot,
++			  dwmt_cfg.coex_config_addjust_opp_time_ratio_wifi_slot },
++			{ dwmt_cfg.coex_config_addjust_ble_scan_time_ratio, dwmt_cfg.coex_config_addjust_ble_scan_time_ratio_bt_slot,
++			  dwmt_cfg.coex_config_addjust_ble_scan_time_ratio_wifi_slot },
++		};
++
++		for (unsigned i = 0; i < 3u; i++) {
++			adj[i][0] = 0x01;
++			adj[i][1] = 0x10;
++			adj[i][2] = 0x04;
++			adj[i][3] = 0x00;
++			adj[i][4] = (uint8_t)(0x1eu + i);
++			adj[i][5] = (uint8_t)(v[i][0] & 0xff);
++			adj[i][6] = (uint8_t)(v[i][1] & 0xff);
++			adj[i][7] = (uint8_t)(v[i][2] & 0xff);
++			asked++;
++			answered += dandelion_wmt_cmd("coex adjust", adj[i], sizeof(adj[i]), ok_coex, sizeof(ok_coex), 0);
++		}
++	}
++	asked++;
++	if (!dandelion_wmt_cmd("FM strap (COMM)", fm, sizeof(fm), fm_ev, sizeof(fm_ev), 0)) {
++		LOG("stopped at the FM strap, as Android does");
++		return false;
++	}
++	answered++;
++	clock_get_calendar_microtime(&secs, &usecs);
++	for (unsigned i = 0; i < 4u; i++) {
++		utc[5 + i] = (uint8_t)(((uint32_t)secs >> (8u * i)) & 0xffu);
++		utc[9 + i] = (uint8_t)(((uint32_t)usecs >> (8u * i)) & 0xffu);
++	}
++	asked++;
++	answered += dandelion_wmt_cmd("UTC sync", utc, sizeof(utc), utc_ev, sizeof(utc_ev), 0);
++	LOG("WMT start-up script: %u of %u answered as Android's are", answered, asked);
++	return true;
++}
++
++/* level 6: Bluetooth function on and the six commands a host asks first ([MX] run 602) */
++static void
++dwmt_bt_selftest(void)
++{
++	static const uint8_t cmds[6][4] = {
++		{ 0x01, 0x03, 0x0c, 0x00 },     /* HCI_Reset */
++		{ 0x01, 0x01, 0x10, 0x00 },     /* Read_Local_Version_Information */
++		{ 0x01, 0x09, 0x10, 0x00 },     /* Read_BD_ADDR */
++		{ 0x01, 0x03, 0x10, 0x00 },     /* Read_Local_Supported_Features */
++		{ 0x01, 0x05, 0x10, 0x00 },     /* Read_Buffer_Size */
++		{ 0x01, 0x02, 0x20, 0x00 },     /* LE_Read_Buffer_Size */
++	};
++	unsigned good = 0;
++
++	if (!dandelion_wmt_func_ctrl(0, true)) {
++		LOG("Bluetooth function did not come on");
++		return;
++	}
++	for (unsigned i = 0; i < 6u; i++) {
++		uint8_t ev[300];
++		char hex[3 * 33 + 8];
++		unsigned task = 0;
++		int got = -1;
++
++		dandelion_wmt_stp_send(DWMT_TASK_BT, cmds[i], sizeof(cmds[i]));
++		for (unsigned skip = 0; skip < 8u; skip++) {
++			got = dandelion_wmt_stp_recv(&task, ev, sizeof(ev), 1000);
++			if (got < 0 || task == DWMT_TASK_BT) {
++				break;
++			}
++			got = -1;
++		}
++		if (got < 0) {
++			LOG("HCI %02x%02x: no answer", cmds[i][2], cmds[i][1]);
++			continue;
++		}
++		dandelion_wmt_hex(hex, sizeof(hex), ev, (unsigned)got);
++		LOG("HCI %02x%02x ->%s", cmds[i][2], cmds[i][1], hex);
++		if (got >= 7 && ev[0] == 0x04 && ev[1] == 0x0e && ev[4] == cmds[i][1] && ev[5] == cmds[i][2] && ev[6] == 0) {
++			good++;
++		}
++	}
++	LOG("Bluetooth: %u of 6 HCI commands completed with status 0", good);
++}
++
++/* ---- the WMT thread --------------------------------------------------------------------------------------- */
++
++static void
++dwmt_thread(__unused void *arg, __unused wait_result_t wr_)
++{
++	bool coclk;
++	unsigned images;
++
++	for (unsigned s = 0; s < 300u && rootvnode == NULLVP; s++) {
++		dwmt_sleep_ms(1000);
++	}
++	if (rootvnode == NULLVP) {
++		dwmt_state("no root file system after 300 s");
++		goto out;
++	}
++	dwmt_sleep_ms(2000);
++	dwmt_read_cfg();
++	coclk = dwmt_coclk >= 0 ? dwmt_coclk != 0 : dwmt_cfg.co_clock_flag != 0;
++
++	/* level 2 */
++	dwmt_supplies_on(coclk);
++	if (!dwmt_power_on()) {
++		dwmt_state("power domain failed");
++		goto out;
++	}
++	{
++		uint32_t clear = 1;
++
++		(void)PE_parse_boot_argn("dwifi_clear", &clear, sizeof(clear));
++		if (clear != 0) {
++			dwmt_emi_clear();
++		}
++	}
++	dwmt_log_ring();
++	if (!dwmt_chipid()) {
++		dwmt_state("chip ID not 0x10020300");
++		goto out;
++	}
++	images = dwmt_ram_images();
++	LOG("%u of 3 RAM images in EMI", images);
++	if (images != 3u) {
++		dwmt_state("firmware images missing");
++		goto out;
++	}
++	dwmt_post_chipid(coclk);
++	if (!dwmt_release_cpu()) {
++		dwmt_state("ROM did not report 0x1D1E");
++		dwmt_probe("after release");
++		goto out;
++	}
++	dwmt_state("level 2: CONNSYS ROM running");
++	if (dwmt_lvl < DWMT_LVL_BTIF) {
++		goto out;
++	}
++
++	/* level 3 */
++	dwmt_btif_init();
++	if (!dwmt_hw_check()) {
++		dwmt_state("level 3: no WMT answer over BTIF");
++		goto out;
++	}
++	dwmt_state("level 3: WMT answers over BTIF");
++	if (dwmt_lvl < DWMT_LVL_PATCH) {
++		goto out;
++	}
++
++	/* level 4 */
++	if (!dwmt_pda_patch()) {
++		dwmt_state("level 4: MCU patch / WMT reset failed");
++		goto out;
++	}
++	if (!dwmt_full_mode()) {
++		dwmt_state("level 4: STP full mode failed");
++		goto out;
++	}
++	dwmt_state("level 4: patch in, STP full mode");
++	if (dwmt_lvl < DWMT_LVL_WMT) {
++		goto out;
++	}
++
++	/* level 5 */
++	if (!dwmt_sw_init()) {
++		dwmt_state("level 5: WMT start-up script stopped");
++		goto out;
++	}
++	dwmt_state("level 5: WMT up");
++	if (dwmt_lvl < DWMT_LVL_BT) {
++		goto out;
++	}
++
++	/* level 6 */
++	dwmt_bt_selftest();
++	dwmt_state("level 6: Bluetooth self-test done");
++	/* (0128: the Bluetooth transport for bluetoothd takes the thread over here) */
++out:
++	LOG("WMT thread ends");
++	thread_terminate(current_thread());
++}
++
++void
++dandelion_wmt_init(void)
++{
++	static bool started;
++	thread_t th;
++	uint64_t pa = 0;
++
++	if (started) {
++		return;
++	}
++	started = true;
++	if (!PE_parse_boot_argn("dwifi", &dwmt_lvl, sizeof(dwmt_lvl)) || dwmt_lvl == 0) {
++		return;                 /* default: nothing at all */
++	}
++	if (PE_parse_boot_argn("dwifi_emi", &pa, sizeof(pa)) && pa != 0) {
++		dwmt_emi_pa = pa;
++	}
++	pa = 0;
++	if (PE_parse_boot_argn("dwifi_dma", &pa, sizeof(pa)) && pa != 0) {
++		dwmt_dma_pa = pa;
++	}
++	(void)PE_parse_boot_argn("dwifi_fw", dwmt_fw_dir, sizeof(dwmt_fw_dir));
++	(void)PE_parse_boot_argn("dwifi_coclk", &dwmt_coclk, sizeof(dwmt_coclk));
++	(void)PE_parse_boot_argn("dwifi_txdma", &dwmt_txdma, sizeof(dwmt_txdma));
++	(void)PE_parse_boot_argn("dwifi_wake", &dwmt_wake_mode, sizeof(dwmt_wake_mode));
++	LOG("dwifi=%u: firmware %s, EMI %#llx, DMA %#llx, TX %s, wake %u, co-clock %s", dwmt_lvl, dwmt_fw_dir,
++	    (unsigned long long)dwmt_emi_pa, (unsigned long long)dwmt_dma_pa, dwmt_txdma ? "AP DMA" : "PIO", dwmt_wake_mode,
++	    dwmt_coclk < 0 ? "from WMT_SOC.cfg" : (dwmt_coclk ? "forced on" : "forced off"));
++	if ((dwmt_emi_pa & 0xffffffull) != 0 || dwmt_emi_pa >= 0xd0000000ull || (dwmt_dma_pa & 0x3fffull) != 0 ||
++	    dwmt_dma_pa >= 0xd0000000ull) {
++		LOG("EMI must be 16 MiB aligned and both areas below XNU's RAM (0xd0000000): refusing");
++		return;
++	}
++	va_spm = ml_io_map(SPM_PA, 0x1000);
++	va_infra = ml_io_map(INFRACFG_AO_PA, 0x1000);
++	va_rgu = ml_io_map(TOPRGU_PA, 0x1000);
++	va_gpio = ml_io_map(GPIO_PA, 0x1000);
++	va_pwrap = ml_io_map(PWRAP_PA, 0x1000);
++	va_mcu = ml_io_map(MCU_PA, 0x1000);
++	va_hif = ml_io_map(CONN_HIF_ON_PA, 0x1000);
++	va_misc = ml_io_map(MCU_TOP_MISC_OFF_PA, 0x1000);
++	if (!va_spm || !va_infra || !va_rgu || !va_gpio || !va_pwrap || !va_mcu || !va_hif || !va_misc) {
++		LOG("MMIO mapping failed");
++		return;
++	}
++	dwmt_probe("boot");
++	dwmt_state("level 1: probed");
++	if (dwmt_lvl < DWMT_LVL_POWER) {
++		return;
++	}
++	if (kernel_thread_start(dwmt_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	} else {
++		LOG("could not start the WMT thread");
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_DANDELION */
+diff --git a/bsd/dev/dandelion_wmt.h b/bsd/dev/dandelion_wmt.h
+new file mode 100644
+index 0000000..c076424
+--- /dev/null
++++ b/bsd/dev/dandelion_wmt.h
+@@ -0,0 +1,82 @@
++/*
++ * Redmi 10A (dandelion, MT6765 + MT6357): CONNSYS / WMT / STP over BTIF.
++ * Private interface between bsd/dev/dandelion_wmt.c (0127), the Bluetooth
++ * transport bsd/dev/dandelion_bt.c (0128) and the Wi-Fi skeleton
++ * bsd/dev/dandelion_wlan.c (0129). Not installed; included by path.
++ *
++ * Threading model: ONE kernel thread (the WMT thread, dandelion_wmt.c) owns
++ * BTIF.  Everything that talks STP runs on it: the bring-up, and afterwards
++ * the Bluetooth pump (dandelion_bt_run) which it calls and never returns
++ * from.  Nothing here is safe to call from another thread unless it says so.
++ */
++#ifndef _DANDELION_WMT_H_
++#define _DANDELION_WMT_H_
++
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++#include <sys/types.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++/* STP task (channel) numbers: stp_exp.h of MediaTek's common_main (BT_TASK_INDX 0 ... WMT_TASK_INDX 4) */
++#define DWMT_TASK_BT    0u
++#define DWMT_TASK_WMT   4u
++
++/* boot-arg dwifi=N levels (dandelion_wmt.c) */
++#define DWMT_LVL_PROBE  1u      /* read-only register / LDO dump */
++#define DWMT_LVL_POWER  2u      /* LDOs, power domain, EMI images, CPU released (0x1D1E) */
++#define DWMT_LVL_BTIF   3u      /* + BTIF and the first WMT command (GEN_HCR read) */
++#define DWMT_LVL_PATCH  4u      /* + MCU patch over PDA, WMT reset, STP full mode */
++#define DWMT_LVL_WMT    5u      /* + the WMT start-up script (chip ID .. RF calibration .. FM strap) */
++#define DWMT_LVL_BT     6u      /* + Bluetooth function on and six HCI commands */
++
++/* milliseconds since boot, for log lines */
++uint32_t dandelion_wmt_ms(void);
++
++/* a file from the firmware directory (boot-arg dwifi_fw=, default DWMT_FW_DIR); kfree_data(p, *size) it */
++uint8_t *dandelion_wmt_file(const char *name, uint32_t *size);
++
++/* the physical base of the 3 MiB DMA area (wifi-reserve-memory; BTIF's TX vFIFO at +0, Wi-Fi from +64 KiB) */
++uint64_t dandelion_wmt_dma_phys(void);
++
++/* the dwifi= level in force */
++uint32_t dandelion_wmt_level(void);
++
++/* BTIF_WAK pulse (hal_btif_raise_wak_sig) */
++void dandelion_wmt_wake(void);
++
++/*
++ * One STP frame with `length` bytes of payload on `task`.  Full or mandatory
++ * mode, whichever STP is in.  WMT-thread only.
++ */
++void dandelion_wmt_stp_send(unsigned task, const uint8_t *payload, unsigned length);
++
++/*
++ * The next STP frame with a payload; its payload's length (clipped to room),
++ * or -1 after first_ms without a first byte.  *task gets the frame's task.
++ * Frames are acknowledged in full mode.  WMT-thread only.
++ */
++int dandelion_wmt_stp_recv(unsigned *task, uint8_t *payload, unsigned room, unsigned first_ms);
++
++/*
++ * A WMT command and its event (task 4): true when the event begins with
++ * `expect`.  Firmware-own events (02 03 ... wake-up, 02 16 ...) in between
++ * are skipped and logged.  wait_ms 0 = default.  WMT-thread only.
++ */
++bool dandelion_wmt_cmd(const char *what, const uint8_t *cmd, unsigned length,
++    const uint8_t *expect, unsigned expect_length, unsigned wait_ms);
++
++/* WMT_FUNC_CTRL type (0 BT, 3 Wi-Fi in the legacy numbering) on/off; WMT-thread only */
++bool dandelion_wmt_func_ctrl(uint8_t type, bool on);
++
++/* hex dump of up to 32 bytes into `out` (for log lines) */
++void dandelion_wmt_hex(char *out, size_t room, const uint8_t *bytes, unsigned length);
++
++/* entry from bsd/dev/dandelion_msdc.c (msdc_log_start) */
++void dandelion_wmt_init(void);
++
++/* the PMIC wrapper's WACS2 channel is shared with dandelion_keys.c (0126) */
++void dandelion_pwrap_lock(void);
++void dandelion_pwrap_unlock(void);
++
++#endif /* ARM64_BOARD_CONFIG_DANDELION */
++#endif /* _DANDELION_WMT_H_ */

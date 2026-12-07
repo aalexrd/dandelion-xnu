@@ -156,6 +156,9 @@ jobs:
                   '0124-dandelion-msdc-multiblock-reads.patch',
                   '0125-dandelion-smp-idle-no-setway-flush.patch',
                   '0126-dandelion-keys-and-panel-scaling.patch',
+                  '0127-dandelion-connsys-wmt.patch',
+                  '0128-dandelion-bt-hci-transport.patch',
+                  '0129-dandelion-wlan-skeleton.patch',
               ])
           failures = []
           for name in required:

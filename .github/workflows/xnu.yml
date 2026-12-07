@@ -197,6 +197,7 @@ jobs:
                   '0160-dandelion-gpu-hw-apm.patch',
                   '0161-dandelion-battery-smoothing.patch',
                   '0162-dandelion-xr-canvas.patch',
+                  '0163-dandelion-gpu-4k-pages.patch',
               ])
           failures = []
           for name in required:

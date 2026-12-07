@@ -1,0 +1,135 @@
+diff --git a/dandelion_ddk/port/build.sh b/dandelion_ddk/port/build.sh
+index 4e2c0a6..14e8e47 100755
+--- a/dandelion_ddk/port/build.sh
++++ b/dandelion_ddk/port/build.sh
+@@ -41,7 +41,7 @@ while read -r f; do
+ 	esac
+ 	src=$DDK/$f
+ 	case $f in
+-	# The MIPS firmware MMU takes 4 KiB or 64 KiB pages, XNU uses 16 KiB.
++	# The MIPS firmware MMU takes 4 KiB or 64 KiB pages, XNU uses 4 KiB.
+ 	*/rgxinit.c)
+ 		src=$OUT/gen/rgxinit.c
+ 		python3 -I "$HERE/gen-rgxinit.py" "$DDK/$f" "$src" || exit 1
+diff --git a/dandelion_ddk/port/env/dgpu_os.h b/dandelion_ddk/port/env/dgpu_os.h
+index f6de71b..9ea4607 100644
+--- a/dandelion_ddk/port/env/dgpu_os.h
++++ b/dandelion_ddk/port/env/dgpu_os.h
+@@ -45,7 +45,7 @@ int dgpu_host_copyin(const void *user, void *kernel, unsigned long size);   /* 0
+ int dgpu_host_copyout(const void *kernel, void *user, unsigned long size);  /* 0 ok */
+ 
+ /* wired, zeroed, write-combined pages that the GPU can address */
+-void *dgpu_host_pages_alloc(unsigned long long size, int contiguous);
++void *dgpu_host_pages_alloc(unsigned long long size, unsigned long long contig_align);
+ void dgpu_host_pages_free(void *pages);
+ void *dgpu_host_pages_kva(void *pages);
+ unsigned long long dgpu_host_pages_phys(void *pages, unsigned long long offset);
+diff --git a/dandelion_ddk/port/env/main.c b/dandelion_ddk/port/env/main.c
+index bb58a7d..37caef6 100644
+--- a/dandelion_ddk/port/env/main.c
++++ b/dandelion_ddk/port/env/main.c
+@@ -129,7 +129,7 @@ static PVRSRV_ERROR test_kccb(void)
+ 	return psCtl->ui32ReadOffset == psCtl->ui32WriteOffset ? PVRSRV_OK : PVRSRV_ERROR_TIMEOUT;
+ }
+ 
+-/* map one page into a client GPU address space with 16 KiB pages */
++/* map one buffer into a client GPU address space, with the heap's page size */
+ static PVRSRV_ERROR test_client_map(CONNECTION_DATA *psConnection, DEVMEMINT_CTX *psCtx)
+ {
+ 	DEVMEMINT_HEAP *psHeap = NULL;
+@@ -161,7 +161,7 @@ static PVRSRV_ERROR test_client_map(CONNECTION_DATA *psConnection, DEVMEMINT_CTX
+ 	dgpu_log("general heap at 0x%llx, page shift %u", sBase.uiAddr, uiLog2Page);
+ 	STEP("client heap create", DevmemIntHeapCreate(psCtx, sBase, uiLength, uiLog2Page, &psHeap));
+ 	STEP("buffer alloc", PhysmemNewRamBackedLockedPMR(psConnection, gpsNode, 16384, 16384, 1, 1,
+-	     &ui32Chunk0, 14,
++	     &ui32Chunk0, uiLog2Page,
+ 	     PVRSRV_MEMALLOCFLAG_GPU_READABLE | PVRSRV_MEMALLOCFLAG_GPU_WRITEABLE |
+ 	     PVRSRV_MEMALLOCFLAG_CPU_READABLE | PVRSRV_MEMALLOCFLAG_CPU_WRITEABLE |
+ 	     PVRSRV_MEMALLOCFLAG_CPU_WRITE_COMBINE,
+diff --git a/dandelion_ddk/port/env/os_mem.c b/dandelion_ddk/port/env/os_mem.c
+index 70670a4..60ea309 100644
+--- a/dandelion_ddk/port/env/os_mem.c
++++ b/dandelion_ddk/port/env/os_mem.c
+@@ -3,7 +3,8 @@
+ #include "osfunc.h"
+ #include "allocmem.h"
+ 
+-#define DGPU_PAGE_SHIFT 14
++/* the A53 has no 16 KiB granule: this kernel and its userspace use 4 KiB */
++#define DGPU_PAGE_SHIFT 12
+ 
+ void *OSAllocMem(IMG_UINT32 ui32Size) { return dgpu_host_alloc(ui32Size); }
+ void *OSAllocZMem(IMG_UINT32 ui32Size) { return dgpu_host_alloc(ui32Size); }
+@@ -33,7 +34,7 @@ IMG_UINT64 OSGetRAMSize(void) { return dgpu_host_ram_size(); }
+ PVRSRV_ERROR OSPhyContigPagesAlloc(PVRSRV_DEVICE_NODE *psDevNode, size_t uiSize,
+ 		PG_HANDLE *psMemHandle, IMG_DEV_PHYADDR *psDevPAddr)
+ {
+-	void *pages = dgpu_host_pages_alloc(uiSize, 1);
++	void *pages = dgpu_host_pages_alloc(uiSize, OSGetPageSize());
+ 
+ 	PVR_UNREFERENCED_PARAMETER(psDevNode);
+ 	if (pages == NULL)
+diff --git a/dandelion_ddk/port/env/os_pmr.c b/dandelion_ddk/port/env/os_pmr.c
+index e17ad68..55d2fda 100644
+--- a/dandelion_ddk/port/env/os_pmr.c
++++ b/dandelion_ddk/port/env/os_pmr.c
+@@ -114,8 +114,10 @@ PVRSRV_ERROR PhysmemNewOSRamBackedPMR(PVRSRV_DEVICE_NODE *psDevNode, IMG_DEVMEM_
+ 	p->size = backed;
+ 	if (backed)
+ 	{
+-		/* the host guarantees 16 KiB runs; bigger GPU pages need contiguity */
+-		p->pages = dgpu_host_pages_alloc(backed, uiLog2PageSize > OSGetPageShift());
++		/* the host guarantees one CPU page; bigger GPU pages need an aligned
++		 * contiguous run */
++		p->pages = dgpu_host_pages_alloc(backed, uiLog2PageSize > OSGetPageShift() ?
++		                                 1ULL << uiLog2PageSize : 0);
+ 		if (p->pages == NULL)
+ 		{
+ 			dgpu_host_free(p);
+diff --git a/dandelion_ddk/port/include/dgpu_linux.h b/dandelion_ddk/port/include/dgpu_linux.h
+index a50af16..93a3a6f 100644
+--- a/dandelion_ddk/port/include/dgpu_linux.h
++++ b/dandelion_ddk/port/include/dgpu_linux.h
+@@ -196,8 +196,8 @@ typedef struct { struct mutex m; } spinlock_t;
+ #define spin_lock_irqsave(l, f) do { (f) = 0; mutex_lock(&(l)->m); } while (0)
+ #define spin_unlock_irqrestore(l, f) do { (void)(f); mutex_unlock(&(l)->m); } while (0)
+ 
+-/* XNU arm64 pages: GPU and CPU mappings both use 16 KiB */
+-#define PAGE_SHIFT 14
++/* this XNU runs 4 KiB pages: GPU and CPU mappings both use them */
++#define PAGE_SHIFT 12
+ #define PAGE_SIZE (1UL << PAGE_SHIFT)
+ #define PAGE_MASK (~(PAGE_SIZE - 1))
+ 
+diff --git a/iokit/Kernel/dandelion_pvr.cpp b/iokit/Kernel/dandelion_pvr.cpp
+index 2ee251d..1ae3cf6 100644
+--- a/iokit/Kernel/dandelion_pvr.cpp
++++ b/iokit/Kernel/dandelion_pvr.cpp
+@@ -295,7 +295,7 @@ struct dgpu_pages {
+ };
+ 
+ extern "C" void *
+-dgpu_host_pages_alloc(unsigned long long size, int contiguous)
++dgpu_host_pages_alloc(unsigned long long size, unsigned long long contig_align)
+ {
+ 	struct dgpu_pages *p;
+ 	IOOptionBits options = kIODirectionInOut | kIOMemoryKernelUserShared |
+@@ -305,14 +305,16 @@ dgpu_host_pages_alloc(unsigned long long size, int contiguous)
+ 		return NULL;
+ 	}
+ 	size = (size + PAGE_SIZE - 1) & ~(unsigned long long)PAGE_MASK;
+-	if (contiguous) {
++	if (contig_align) {
+ 		options |= kIOMemoryHostPhysicallyContiguous;
+ 	}
+ 	p = (struct dgpu_pages *)dgpu_host_alloc(sizeof(*p));
+ 	if (p == NULL) {
+ 		return NULL;
+ 	}
+-	p->md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, options, size, PAGE_SIZE);
++	p->md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, options, size,
++	    contig_align > (unsigned long long)PAGE_SIZE ?
++	    (vm_offset_t)contig_align : (vm_offset_t)PAGE_SIZE);
+ 	if (p->md != NULL) {
+ 		p->map = p->md->createMappingInTask(kernel_task, 0,
+ 		    kIOMapAnywhere | kIOMapWriteCombineCache);

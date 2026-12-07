@@ -1,0 +1,102 @@
+diff --git a/bsd/dev/dandelion_touch.c b/bsd/dev/dandelion_touch.c
+index f978045..95575c6 100644
+--- a/bsd/dev/dandelion_touch.c
++++ b/bsd/dev/dandelion_touch.c
+@@ -534,7 +534,13 @@ nvt_download(const uint8_t *fw, uint32_t fwsize)
+ 
+ #define PANEL_W         720
+ #define PANEL_H         1600
+-#define SCALE_TOP       20   /* SweetFramebuffer: 1125x2436 shown at 16/25 from row 20 */
++
++/*
++ * The canvas SweetFramebuffer scales onto the panel: 1125x2436 from row 20, or
++ * with dxr=1 828x1792 from row 21.
++ */
++static int canvas_w = 1125;
++static int scale_top = 20;
+ 
+ static int touch_log;
+ 
+@@ -625,8 +631,8 @@ touch_poll_loop(void)
+ 					continue;
+ 				}
+ 				if (x != last_x[f] || y != last_y[f] || !down[f]) {
+-					int lx = x * 25 / 16;
+-					int ly = (y - SCALE_TOP) * 25 / 16;
++					int lx = x * canvas_w / PANEL_W;
++					int ly = (y - scale_top) * canvas_w / PANEL_W;
+ 
+ 					if (touch_log) {
+ 						LOG("finger %d %s raw %d,%d -> %d,%d", f, down[f] ? "move" : "down", x, y, lx, ly);
+@@ -645,7 +651,7 @@ touch_poll_loop(void)
+ 					if (touch_log) {
+ 						LOG("finger %d up", f);
+ 					}
+-					sweet_hid_touch_logical(f, 0, last_x[f] * 25 / 16, (last_y[f] - SCALE_TOP) * 25 / 16);
++					sweet_hid_touch_logical(f, 0, last_x[f] * canvas_w / PANEL_W, (last_y[f] - scale_top) * canvas_w / PANEL_W);
+ 					down[f] = false;
+ 				}
+ 			}
+@@ -740,6 +746,14 @@ dandelion_touch_init(void)
+ 		return;
+ 	}
+ 	(void)PE_parse_boot_argn("dtouch_log", &touch_log, sizeof(touch_log));
++	{
++		uint32_t xr = 0;
++
++		if (PE_parse_boot_argn("dxr", &xr, sizeof(xr)) && xr != 0) {
++			canvas_w = 828;
++			scale_top = (PANEL_H - 1792 * PANEL_W / 828) / 2;
++		}
++	}
+ 	(void)PE_parse_boot_argn("dtouch_fw", fw_path, sizeof(fw_path));
+ 	if (kernel_thread_start(touch_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 6d2796c..0b16b97 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -205,6 +205,19 @@ enum {
+ #define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
+ #define SWEET_FB_LOGICAL_W              1125
+ #define SWEET_FB_LOGICAL_H              2436
++
++/* DANDELION boot-arg dxr=1: present an iPhone XR panel (needs mkadt.py --xr). */
++static bool
++sweet_fb_xr(void)
++{
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	uint32_t xr = 0;
++
++	return PE_parse_boot_argn("dxr", &xr, sizeof(xr)) && xr != 0;
++#else
++	return false;
++#endif
++}
+ #define SWEET_FB_FORMAT_BGRA            0x42475241
+ 
+ class IOMobileFramebuffer : public IOService {
+@@ -378,9 +391,11 @@ AppleCLCD::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+-	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
+-		fLogicalW = SWEET_FB_LOGICAL_W;
+-		fLogicalH = SWEET_FB_LOGICAL_H;
++	uint32_t canvasW = sweet_fb_xr() ? 828 : SWEET_FB_LOGICAL_W;
++	uint32_t canvasH = sweet_fb_xr() ? 1792 : SWEET_FB_LOGICAL_H;
++	if (!native && fWidth <= canvasW && fHeight <= canvasH) {
++		fLogicalW = canvasW;
++		fLogicalH = canvasH;
+ 	}
+ 	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+@@ -889,7 +904,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		outCount = 1;
+ 		break;
+ 	case kSweetFBGetDotPitch:
+-		out[0] = SWEET_FB_DOT_PITCH;
++		out[0] = sweet_fb_xr() ? 326 : SWEET_FB_DOT_PITCH;
+ 		outCount = 1;
+ 		break;
+ 	case kSweetFBNotifications:

@@ -198,6 +198,7 @@ jobs:
                   '0161-dandelion-battery-smoothing.patch',
                   '0162-dandelion-xr-canvas.patch',
                   '0163-dandelion-gpu-4k-pages.patch',
+                  '0164-dandelion-xr-touch.patch',
               ])
           failures = []
           for name in required:

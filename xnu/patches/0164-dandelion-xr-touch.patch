@@ -1,0 +1,33 @@
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 9a26a7b..0c9c23f 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -437,6 +437,14 @@ SweetHIDTouch::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ 	fLogicalW = native ? 1080 : 1125;
+ 	fLogicalH = native ? 2400 : 2436;
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	uint32_t xr = 0;
++	if (PE_parse_boot_argn("dxr", &xr, sizeof(xr)) && xr != 0) {
++		/* the canvas SweetFramebuffer presents with dxr=1 */
++		fLogicalW = 828;
++		fLogicalH = 1792;
++	}
++#endif
+ 	fOffX = (fLogicalW - 1080) / 2;
+ 	fOffY = (fLogicalH - 2400) / 2;
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+@@ -474,8 +482,11 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 		return;
+ 	}
+ 	if (!was && down) {
+-		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1079 - SWEET_TOUCH_EDGE_PX ||
+-		    y < SWEET_TOUCH_EDGE_PX || y > 2399 - SWEET_TOUCH_EDGE_PX;
++		/* a display smaller than 1080x2400 starts inside that range */
++		int inX = fOffX < 0 ? -fOffX : 0;
++		int inY = fOffY < 0 ? -fOffY : 0;
++		fEdge[finger] = x < inX + SWEET_TOUCH_EDGE_PX || x > 1079 - inX - SWEET_TOUCH_EDGE_PX ||
++		    y < inY + SWEET_TOUCH_EDGE_PX || y > 2399 - inY - SWEET_TOUCH_EDGE_PX;
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);

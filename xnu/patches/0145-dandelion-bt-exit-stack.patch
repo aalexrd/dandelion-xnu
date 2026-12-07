@@ -1,0 +1,81 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 88d7e2c..49242d9 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -77,6 +77,10 @@
+ #include <stdatomic.h>
+ 
+ #include <sys/param.h>
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++#include <mach/machine/thread_status.h>
++#include <arm/thread.h>
++#endif
+ #include <sys/systm.h>
+ #include <sys/ioctl.h>
+ #include <sys/proc_internal.h>
+@@ -1461,6 +1465,42 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
+ 	return exit_with_reason(p, rv, retval, thread_can_terminate, perf_notify, jetsam_flags, OS_REASON_NULL);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++/*
++ * Where in user space an exiting process called exit from: the frame chain's
++ * return addresses (iOS arm64 keeps frame pointers), and the callee-saved
++ * registers, which still hold the caller's values.
++ */
++static void
++dandelion_user_stack(proc_t p)
++{
++	const arm_saved_state_t *ss = find_user_regs(current_thread());
++	uint64_t fp, frame[2], ret[10];
++
++	if (ss == NULL || !is_saved_state64(ss)) {
++		return;
++	}
++	bzero(ret, sizeof(ret));
++	fp = get_saved_state_fp(ss);
++	for (int i = 0; i < 10 && fp != 0 && (fp & 7) == 0; i++) {
++		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++			break;
++		}
++		ret[i] = frame[1];
++		fp = frame[0];
++	}
++	printf("DANDELION BT: %s stack: pc %llx lr %llx\n", p->p_comm,
++	    (unsigned long long)get_saved_state_pc(ss), (unsigned long long)get_saved_state_lr(ss));
++	for (int i = 0; i < 10; i += 5) {
++		printf("DANDELION BT: ret%d %llx %llx %llx %llx %llx\n", i,
++		    ret[i], ret[i + 1], ret[i + 2], ret[i + 3], ret[i + 4]);
++	}
++	printf("DANDELION BT: x19 %llx %llx %llx %llx %llx %llx\n",
++	    ss->ss_64.x[19], ss->ss_64.x[20], ss->ss_64.x[21],
++	    ss->ss_64.x[22], ss->ss_64.x[23], ss->ss_64.x[24]);
++}
++#endif
++
+ /*
+  * NOTE: exit_with_reason drops a reference on the passed exit_reason
+  */
+@@ -1488,10 +1528,18 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ #if defined(ARM64_BOARD_CONFIG_DANDELION)
+ 	/* Bluetooth bring-up: their own logs are not visible, so say how they end. */
+ 	if (strcmp(p->p_comm, "bluetoothd") == 0 || strcmp(p->p_comm, "BlueTool") == 0) {
+-		printf("DANDELION BT: %s[%d] exits: status %d signal %d, reason namespace %u code 0x%llx\n",
+-		    p->p_comm, proc_getpid(p), (rv >> 8) & 0xff, rv & 0x7f,
+-		    exit_reason != NULL ? exit_reason->osr_namespace : 0,
+-		    exit_reason != NULL ? (unsigned long long)exit_reason->osr_code : 0ULL);
++		static unsigned dandelion_bt_exits;
++
++		if (dandelion_bt_exits < 6) {
++			dandelion_bt_exits++;
++			printf("DANDELION BT: %s[%d] exits: status %d signal %d, reason namespace %u code 0x%llx\n",
++			    p->p_comm, proc_getpid(p), (rv >> 8) & 0xff, rv & 0x7f,
++			    exit_reason != NULL ? exit_reason->osr_namespace : 0,
++			    exit_reason != NULL ? (unsigned long long)exit_reason->osr_code : 0ULL);
++			if (p == current_proc()) {
++				dandelion_user_stack(p);
++			}
++		}
+ 	}
+ #endif
+ 

@@ -1,0 +1,213 @@
+diff --git a/iokit/Kernel/MiniIONetworkStack.cpp b/iokit/Kernel/MiniIONetworkStack.cpp
+new file mode 100644
+index 0000000..5613660
+--- /dev/null
++++ b/iokit/Kernel/MiniIONetworkStack.cpp
+@@ -0,0 +1,121 @@
++/*
++ * From github.com/Yousef13710/IOS-for-Merlinx (commit efd7f1b),
++ * xnu/files/iokit/Kernel/MiniIONetworkStack.cpp, MIT License,
++ * Copyright (c) 2026 Yousef13710 & HakiOS Contributors.
++ */
++/*
++ * MiniIONetworkStack: a stand-in for IONetworkStack of Apple's IONetworkingFamily, as seen by
++ * configd's interface namer.
++ *
++ * The real one gives the BSD names (en0, en1, ...) to the IONetworkInterface objects of the
++ * drivers, when the interface namer asks. Here interfaces are made with the BSD interface KPI
++ * (bsd/dev/redwood_net.c) and are born with their names, so there is never anything to name.
++ * But the namer wants this object all the same: until it has opened it, it does not say in
++ * configd's store that the registry has gone quiet (the key Plugin:InterfaceNamer, "*QUIET*"),
++ * and gives up only after five minutes ("*TIMEOUT*"). SystemConfiguration's
++ * SCNetworkInterfaceCopyAll() waits for one of the two, and with it whoever asks for the list of
++ * interfaces: wifid as soon as it has a device, and behind wifid SpringBoard.
++ *
++ * So: the service, a user client that can be opened, and a refusal of the naming request.
++ */
++
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++
++extern "C" void MiniIONetworkStackStart(void);
++
++class IONetworkStack : public IOService
++{
++	OSDeclareDefaultStructors(IONetworkStack);
++
++public:
++	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IONetworkStack, IOService);
++
++bool
++IONetworkStack::start(IOService * provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "IONetworkStackUserClient");
++	setName("IONetworkStack");
++	registerService();
++	return true;
++}
++
++class IONetworkStackUserClient : public IOUserClient
++{
++	OSDeclareDefaultStructors(IONetworkStackUserClient);
++
++public:
++	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IONetworkStackUserClient, IOUserClient);
++
++bool
++IONetworkStackUserClient::start(IOService * provider)
++{
++	char who[32] = "?";
++
++	if (!IOUserClient::start(provider)) {
++		return false;
++	}
++	/* whether the registry is quiet at this moment is what the namer goes on to ask */
++	proc_selfname(who, sizeof(who));
++	IOLog("MiniIONetworkStack: opened by %s; the registry's busy state is %u\n", who,
++	    (unsigned) IOService::getServiceRoot()->getBusyState());
++	return true;
++}
++
++IOReturn
++IONetworkStackUserClient::clientClose(void)
++{
++	if (!isInactive()) {
++		terminate();
++	}
++	return kIOReturnSuccess;
++}
++
++/* "Name this interface" (a dictionary: IONetworkStackUserCommand, IOPathMatch, IOInterfaceUnit). */
++IOReturn
++IONetworkStackUserClient::setProperties(OSObject * properties)
++{
++	static unsigned said;
++
++	if (said++ < 4) {
++		IOLog("MiniIONetworkStack: asked to name an interface: there are none of that kind\n");
++	}
++	return kIOReturnUnsupported;
++}
++
++/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
++
++extern "C" void
++MiniIONetworkStackStart(void)
++{
++	/* where the real one is: IOService:/IOResources/IONetworkStack */
++	IOService * resources = IOService::getResourceService();
++	IONetworkStack * stack = OSTypeAlloc(IONetworkStack);
++
++	if (resources == NULL || stack == NULL || !stack->init() || !stack->attach(resources)) {
++		OSSafeReleaseNULL(stack);
++		IOLog("MiniIONetworkStack: cannot create the service\n");
++		return;
++	}
++	if (!stack->start(resources)) {
++		stack->detach(resources);
++	}
++	stack->release();
++}
++#endif /* ARM64_BOARD_CONFIG_DANDELION */
+diff --git a/iokit/Kernel/RedwoodWLAN.cpp b/iokit/Kernel/RedwoodWLAN.cpp
+index 6ba119c..2ac6d34 100644
+--- a/iokit/Kernel/RedwoodWLAN.cpp
++++ b/iokit/Kernel/RedwoodWLAN.cpp
+@@ -37,6 +37,7 @@
+ #include <libkern/c++/OSNumber.h>
+ 
+ extern "C" void RedwoodWLANStart(const char * interface, const uint8_t * address);
++extern "C" void MiniIONetworkStackStart(void);
+ 
+ class IO80211Controller : public IOService
+ {
+@@ -97,6 +98,8 @@ publish(IOService * service, IOService * provider, const char * name)
+ void
+ RedwoodWLANStart(const char * interface, const uint8_t * address)
+ {
++	MiniIONetworkStackStart();     /* configd's interface list waits for it */
++
+ 	IOService * platform = IOService::getPlatform();
+ 	IO80211Controller * controller = OSTypeAlloc(IO80211Controller);
+ 	RedwoodWLAN * wlan = OSTypeAlloc(RedwoodWLAN);
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index d11fe26..13d1750 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -227,6 +227,51 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		args->scalarOutputCount = 0;
+ 		ret = sweet_aks_device_state(args);
+ 		break;
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	/*
++	 * (from HackiOS) kAKSWrapKey / kAKSUnwrapKey: securityd wraps each keychain item's key with
++	 * its protection class before storing it. No SEP, no secret: a mark, the class and the key
++	 * mixed with a fixed pattern, 8 bytes longer like AES key wrap. Without them no keychain item
++	 * (wifid's network passwords among them) could be stored.
++	 */
++	case kAKSWrapKey: {
++		uint8_t wrapped[8 + 64];
++		size_t len = args->structureInputSize;
++		if (args->structureInput == NULL || len == 0 || len > 64 || in_scalars < 2) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		memcpy(wrapped, "HKwr", 4);
++		wrapped[4] = (uint8_t)args->scalarInput[1];
++		wrapped[5] = wrapped[6] = wrapped[7] = 0;
++		memcpy(wrapped + 8, args->structureInput, len);
++		for (size_t i = 0; i < len; i++) {
++			wrapped[8 + i] ^= (uint8_t)(0x5a + 37 * i);
++		}
++		if (out_scalars >= 1) {
++			args->scalarOutput[0] = args->scalarInput[1];
++			args->scalarOutputCount = 1;
++		}
++		ret = sweet_aks_struct_out(args, wrapped, (uint32_t)(8 + len));
++		break;
++	}
++	case kAKSUnwrapKey: {
++		uint8_t key[64];
++		const uint8_t *w = (const uint8_t *)args->structureInput;
++		size_t len = args->structureInputSize;
++		if (w == NULL || len <= 8 || len > 8 + sizeof(key) || memcmp(w, "HKwr", 4) != 0) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		memcpy(key, w + 8, len - 8);
++		for (size_t i = 0; i < len - 8; i++) {
++			key[i] ^= (uint8_t)(0x5a + 37 * i);
++		}
++		args->scalarOutputCount = 0;
++		ret = sweet_aks_struct_out(args, key, (uint32_t)(len - 8));
++		break;
++	}
++#endif
+ 	default:
+ 		ret = kIOReturnUnsupported;
+ 		break;
+diff --git a/iokit/conf/files b/iokit/conf/files
+index 2a017ba..add9af1 100644
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -152,3 +152,4 @@ iokit/Kernel/dandelion_pvr.cpp				optional iokitcpp
+ # Skywalk
+ iokit/bsddev/skywalk/IOSkywalkSupport.cpp		optional iokitcpp skywalk
+ iokit/Kernel/RedwoodWLAN.cpp				optional iokitcpp
++iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp

@@ -128,3 +128,5 @@ Cactus (paused): Stage 26: fix actual XNU early page-table allocation for frameb
 - img-pvr AGENTS.md asks AI agents not to modify `src/imagination`; any change there is the user's decision, never upstream it.
 - 0150/0151 compiled and linked with Apple clang first try (run 47793473232, same kernel includes 0146 Wi-Fi). Images `shim-xnu-ios-0151-{bt-wifi,gpu4,gpu5,show-wlan,show-80211,show-gpu,show-bt,daily}-boot.img`, none flashed.
 - Root image update is one script: `tools/dandelion-update-root.sh [--flash]` (run as user; sudo only for mount/patch).
+- 0151-bt-wifi on hardware: en0, firmware, scan (8 networks), station attach OK; Settings Wi-Fi toggle greyed out. Missed pieces from Merlinx/topaz added in **0152 (untested)**: `MiniIONetworkStack.cpp` (configd InterfaceNamer waits 5 min without it, wifid behind it) and AppleKeyStore wrap/unwrap (obfuscation only, NOT encryption; keychain items are recoverable from storage).
+- `msdclogfind=` with digits only is parsed as a number and matches nothing; use `apple80211`.

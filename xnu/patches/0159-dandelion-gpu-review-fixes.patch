@@ -1,0 +1,198 @@
+diff --git a/bsd/dev/dandelion_gpu.c b/bsd/dev/dandelion_gpu.c
+index 37ae36c..052caf3 100644
+--- a/bsd/dev/dandelion_gpu.c
++++ b/bsd/dev/dandelion_gpu.c
+@@ -331,6 +331,7 @@ mfg_clock_enable(void)
+ 	if (target < 187500u || target > 900000u) {
+ 		LOG("clamping out-of-range dgpu_freq=%u kHz to %u kHz", target, DGPU_FREQ_DEFAULT_KHZ);
+ 		target = DGPU_FREQ_DEFAULT_KHZ;
++		dgpu_freq_khz = target; /* the DDK is told this frequency later */
+ 	}
+ 	uint32_t postdiv_pow = (target < 375000u) ? POST_DIV8_POW : POST_DIV4_POW;
+ 	uint32_t dds = mfgpll_calc_dds(target, postdiv_pow);
+diff --git a/dandelion_ddk/port/env/internal.h b/dandelion_ddk/port/env/internal.h
+index 39515da..81965cd 100644
+--- a/dandelion_ddk/port/env/internal.h
++++ b/dandelion_ddk/port/env/internal.h
+@@ -14,6 +14,8 @@
+ extern struct dgpu_params dgpu_params;
+ 
+ void dgpu_log(const char *fmt, ...) __printf(1, 2);
++/* replay the first driver errors and the last one */
++void dgpu_log_errors(void);
+ 
+ void dgpu_irq_poke(void);		/* work was submitted: poll quickly */
+ 
+diff --git a/dandelion_ddk/port/env/main.c b/dandelion_ddk/port/env/main.c
+index 8cc498c..bb58a7d 100644
+--- a/dandelion_ddk/port/env/main.c
++++ b/dandelion_ddk/port/env/main.c
+@@ -42,6 +42,26 @@ static int step(const char *what, PVRSRV_ERROR eError)
+ 	return eError;
+ }
+ 
++/* on a failed stage: the cause again, below whatever dumps followed it */
++static void report_failure(void)
++{
++	dgpu_log_errors();
++	if (gpsNode != NULL && gpsNode->pvDevice != NULL)
++	{
++		PVRSRV_RGXDEV_INFO *psDevInfo = gpsNode->pvDevice;
++
++		dgpu_log("device state %d, powered %d", (int)gpsNode->eDevState,
++		         (int)psDevInfo->bRGXPowered);
++		/* cleared by the core when the allocation is freed */
++		if (psDevInfo->psRGXFWIfInit != NULL)
++		{
++			dgpu_log("firmware started %u, compatibility data written %u",
++			         (unsigned int)*(volatile IMG_BOOL *)&psDevInfo->psRGXFWIfInit->bFirmwareStarted,
++			         (unsigned int)*(volatile IMG_BOOL *)&psDevInfo->psRGXFWIfInit->sRGXCompChecks.bUpdated);
++		}
++	}
++}
++
+ #define STEP(what, call) do { eError = (call); if (step(what, eError)) goto out; } while (0)
+ 
+ int dgpu_ddk_create(const struct dgpu_params *params)
+@@ -56,6 +76,10 @@ int dgpu_ddk_create(const struct dgpu_params *params)
+ 	STEP("device create", PVRSRVDeviceCreate(&giOSDevice, 0, &gpsNode));
+ 	STEP("fence sync init", dgpu_fence_init());
+ out:
++	if (eError != PVRSRV_OK)
++	{
++		report_failure();
++	}
+ 	return eError;
+ }
+ 
+@@ -75,6 +99,10 @@ int dgpu_ddk_initialise(void)
+ 		(void)step("device state active", eError);
+ 	}
+ out:
++	if (eError != PVRSRV_OK)
++	{
++		report_failure();
++	}
+ 	return eError;
+ }
+ 
+@@ -247,6 +275,10 @@ out:
+ 		dgpu_fence_bridge_exit();
+ 		dgpu_ddk_close(conn);
+ 	}
++	if (eError != PVRSRV_OK)
++	{
++		report_failure();
++	}
+ 	dgpu_log("self-test %s", eError == PVRSRV_OK ? "PASSED" : "FAILED");
+ 	return eError;
+ }
+diff --git a/dandelion_ddk/port/env/os_fence.c b/dandelion_ddk/port/env/os_fence.c
+index 0976eb8..5cd023e 100644
+--- a/dandelion_ddk/port/env/os_fence.c
++++ b/dandelion_ddk/port/env/os_fence.c
+@@ -26,7 +26,7 @@ typedef struct
+ typedef struct
+ {
+ 	void *conn;
+-	IMG_BOOL ready;		/* visible to userspace */
++	IMG_BOOL ready;		/* visible to userspace; until then the kick owns it */
+ 	IMG_UINT32 count;
+ 	POINT points[];
+ } FENCE;
+@@ -115,7 +115,8 @@ static FENCE *lookup(void *conn, int id)
+ 		return NULL;
+ 	}
+ 	f = gapsFences[FENCE_INDEX(id)];
+-	return (f && f->conn == conn) ? f : NULL;
++	/* an unfinished fence must not be closed under the kick that is creating it */
++	return (f && f->conn == conn && f->ready) ? f : NULL;
+ }
+ 
+ /* lock held; returns the id or -1 */
+@@ -293,7 +294,9 @@ static PVRSRV_ERROR FinaliseFence(PVRSRV_FENCE iFence, void *pvData)
+ {
+ 	FENCE *f = pvData;
+ 
++	dgpu_host_lock(ghLock);
+ 	f->ready = IMG_TRUE;
++	dgpu_host_unlock(ghLock);
+ 	return PVRSRV_OK;
+ }
+ 
+diff --git a/dandelion_ddk/port/env/os_sys.c b/dandelion_ddk/port/env/os_sys.c
+index 81c31c0..5d19419 100644
+--- a/dandelion_ddk/port/env/os_sys.c
++++ b/dandelion_ddk/port/env/os_sys.c
+@@ -39,6 +39,43 @@ void dgpu_log(const char *fmt, ...)
+ 	va_end(ap);
+ }
+ 
++/*
++ * The failure dumps are long and scroll the cause off the screen (and may use up
++ * the budget), so remember the first errors and the last one for a replay.
++ */
++#define DGPU_KEPT_ERRORS 6
++static char gaszFirstErrors[DGPU_KEPT_ERRORS][160];
++static char gszLastError[160];
++static int giErrors;
++
++static void keep_error(const char *prefix, const char *fmt, va_list ap)
++{
++	int n = __atomic_fetch_add(&giErrors, 1, __ATOMIC_RELAXED);
++	char *line = n < DGPU_KEPT_ERRORS ? gaszFirstErrors[n] : gszLastError;
++	size_t len = strlcpy(line, prefix, sizeof(gszLastError));
++
++	if (len < sizeof(gszLastError))
++	{
++		vsnprintf(line + len, sizeof(gszLastError) - len, fmt, ap);
++	}
++}
++
++void dgpu_log_errors(void)
++{
++	int n = __atomic_load_n(&giErrors, __ATOMIC_RELAXED);
++	int i;
++
++	dgpu_log("%d driver errors so far", n);
++	for (i = 0; i < n && i < DGPU_KEPT_ERRORS; i++)
++	{
++		dgpu_log("error %d: %s", i + 1, gaszFirstErrors[i]);
++	}
++	if (n > DGPU_KEPT_ERRORS)
++	{
++		dgpu_log("last error: %s", gszLastError);
++	}
++}
++
+ static int log_allowed(void)
+ {
+ 	static int used;
+@@ -59,10 +96,6 @@ void PVRSRVDebugPrintf(IMG_UINT32 ui32DebugLevel, const IMG_CHAR *pszFileName,
+ 	const char *s;
+ 	va_list ap;
+ 
+-	if (!log_allowed())
+-	{
+-		return;
+-	}
+ 	for (s = pszFileName; *s; s++)
+ 	{
+ 		if (*s == '/')
+@@ -71,6 +104,16 @@ void PVRSRVDebugPrintf(IMG_UINT32 ui32DebugLevel, const IMG_CHAR *pszFileName,
+ 		}
+ 	}
+ 	snprintf(prefix, sizeof(prefix), "PVR %s:%u: ", base, ui32Line);
++	if (ui32DebugLevel & (DBGPRIV_FATAL | DBGPRIV_ERROR))
++	{
++		va_start(ap, pszFormat);
++		keep_error(prefix, pszFormat, ap);
++		va_end(ap);
++	}
++	if (!log_allowed())
++	{
++		return;
++	}
+ 	va_start(ap, pszFormat);
+ 	log_va(prefix, pszFormat, ap);
+ 	va_end(ap);

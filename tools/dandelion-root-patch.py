@@ -73,7 +73,8 @@ def main() -> int:
     os.makedirs(gpu_dir, exist_ok=True)
     os.chown(gpu_dir, 0, 0)
     os.chmod(gpu_dir, 0o755)
-    for name in ("rgx.fw", "rgx.sh"):
+    # rgx.fw.22.87.104.18 is the DDK 1.11 firmware of dgpu=3 and up (patch 0151).
+    for name in ("rgx.fw", "rgx.sh", "rgx.fw.22.87.104.18"):
         dst = os.path.join(gpu_dir, name)
         shutil.copyfile(os.path.join(FW_SRC, name), dst)
         os.chown(dst, 0, 0)

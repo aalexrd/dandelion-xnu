@@ -119,3 +119,10 @@ Cactus (paused): Stage 26: fix actual XNU early page-table allocation for frameb
 - Port of IOS-for-Merlinx (MIT): `dandelion_wlan.c` = their `redwood_mtkwifi.c` with our DMA/EMI/firmware access (join WPA2/open, keys, data); `redwood_{net,sta,apple80211,wpa}.c`, `RedwoodWLAN.cpp` (IO80211Controller/IONetworkInterface stand-ins). Uses stock wifid/configd.
 - Boot-args: `dwifi=6 dwlan=3` (`dwlan=2 dwscan=1` still does the log-only scan). Optional `backup/firmware/wifi-network` (ssid, newline, passphrase) -> root patch step 7 -> joined at boot without Settings.
 - Open risk: wifid saves passwords in the keychain; if securityd/keybag do not work here, joining from Settings may fail while the file route works.
+- 0146 compiled (run 47788781358); images `shim-xnu-ios-0146-{bt-wifi,show-wlan,show-80211,show-bt,show-blue,daily}-boot.img` built, none flashed. Test boot-args: `dtouch=1 dwifi=6 dbt=1 dwlan=3`.
+
+## GPU DDK 1.11 services (patches 0150 stage script + 0151, UNTESTED on hardware)
+- Subagent port of Xiaomi DDK 1.11@5425693 (CI fetches pinned MiCode commit). Notes: `../research/gpu/ddk111/NOTES.md`, `patches/README.md`, userspace shim in `userspace/`.
+- Firmware `rgx.fw.22.87.104.18` (from Redmi 9A MIUI 12.0.22 Android 10 ROM) in `backup/firmware/`, installed by the root patch; the old `rgx.fw` is 1.13 and unusable by this driver. Needs a userdata reflash.
+- Boot-args `dgpu=3` init, 4 firmware boot, 5 self-test, 6 userspace service. Nothing reaches the screen yet (no display buffers, Zink or EAGL layer).
+- img-pvr AGENTS.md asks AI agents not to modify `src/imagination`; any change there is the user's decision, never upstream it.

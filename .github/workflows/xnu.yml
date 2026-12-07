@@ -185,6 +185,7 @@ jobs:
                   '0144-dandelion-backlight-slider.patch',
                   '0145-dandelion-bt-exit-stack.patch',
                   '0146-dandelion-wlan-join-apple80211.patch',
+                  '0151-dandelion-gpu-ddk-services.patch',
               ])
           failures = []
           for name in required:

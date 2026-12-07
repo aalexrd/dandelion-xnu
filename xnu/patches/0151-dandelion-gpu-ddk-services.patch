@@ -1,0 +1,3988 @@
+dandelion: PowerVR GE8320 acceleration, DDK 1.11 services in the kernel
+
+Builds the unmodified DDK 1.11@5425693 server core (staged by
+0150-stage-dandelion-ddk.sh) with an XNU OS layer into one relocatable object,
+and adds the DandelionPVR IOService/user client. Nothing runs unless boot-args
+has dgpu=3 or higher. Not yet run on hardware.
+
+diff --git a/bsd/dev/dandelion_gpu.c b/bsd/dev/dandelion_gpu.c
+index 9038beb..37ae36c 100644
+--- a/bsd/dev/dandelion_gpu.c
++++ b/bsd/dev/dandelion_gpu.c
+@@ -16,6 +16,10 @@
+  *           against hardware and logging 4 KiB MIPS boot allocation layout),
+  *           and check /usr/share/firmware/gpu/rgx.sh.
+  *
++ *   dgpu=3..6  after the above, the DDK 1.11 services (iokit/Kernel/dandelion_pvr.cpp,
++ *           firmware <dir>/rgx.fw.22.87.104.18): 3 driver init, 4 firmware boot,
++ *           5 self-test, 6 publish the DandelionPVR user client.
++ *
+  * Other boot-args:
+  *   dgpu_fw=<dir>      firmware directory on rootfs (default /usr/share/firmware/gpu)
+  *   dgpu_freq=<khz>    initial MFGPLL frequency in kHz (default 400000; safe at boot VCORE)
+@@ -55,11 +59,18 @@ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ extern kern_return_t thread_terminate(thread_t);
+ void dandelion_gpu_init(void);
++void dandelion_pvr_bringup(uint32_t level, uint64_t regs_phys, uint32_t regs_size,
++    uint32_t core_hz, const char *fw_dir);
++/* for the DDK OS layer (dandelion_ddk/port/env/dgpu_os.h) */
++void *dgpu_host_alloc(unsigned long size);
++void dgpu_host_free(void *p);
++int dgpu_host_read_file(const char *path, void **buf, unsigned long *len);
+ 
+ #define LOG(fmt, ...) printf("DANDELION GPU: " fmt "\n", ##__VA_ARGS__)
+ 
+ #define DGPU_LVL_PROBE          1u
+ #define DGPU_LVL_FWPARSE        2u
++#define DGPU_LVL_SERVICES       3u      /* 3..6: DDK 1.11 stages, see dandelion_pvr.cpp */
+ 
+ #define DGPU_FW_DIR_DEFAULT     "/usr/share/firmware/gpu"
+ #define DGPU_FREQ_DEFAULT_KHZ   400000u /* SEG3_GPU_DVFS_FREQ2: safe at boot VCORE */
+@@ -503,6 +514,39 @@ dgpu_read_file(const char *name, uint32_t *out_size)
+ 	return buf;
+ }
+ 
++int
++dgpu_host_read_file(const char *path, void **bufp, unsigned long *lenp)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	void *buf = NULL;
++	int resid = 0;
++	int err = -1;
++
++	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
++		return -1;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	if (vnode_getattr(vp, &va, ctx) == 0 && va.va_data_size > 0 &&
++	    va.va_data_size <= DGPU_FW_MAX_BYTES) {
++		buf = dgpu_host_alloc((unsigned long)va.va_data_size);
++	}
++	if (buf != NULL) {
++		if (vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)va.va_data_size, 0, UIO_SYSSPACE, 0,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0 && resid == 0) {
++			*bufp = buf;
++			*lenp = (unsigned long)va.va_data_size;
++			err = 0;
++		} else {
++			dgpu_host_free(buf);
++		}
++	}
++	vnode_put(vp);
++	return err;
++}
++
+ static const char *
+ fw_section_type_name(uint32_t t)
+ {
+@@ -668,7 +712,12 @@ dgpu_thread(void *arg __unused, wait_result_t wr __unused)
+ 	sleep_ms(15000);
+ 	LOG("starting power-on");
+ 	if (dgpu_stage1_power_and_probe() && dgpu_lvl >= DGPU_LVL_FWPARSE) {
++		/* informational: reads <fw dir>/rgx.fw, which may be another DDK version */
+ 		(void)dgpu_stage2_parse_fw();
++		if (dgpu_lvl >= DGPU_LVL_SERVICES && hw_pbvnc == RGX_EXPECTED_BVNC_PACKED) {
++			dandelion_pvr_bringup(dgpu_lvl, MFG_DOMA_PA, MFG_DOMA_SIZE,
++			    (dgpu_clk26m ? 26000u : dgpu_freq_khz) * 1000u, dgpu_fw_dir);
++		}
+ 	}
+ 	LOG("bring-up thread finished (%s)", dgpu_state_str);
+ 	thread_terminate(current_thread());
+diff --git a/dandelion_ddk/port/build.sh b/dandelion_ddk/port/build.sh
+new file mode 100755
+index 0000000..4e2c0a6
+--- /dev/null
++++ b/dandelion_ddk/port/build.sh
+@@ -0,0 +1,64 @@
++#!/bin/bash
++# Compile the DDK 1.11 services core plus the XNU port layer to arm64 Mach-O and,
++# on macOS, link them into <out dir>/dandelion_ddk.o.
++# usage: build.sh <DDK m1.11ED5425693 dir> <out dir> [CC]
++set -u
++DDK=$(cd "$1" && pwd) || exit 1
++OUT=$2
++CC=${3:-$(command -v xcrun > /dev/null && xcrun -find clang || echo clang)}
++HERE=$(cd "$(dirname "$0")" && pwd)
++mkdir -p "$OUT/obj" "$OUT/gen"
++INC=(-I"$HERE/compat" -I"$HERE/include" -I"$HERE/env")
++for d in hwdefs hwdefs/km include include/public services/include services/include/shared \
++         services/server/devices/rgx services/server/env/linux services/server/include \
++         services/shared/common services/shared/devices/rgx services/shared/include \
++         services/system/include services/system/common services/system/common/env/linux \
++         kernel/drivers/staging/imgtec; do INC+=(-I"$DDK/$d"); done
++for d in "$DDK"/generated/*; do INC+=(-I"$d"); done
++CFLAGS=(-target arm64-apple-macos13.0 -mkernel -ffreestanding -fno-builtin -fno-common
++        -fno-strict-aliasing -mcpu=cortex-a53 -mgeneral-regs-only -mno-outline-atomics -O2
++        -D__KERNEL__ -D__linux__ -nostdinc -isystem "$($CC -print-resource-dir)/include"
++        -include "$HERE/include/dgpu_config.h" -include "$HERE/include/dgpu_prefix.h"
++        -Wno-everything -Werror=implicit-function-declaration -Werror=int-conversion
++        -Werror=incompatible-pointer-types -Werror=return-type)
++compile() {	# src objname extra-flags...
++	local src=$1 obj=$OUT/obj/$2.o; shift 2
++	"$CC" "${CFLAGS[@]}" "$@" "${INC[@]}" -c "$src" -o "$obj" 2> "$obj.log" ||
++		{ echo "FAIL $src"; head -40 "$obj.log"; touch "$OUT/failed"; }
++}
++rm -f "$OUT"/obj/*
++rm -f "$OUT/failed"
++running=0
++jobs_max=$(getconf _NPROCESSORS_ONLN)
++while read -r f; do
++	extra=()
++	# img-pvr connects with SUPPORT_BUFFER_SYNC in its build options (as the stock
++	# kernel has); the firmware does not. Only the CONNECT comparison needs it.
++	case $f in
++	*/srvcore.c) extra=(-DSUPPORT_BUFFER_SYNC);;
++	# MediaTek added a platform power hook to this one file; give it a dummy
++	*/pvr_notifier.c) extra=(-Dg_use_id=dgpu_mtkpp_id -DMTKPP_ID_FW=0 -DMTKPP_ID_SHOT_FW=1 -include "$HERE/include/dgpu_mtkpp.h");;
++	esac
++	src=$DDK/$f
++	case $f in
++	# The MIPS firmware MMU takes 4 KiB or 64 KiB pages, XNU uses 16 KiB.
++	*/rgxinit.c)
++		src=$OUT/gen/rgxinit.c
++		python3 -I "$HERE/gen-rgxinit.py" "$DDK/$f" "$src" || exit 1
++		extra=(-I"$DDK/services/server/devices/rgx");;
++	esac
++	compile "$src" "$(basename "${f%.c}")" ${extra[@]+"${extra[@]}"} &
++	# batches rather than "wait -n": macOS ships bash 3.2
++	running=$((running + 1))
++	if [ "$running" -ge "$jobs_max" ]; then wait; running=0; fi
++done < "$HERE/ddk-files.txt"
++for f in "$HERE"/env/*.c; do compile "$f" "dgpu_$(basename "${f%.c}")" -Wall -Wno-unused -Werror=format & done
++wait
++[ -e "$OUT/failed" ] && exit 1
++
++# One relocatable object that only exports the entry points, so that the DDK's
++# many global names cannot collide with the kernel's.
++if command -v xcrun > /dev/null; then
++	xcrun ld -r -arch arm64 -exported_symbols_list "$HERE/exports.txt" \
++		-o "$OUT/dandelion_ddk.o" "$OUT"/obj/*.o || exit 1
++fi
+diff --git a/dandelion_ddk/port/compat/asm/current.h b/dandelion_ddk/port/compat/asm/current.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/asm/current.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/assert.h b/dandelion_ddk/port/compat/assert.h
+new file mode 100644
+index 0000000..5c6205b
+--- /dev/null
++++ b/dandelion_ddk/port/compat/assert.h
+@@ -0,0 +1 @@
++#define assert(x) ((void)0)
+diff --git a/dandelion_ddk/port/compat/inttypes.h b/dandelion_ddk/port/compat/inttypes.h
+new file mode 100644
+index 0000000..9105115
+--- /dev/null
++++ b/dandelion_ddk/port/compat/inttypes.h
+@@ -0,0 +1,11 @@
++#include "dgpu_linux.h"
++#define PRIu32 "u"
++#define PRIu64 "llu"
++#define PRIx32 "x"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#define PRIX32 "X"
++#define PRId32 "d"
++#define PRId64 "lld"
++#define PRIi32 "i"
++#define PRIi64 "lli"
+diff --git a/dandelion_ddk/port/compat/linux/atomic.h b/dandelion_ddk/port/compat/linux/atomic.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/atomic.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/bug.h b/dandelion_ddk/port/compat/linux/bug.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/bug.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/compiler.h b/dandelion_ddk/port/compat/linux/compiler.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/compiler.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/ctype.h b/dandelion_ddk/port/compat/linux/ctype.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/ctype.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/device.h b/dandelion_ddk/port/compat/linux/device.h
+new file mode 100644
+index 0000000..fb19e22
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/device.h
+@@ -0,0 +1,8 @@
++#include "dgpu_linux.h"
++struct device;
++#ifndef _IOW
++#define _IOW(a, b, c) 0
++#define _IOWR(a, b, c) 0
++#define _IOR(a, b, c) 0
++#define _IO(a, b) 0
++#endif
+diff --git a/dandelion_ddk/port/compat/linux/dma-buf.h b/dandelion_ddk/port/compat/linux/dma-buf.h
+new file mode 100644
+index 0000000..429458e
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/dma-buf.h
+@@ -0,0 +1,2 @@
++#include "dgpu_linux.h"
++struct dma_buf;
+diff --git a/dandelion_ddk/port/compat/linux/highmem.h b/dandelion_ddk/port/compat/linux/highmem.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/highmem.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/io.h b/dandelion_ddk/port/compat/linux/io.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/io.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/ioctl.h b/dandelion_ddk/port/compat/linux/ioctl.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/ioctl.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/kernel.h b/dandelion_ddk/port/compat/linux/kernel.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/kernel.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/mm.h b/dandelion_ddk/port/compat/linux/mm.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/mm.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/moduleparam.h b/dandelion_ddk/port/compat/linux/moduleparam.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/moduleparam.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/mutex.h b/dandelion_ddk/port/compat/linux/mutex.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/mutex.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/nospec.h b/dandelion_ddk/port/compat/linux/nospec.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/nospec.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/sched.h b/dandelion_ddk/port/compat/linux/sched.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/sched.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/slab.h b/dandelion_ddk/port/compat/linux/slab.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/slab.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/stddef.h b/dandelion_ddk/port/compat/linux/stddef.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/stddef.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/string.h b/dandelion_ddk/port/compat/linux/string.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/string.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/types.h b/dandelion_ddk/port/compat/linux/types.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/types.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/uaccess.h b/dandelion_ddk/port/compat/linux/uaccess.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/uaccess.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/compat/linux/version.h b/dandelion_ddk/port/compat/linux/version.h
+new file mode 100644
+index 0000000..11e5140
+--- /dev/null
++++ b/dandelion_ddk/port/compat/linux/version.h
+@@ -0,0 +1 @@
++#include "dgpu_linux.h"
+diff --git a/dandelion_ddk/port/ddk-files.txt b/dandelion_ddk/port/ddk-files.txt
+new file mode 100644
+index 0000000..ac9c437
+--- /dev/null
++++ b/dandelion_ddk/port/ddk-files.txt
+@@ -0,0 +1,93 @@
++generated/cache_bridge/server_cache_bridge.c
++generated/cache_bridge/client_cache_direct_bridge.c
++generated/rgxta3d_bridge/server_rgxta3d_bridge.c
++generated/sync_bridge/client_sync_direct_bridge.c
++generated/sync_bridge/server_sync_bridge.c
++generated/synctracking_bridge/client_synctracking_direct_bridge.c
++generated/synctracking_bridge/server_synctracking_bridge.c
++generated/srvcore_bridge/server_srvcore_bridge.c
++generated/devicememhistory_bridge/client_devicememhistory_direct_bridge.c
++generated/devicememhistory_bridge/server_devicememhistory_bridge.c
++generated/rgxcmp_bridge/server_rgxcmp_bridge.c
++generated/rgxhwperf_bridge/server_rgxhwperf_bridge.c
++generated/rgxfwdbg_bridge/server_rgxfwdbg_bridge.c
++generated/rgxbreakpoint_bridge/server_rgxbreakpoint_bridge.c
++generated/rgxregconfig_bridge/server_rgxregconfig_bridge.c
++generated/htbuffer_bridge/client_htbuffer_direct_bridge.c
++generated/htbuffer_bridge/server_htbuffer_bridge.c
++generated/cmm_bridge/server_cmm_bridge.c
++generated/rgxtq_bridge/server_rgxtq_bridge.c
++generated/mm_bridge/client_mm_direct_bridge.c
++generated/mm_bridge/server_mm_bridge.c
++generated/rgxkicksync_bridge/server_rgxkicksync_bridge.c
++generated/pvrtl_bridge/server_pvrtl_bridge.c
++generated/pvrtl_bridge/client_pvrtl_direct_bridge.c
++generated/rgxsignals_bridge/server_rgxsignals_bridge.c
++generated/rgxtq2_bridge/server_rgxtq2_bridge.c
++generated/dmabuf_bridge/server_dmabuf_bridge.c
++services/server/devices/rgx/rgxutils.c
++services/server/devices/rgx/rgxhwperf.c
++services/server/devices/rgx/rgxfwimageutils.c
++services/server/devices/rgx/rgxfwutils.c
++services/server/devices/rgx/rgxmem.c
++services/server/devices/rgx/rgxccb.c
++services/server/devices/rgx/rgxmmuinit.c
++services/server/devices/rgx/rgxtransfer.c
++services/server/devices/rgx/rgxbreakpoint.c
++services/server/devices/rgx/rgxmipsmmuinit.c
++services/server/devices/rgx/rgxinit.c
++services/server/devices/rgx/rgxsignals.c
++services/server/devices/rgx/rgxlayer_impl.c
++services/server/devices/rgx/rgxtimecorr.c
++services/server/devices/rgx/rgxtdmtransfer.c
++services/server/devices/rgx/rgxbvnc.c
++services/server/devices/rgx/rgxdebug.c
++services/server/devices/rgx/rgxfwdbg.c
++services/server/devices/rgx/rgxta3d.c
++services/server/devices/rgx/rgxkicksync.c
++services/server/devices/rgx/rgxsrvinit.c
++services/server/devices/rgx/rgxregconfig.c
++services/server/devices/rgx/rgxcompute.c
++services/server/devices/rgx/rgxstartstop.c
++services/server/devices/rgx/rgxpower.c
++services/server/devices/rgx/rgxsyncutils.c
++services/server/common/power.c
++services/server/common/physmem_tdsecbuf.c
++services/server/common/info_page_km.c
++services/server/common/devicemem_server.c
++services/server/common/tlstream.c
++services/server/common/physmem_hostmem.c
++services/server/common/pvrsrv_pool.c
++services/server/common/cache_km.c
++services/server/common/htbserver.c
++services/server/common/tlintern.c
++services/server/common/mmu_common.c
++services/server/common/pvr_notifier.c
++services/server/common/pvrsrv_bridge_init.c
++services/server/common/devicemem_history_server.c
++services/server/common/physmem.c
++services/server/common/tlserver.c
++services/server/common/physheap.c
++services/server/common/handle.c
++services/server/common/srvcore.c
++services/server/common/process_stats.c
++services/server/common/connection_server.c
++services/server/common/pmr.c
++services/server/common/devicemem_heapcfg.c
++services/server/common/sync_server.c
++services/server/common/sync_checkpoint.c
++services/server/common/lists.c
++services/server/common/physmem_lma.c
++services/server/common/pvrsrv.c
++services/shared/devices/rgx/rgx_hwperf_table.c
++services/shared/common/devicemem_utils.c
++services/shared/common/hash.c
++services/shared/common/ra.c
++services/shared/common/sync.c
++services/shared/common/uniq_key_splay_tree.c
++services/shared/common/tlclient.c
++services/shared/common/devicemem.c
++services/shared/common/htbuffer.c
++services/shared/common/mem_utils.c
++services/shared/common/pvrsrv_error.c
++services/server/env/linux/osmmap_stub.c
+diff --git a/dandelion_ddk/port/env/dgpu_api.h b/dandelion_ddk/port/env/dgpu_api.h
+new file mode 100644
+index 0000000..3e8101b
+--- /dev/null
++++ b/dandelion_ddk/port/env/dgpu_api.h
+@@ -0,0 +1,48 @@
++/*
++ * Entry points of the linked DDK object, called by XNU code. All return 0 on
++ * success unless noted; non-zero values are PVRSRV_ERROR codes.
++ */
++#ifndef DGPU_API_H
++#define DGPU_API_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct dgpu_params {
++	unsigned long long regs_phys;
++	unsigned int regs_size;
++	unsigned int irq;
++	unsigned int core_clock_hz;
++	const char *fw_dir;
++};
++
++int dgpu_ddk_create(const struct dgpu_params *params);	/* services + device node */
++int dgpu_ddk_initialise(void);				/* firmware load and boot */
++int dgpu_ddk_selftest(void);				/* KCCB and a fenced kick */
++const char *dgpu_ddk_error_string(int err);
++
++/* one connection per userspace client */
++int dgpu_ddk_open(void **conn);
++void dgpu_ddk_close(void *conn);
++int dgpu_ddk_bridge(void *conn, unsigned int bridge_id, unsigned int func_id,
++    unsigned long long in_uptr, unsigned int in_size,
++    unsigned long long out_uptr, unsigned int out_size);
++
++/* map a PMR: returns its backing pages; release the reference after unmapping */
++int dgpu_ddk_pmr_acquire(void *conn, unsigned long long handle, void **ref,
++    void **pages, unsigned long long *size);
++void dgpu_ddk_pmr_release(void *ref);
++
++/* fences and timelines are small positive integers; -1 means none */
++int dgpu_ddk_timeline_create(void *conn, int *timeline);
++int dgpu_ddk_timeline_destroy(void *conn, int timeline);
++int dgpu_ddk_fence_wait(void *conn, int fence, unsigned int timeout_ms); /* 0 signalled, 1 timeout, 2 error */
++int dgpu_ddk_fence_merge(void *conn, int fence_a, int fence_b, int *merged);
++int dgpu_ddk_fence_dup(void *conn, int fence, int *copy);
++int dgpu_ddk_fence_close(void *conn, int fence);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/dandelion_ddk/port/env/dgpu_os.h b/dandelion_ddk/port/env/dgpu_os.h
+new file mode 100644
+index 0000000..f6de71b
+--- /dev/null
++++ b/dandelion_ddk/port/env/dgpu_os.h
+@@ -0,0 +1,65 @@
++/*
++ * Host services the DDK OS layer needs. Implemented for XNU in
++ * xnu/dandelion_pvr.cpp. Plain C types only: this header is included both by the
++ * freestanding DDK objects and by XNU code.
++ */
++#ifndef DGPU_OS_H
++#define DGPU_OS_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef void (*dgpu_thread_fn)(void *arg);
++
++/* kernel heap; allocations are zeroed */
++void *dgpu_host_alloc(unsigned long size);
++void dgpu_host_free(void *p);
++
++unsigned long long dgpu_host_time_ns(void);
++void dgpu_host_sleep_ms(unsigned int ms);
++void dgpu_host_delay_us(unsigned int us);
++void dgpu_host_yield(void);
++
++void *dgpu_host_lock_alloc(void);
++void dgpu_host_lock_free(void *lock);
++void dgpu_host_lock(void *lock);
++void dgpu_host_unlock(void *lock);
++int dgpu_host_trylock(void *lock);	/* 1 if taken */
++
++/* sequence-numbered events: read the sequence, then wait for it to change */
++void *dgpu_host_event_alloc(void);
++void dgpu_host_event_free(void *ev);
++unsigned long long dgpu_host_event_seq(void *ev);
++int dgpu_host_event_wait(void *ev, unsigned long long seq, unsigned long long timeout_us); /* 0 signalled, 1 timeout */
++void dgpu_host_event_signal(void *ev);
++
++void *dgpu_host_thread_start(dgpu_thread_fn fn, void *arg, const char *name);
++int dgpu_host_thread_join(void *thread, unsigned int timeout_ms); /* 0: exited and handle freed */
++
++int dgpu_host_pid(void);
++unsigned long dgpu_host_tid(void);
++void dgpu_host_proc_name(char *buf, int len);
++
++int dgpu_host_copyin(const void *user, void *kernel, unsigned long size);   /* 0 ok */
++int dgpu_host_copyout(const void *kernel, void *user, unsigned long size);  /* 0 ok */
++
++/* wired, zeroed, write-combined pages that the GPU can address */
++void *dgpu_host_pages_alloc(unsigned long long size, int contiguous);
++void dgpu_host_pages_free(void *pages);
++void *dgpu_host_pages_kva(void *pages);
++unsigned long long dgpu_host_pages_phys(void *pages, unsigned long long offset);
++
++void *dgpu_host_iomap(unsigned long long phys, unsigned long size);
++unsigned long long dgpu_host_ram_size(void);
++
++/* whole file into a dgpu_host_alloc buffer; 0 ok */
++int dgpu_host_read_file(const char *path, void **buf, unsigned long *len);
++
++void dgpu_host_log(const char *line);	/* one line, no newline */
++void dgpu_host_panic(const char *msg);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/dandelion_ddk/port/env/internal.h b/dandelion_ddk/port/env/internal.h
+new file mode 100644
+index 0000000..39515da
+--- /dev/null
++++ b/dandelion_ddk/port/env/internal.h
+@@ -0,0 +1,27 @@
++/* Shared by the files of the DDK OS layer. */
++#ifndef DGPU_INTERNAL_H
++#define DGPU_INTERNAL_H
++
++#include "dgpu_os.h"
++#include "dgpu_api.h"
++#include "img_types.h"
++#include "img_defs.h"
++#include "pvrsrv_error.h"
++#include "pvr_debug.h"
++#include "device.h"
++#include "connection_server.h"
++
++extern struct dgpu_params dgpu_params;
++
++void dgpu_log(const char *fmt, ...) __printf(1, 2);
++
++void dgpu_irq_poke(void);		/* work was submitted: poll quickly */
++
++PVRSRV_ERROR dgpu_fence_init(void);
++void dgpu_fence_close_connection(void *conn);
++void dgpu_fence_bridge_enter(void *conn);
++void dgpu_fence_bridge_exit(void);
++
++void *dgpu_pmr_pages(PMR *psPMR);	/* NULL if not allocated by this layer */
++
++#endif
+diff --git a/dandelion_ddk/port/env/main.c b/dandelion_ddk/port/env/main.c
+new file mode 100644
+index 0000000..8cc498c
+--- /dev/null
++++ b/dandelion_ddk/port/env/main.c
+@@ -0,0 +1,334 @@
++/* Driver bring-up stages, the self-test and the per-client entry points. */
++#include "internal.h"
++#include "osfunc.h"
++#include "pvrsrv.h"
++#include "srvcore.h"
++#include "pvr_bridge.h"
++#include "handle.h"
++#include "pmr.h"
++#include "physmem.h"
++#include "devicemem_server.h"
++#include "devicemem_heapcfg.h"
++#include "rgxdevice.h"
++#include "rgxfwutils.h"
++#include "rgxkicksync.h"
++#include "rgx_heaps.h"
++#include "pvrsrv_sync_km.h"
++
++static PVRSRV_DEVICE_NODE *gpsNode;
++static char gszFWDir[128];
++static int giOSDevice;	/* an address to stand for the OS device */
++
++PVRSRV_DEVICE_NODE *OSGetDevData(CONNECTION_DATA *psConnection)
++{
++	return gpsNode;
++}
++
++const char *dgpu_ddk_error_string(int err)
++{
++	return PVRSRVGetErrorString((PVRSRV_ERROR)err);
++}
++
++static int step(const char *what, PVRSRV_ERROR eError)
++{
++	if (eError != PVRSRV_OK)
++	{
++		dgpu_log("FAIL %s: %s", what, PVRSRVGetErrorString(eError));
++	}
++	else
++	{
++		dgpu_log("ok %s", what);
++	}
++	return eError;
++}
++
++#define STEP(what, call) do { eError = (call); if (step(what, eError)) goto out; } while (0)
++
++int dgpu_ddk_create(const struct dgpu_params *params)
++{
++	PVRSRV_ERROR eError;
++
++	dgpu_params = *params;
++	strlcpy(gszFWDir, params->fw_dir, sizeof(gszFWDir));
++	dgpu_params.fw_dir = gszFWDir;
++
++	STEP("services init", PVRSRVDriverInit());
++	STEP("device create", PVRSRVDeviceCreate(&giOSDevice, 0, &gpsNode));
++	STEP("fence sync init", dgpu_fence_init());
++out:
++	return eError;
++}
++
++int dgpu_ddk_initialise(void)
++{
++	PVRSRV_ERROR eError;
++
++	if (gpsNode == NULL)
++	{
++		return PVRSRV_ERROR_INIT_FAILURE;
++	}
++	dgpu_irq_poke();
++	STEP("device initialise (firmware load and boot)", PVRSRVDeviceInitialise(gpsNode));
++	if (gpsNode->eDevState != PVRSRV_DEVICE_STATE_ACTIVE)
++	{
++		eError = PVRSRV_ERROR_INIT_FAILURE;
++		(void)step("device state active", eError);
++	}
++out:
++	return eError;
++}
++
++/* a kernel command: the firmware consuming it shows the KCCB works */
++static PVRSRV_ERROR test_kccb(void)
++{
++	PVRSRV_RGXDEV_INFO *psDevInfo = gpsNode->pvDevice;
++	RGXFWIF_CCB_CTL *psCtl = psDevInfo->psKernelCCBCtl;
++	PVRSRV_ERROR eError;
++	int i;
++
++	eError = RGXFWHealthCheckCmd(psDevInfo);
++	if (eError != PVRSRV_OK)
++	{
++		return eError;
++	}
++	dgpu_irq_poke();
++	for (i = 0; i < 500 && psCtl->ui32ReadOffset != psCtl->ui32WriteOffset; i++)
++	{
++		OSSleepms(1);
++	}
++	dgpu_log("kernel CCB: write %u read %u after %d ms",
++	         psCtl->ui32WriteOffset, psCtl->ui32ReadOffset, i);
++	return psCtl->ui32ReadOffset == psCtl->ui32WriteOffset ? PVRSRV_OK : PVRSRV_ERROR_TIMEOUT;
++}
++
++/* map one page into a client GPU address space with 16 KiB pages */
++static PVRSRV_ERROR test_client_map(CONNECTION_DATA *psConnection, DEVMEMINT_CTX *psCtx)
++{
++	DEVMEMINT_HEAP *psHeap = NULL;
++	DEVMEMINT_RESERVATION *psReservation = NULL;
++	DEVMEMINT_MAPPING *psMapping = NULL;
++	PMR *psPMR = NULL;
++	IMG_CHAR szName[64];
++	IMG_DEV_VIRTADDR sBase;
++	IMG_DEVMEM_SIZE_T uiLength;
++	IMG_UINT32 i, n = 0, uiLog2Page, uiAlign, uiStride, ui32Chunk0 = 0;
++	PVRSRV_ERROR eError;
++
++	STEP("heap count", HeapCfgHeapCount(psConnection, gpsNode, 0, &n));
++	for (i = 0; i < n; i++)
++	{
++		STEP("heap details", HeapCfgHeapDetails(psConnection, gpsNode, 0, i, sizeof(szName),
++		     szName, &sBase, &uiLength, &uiLog2Page, &uiAlign, &uiStride));
++		if (strcmp(szName, RGX_GENERAL_HEAP_IDENT) == 0)
++		{
++			break;
++		}
++	}
++	if (i == n)
++	{
++		eError = PVRSRV_ERROR_NOT_FOUND;
++		(void)step("find general heap", eError);
++		goto out;
++	}
++	dgpu_log("general heap at 0x%llx, page shift %u", sBase.uiAddr, uiLog2Page);
++	STEP("client heap create", DevmemIntHeapCreate(psCtx, sBase, uiLength, uiLog2Page, &psHeap));
++	STEP("buffer alloc", PhysmemNewRamBackedLockedPMR(psConnection, gpsNode, 16384, 16384, 1, 1,
++	     &ui32Chunk0, 14,
++	     PVRSRV_MEMALLOCFLAG_GPU_READABLE | PVRSRV_MEMALLOCFLAG_GPU_WRITEABLE |
++	     PVRSRV_MEMALLOCFLAG_CPU_READABLE | PVRSRV_MEMALLOCFLAG_CPU_WRITEABLE |
++	     PVRSRV_MEMALLOCFLAG_CPU_WRITE_COMBINE,
++	     sizeof("selftest"), "selftest", OSGetCurrentClientProcessIDKM(), &psPMR));
++	STEP("reserve", DevmemIntReserveRange(psHeap, sBase, 16384, &psReservation));
++	STEP("map", DevmemIntMapPMR(psHeap, psReservation, psPMR,
++	     PVRSRV_MEMALLOCFLAG_GPU_READABLE | PVRSRV_MEMALLOCFLAG_GPU_WRITEABLE, &psMapping));
++out:
++	if (psMapping)
++	{
++		(void)DevmemIntUnmapPMR(psMapping);
++	}
++	if (psReservation)
++	{
++		(void)DevmemIntUnreserveRange(psReservation);
++	}
++	if (psPMR)
++	{
++		(void)PMRUnlockSysPhysAddresses(psPMR);
++		(void)PMRUnrefPMR(psPMR);
++	}
++	if (psHeap)
++	{
++		(void)DevmemIntHeapDestroy(psHeap);
++	}
++	return eError;
++}
++
++static PVRSRV_ERROR kick(RGX_SERVER_KICKSYNC_CONTEXT *psKick, int iCheck, int iTimeline, int *piFence)
++{
++	IMG_CHAR szName[PVRSRV_SYNC_NAME_LENGTH] = "dgpu-selftest";
++	PVRSRV_ERROR eError;
++
++	*piFence = PVRSRV_NO_FENCE;
++	eError = PVRSRVRGXKickSyncKM(psKick, 0,
++	                             0, NULL, NULL, NULL,
++	                             0, NULL, NULL, NULL,
++#if defined(SUPPORT_SERVER_SYNC_IMPL)
++	                             0, NULL, NULL,
++#endif
++	                             iCheck, iTimeline, piFence, szName, 0);
++	dgpu_irq_poke();
++	return eError;
++}
++
++/*
++ * Two sync-only jobs through a client CCB, the second waiting on the first: the
++ * same submission path as transfer, compute and 3D jobs, without shaders.
++ */
++static PVRSRV_ERROR test_kick(CONNECTION_DATA *psConnection, IMG_HANDLE hMemCtx)
++{
++	RGX_SERVER_KICKSYNC_CONTEXT *psKick = NULL;
++	int iTimeline = -1, iFirst = -1, iSecond = -1, state, i;
++	PVRSRV_ERROR eError;
++
++	STEP("kicksync context", PVRSRVRGXCreateKickSyncContextKM(psConnection, gpsNode, hMemCtx, 0, &psKick));
++	STEP("timeline", (PVRSRV_ERROR)dgpu_ddk_timeline_create(psConnection, &iTimeline));
++	STEP("kick 1", kick(psKick, PVRSRV_NO_FENCE, iTimeline, &iFirst));
++	STEP("kick 2 (waits on 1)", kick(psKick, iFirst, iTimeline, &iSecond));
++	state = dgpu_ddk_fence_wait(psConnection, iSecond, 2000);
++	dgpu_log("fence state %d (0 signalled, 1 timeout, 2 error)", state);
++	eError = state == 0 ? PVRSRV_OK : PVRSRV_ERROR_TIMEOUT;
++	(void)step("firmware completed both jobs", eError);
++out:
++	if (iFirst > 0)
++	{
++		(void)dgpu_ddk_fence_close(psConnection, iFirst);
++	}
++	if (iSecond > 0)
++	{
++		(void)dgpu_ddk_fence_close(psConnection, iSecond);
++	}
++	if (psKick)
++	{
++		for (i = 0; i < 100 && PVRSRVRGXDestroyKickSyncContextKM(psKick) == PVRSRV_ERROR_RETRY; i++)
++		{
++			OSSleepms(10);
++		}
++	}
++	return eError;
++}
++
++int dgpu_ddk_selftest(void)
++{
++	CONNECTION_DATA *psConnection = NULL;
++	DEVMEMINT_CTX *psCtx = NULL;
++	IMG_HANDLE hMemCtx = NULL;
++	IMG_UINT32 ui32CacheLine;
++	void *conn = NULL;
++	PVRSRV_ERROR eError;
++
++	if (gpsNode == NULL || gpsNode->eDevState != PVRSRV_DEVICE_STATE_ACTIVE)
++	{
++		return PVRSRV_ERROR_INIT_FAILURE;
++	}
++	STEP("kernel CCB round trip", test_kccb());
++	STEP("connect", (PVRSRV_ERROR)dgpu_ddk_open(&conn));
++	psConnection = conn;
++	dgpu_fence_bridge_enter(conn);
++	STEP("memory context", DevmemIntCtxCreate(psConnection, gpsNode, IMG_FALSE, &psCtx,
++	     &hMemCtx, &ui32CacheLine));
++	STEP("client mapping", test_client_map(psConnection, psCtx));
++	STEP("sync job round trip", test_kick(psConnection, hMemCtx));
++out:
++	if (psCtx)
++	{
++		(void)DevmemIntCtxDestroy(psCtx);
++	}
++	if (conn)
++	{
++		dgpu_fence_bridge_exit();
++		dgpu_ddk_close(conn);
++	}
++	dgpu_log("self-test %s", eError == PVRSRV_OK ? "PASSED" : "FAILED");
++	return eError;
++}
++
++int dgpu_ddk_open(void **conn)
++{
++	if (gpsNode == NULL || gpsNode->eDevState != PVRSRV_DEVICE_STATE_ACTIVE)
++	{
++		return PVRSRV_ERROR_INIT_FAILURE;
++	}
++	return PVRSRVConnectionConnect(conn, NULL);
++}
++
++void dgpu_ddk_close(void *conn)
++{
++	dgpu_fence_close_connection(conn);
++	PVRSRVConnectionDisconnect(conn);
++}
++
++int dgpu_ddk_bridge(void *conn, unsigned int bridge_id, unsigned int func_id,
++    unsigned long long in_uptr, unsigned int in_size,
++    unsigned long long out_uptr, unsigned int out_size)
++{
++	PVRSRV_BRIDGE_PACKAGE sPackage = { 0 };
++	PVRSRV_ERROR eError;
++
++	sPackage.ui32BridgeID = bridge_id;
++	sPackage.ui32FunctionID = func_id;
++	sPackage.ui32Size = sizeof(sPackage);
++	sPackage.pvParamIn = (void *)(uintptr_t)in_uptr;
++	sPackage.ui32InBufferSize = in_size;
++	sPackage.pvParamOut = (void *)(uintptr_t)out_uptr;
++	sPackage.ui32OutBufferSize = out_size;
++
++	dgpu_fence_bridge_enter(conn);
++	eError = BridgedDispatchKM(conn, &sPackage);
++	dgpu_fence_bridge_exit();
++	if (bridge_id >= PVRSRV_BRIDGE_RGXTQ)
++	{
++		dgpu_irq_poke();
++	}
++	return eError;
++}
++
++int dgpu_ddk_pmr_acquire(void *conn, unsigned long long handle, void **ref,
++    void **pages, unsigned long long *size)
++{
++	CONNECTION_DATA *psConnection = conn;
++	IMG_HANDLE hPMR = (IMG_HANDLE)(uintptr_t)handle;
++	IMG_DEVMEM_SIZE_T uiSize;
++	PMR *psPMR = NULL;
++	PVRSRV_ERROR eError;
++
++	eError = PVRSRVLookupHandle(psConnection->psHandleBase, (void **)&psPMR, hPMR,
++	                            PVRSRV_HANDLE_TYPE_PHYSMEM_PMR, IMG_TRUE);
++	if (eError != PVRSRV_OK)
++	{
++		return eError;
++	}
++	PMRRefPMR(psPMR);
++	(void)PVRSRVReleaseHandle(psConnection->psHandleBase, hPMR, PVRSRV_HANDLE_TYPE_PHYSMEM_PMR);
++
++	eError = PMRLockSysPhysAddresses(psPMR);
++	if (eError != PVRSRV_OK)
++	{
++		(void)PMRUnrefPMR(psPMR);
++		return eError;
++	}
++	(void)PMR_LogicalSize(psPMR, &uiSize);
++	*pages = dgpu_pmr_pages(psPMR);
++	if (*pages == NULL || PMR_IsSparse(psPMR))
++	{
++		dgpu_ddk_pmr_release(psPMR);
++		return PVRSRV_ERROR_PMR_NOT_PERMITTED;
++	}
++	*ref = psPMR;
++	*size = uiSize;
++	return PVRSRV_OK;
++}
++
++void dgpu_ddk_pmr_release(void *ref)
++{
++	(void)PMRUnlockSysPhysAddresses(ref);
++	(void)PMRUnrefPMR(ref);
++}
+diff --git a/dandelion_ddk/port/env/os_fence.c b/dandelion_ddk/port/env/os_fence.c
+new file mode 100644
+index 0000000..0976eb8
+--- /dev/null
++++ b/dandelion_ddk/port/env/os_fence.c
+@@ -0,0 +1,527 @@
++/*
++ * Native fences without file descriptors. A fence is an id naming a set of sync
++ * checkpoints; a timeline is an id that groups the fences kicked on it. This is
++ * the in-kernel equivalent of pvr_sync_file.c, used through the same
++ * SyncCheckpointRegisterFunctions() hooks.
++ */
++#include "internal.h"
++#include "osfunc.h"
++#include "sync_checkpoint.h"
++#include "sync_checkpoint_external.h"
++#include "pvr_notifier.h"
++#include "pvrsrv_sync_km.h"
++#include "pvr_sync.h"
++#include "../xnu/dandelion_pvr_abi.h"
++
++#define MAX_FENCES	4096
++#define MAX_TIMELINES	256
++#define MAX_POINTS	32	/* checkpoints in one merged fence */
++
++typedef struct
++{
++	PSYNC_CHECKPOINT cp;
++	IMG_BOOL owner;		/* holds the allocation reference */
++} POINT;
++
++typedef struct
++{
++	void *conn;
++	IMG_BOOL ready;		/* visible to userspace */
++	IMG_UINT32 count;
++	POINT points[];
++} FENCE;
++
++#define FENCE_INDEX(id)		((id) - DANDELION_PVR_FENCE_BASE)
++#define TIMELINE_INDEX(id)	((id) - DANDELION_PVR_TIMELINE_BASE)
++#define VALID_FENCE(id)		((id) >= DANDELION_PVR_FENCE_BASE && FENCE_INDEX(id) < MAX_FENCES)
++#define VALID_TIMELINE(id)	((id) >= DANDELION_PVR_TIMELINE_BASE && \
++				 TIMELINE_INDEX(id) < MAX_TIMELINES)
++
++static FENCE *gapsFences[MAX_FENCES];
++static void *gapvTimelines[MAX_TIMELINES];
++static void *ghLock;
++static void *ghEvent;
++static IMG_HANDLE ghNotify;
++
++/*
++ * The connection of the bridge call running on each thread, so that a kick
++ * creates fences owned by its caller.
++ */
++#define MAX_BRIDGE_THREADS 64
++static struct
++{
++	unsigned long tid;
++	void *conn;
++} gasCallers[MAX_BRIDGE_THREADS];
++
++void dgpu_fence_bridge_enter(void *conn)
++{
++	unsigned long tid = dgpu_host_tid();
++	int i;
++
++	dgpu_host_lock(ghLock);
++	for (i = 0; i < MAX_BRIDGE_THREADS; i++)
++	{
++		if (gasCallers[i].tid == 0)
++		{
++			gasCallers[i].tid = tid;
++			gasCallers[i].conn = conn;
++			break;
++		}
++	}
++	dgpu_host_unlock(ghLock);
++}
++
++void dgpu_fence_bridge_exit(void)
++{
++	unsigned long tid = dgpu_host_tid();
++	int i;
++
++	dgpu_host_lock(ghLock);
++	for (i = 0; i < MAX_BRIDGE_THREADS; i++)
++	{
++		if (gasCallers[i].tid == tid)
++		{
++			gasCallers[i].tid = 0;
++			break;
++		}
++	}
++	dgpu_host_unlock(ghLock);
++}
++
++/* lock held */
++static void *current_caller(void)
++{
++	unsigned long tid = dgpu_host_tid();
++	int i;
++
++	for (i = 0; i < MAX_BRIDGE_THREADS; i++)
++	{
++		if (gasCallers[i].tid == tid)
++		{
++			return gasCallers[i].conn;
++		}
++	}
++	return NULL;
++}
++
++/* lock held */
++static FENCE *lookup(void *conn, int id)
++{
++	FENCE *f;
++
++	if (!VALID_FENCE(id))
++	{
++		return NULL;
++	}
++	f = gapsFences[FENCE_INDEX(id)];
++	return (f && f->conn == conn) ? f : NULL;
++}
++
++/* lock held; returns the id or -1 */
++static int publish(FENCE *f)
++{
++	int i;
++
++	for (i = 0; i < MAX_FENCES; i++)
++	{
++		if (gapsFences[i] == NULL)
++		{
++			gapsFences[i] = f;
++			return DANDELION_PVR_FENCE_BASE + i;
++		}
++	}
++	return -1;
++}
++
++static FENCE *fence_alloc(void *conn, IMG_UINT32 count)
++{
++	FENCE *f = dgpu_host_alloc(sizeof(*f) + count * sizeof(POINT));
++
++	if (f)
++	{
++		f->conn = conn;
++		f->count = count;
++	}
++	return f;
++}
++
++static void fence_destroy(FENCE *f)
++{
++	IMG_UINT32 i;
++
++	for (i = 0; i < f->count; i++)
++	{
++		if (f->points[i].owner)
++		{
++			SyncCheckpointFree(f->points[i].cp);
++		}
++		else
++		{
++			SyncCheckpointDropRef(f->points[i].cp);
++		}
++	}
++	dgpu_host_free(f);
++}
++
++static PVRSRV_ERROR ResolveFence(PSYNC_CHECKPOINT_CONTEXT psContext, PVRSRV_FENCE hFence,
++		IMG_UINT32 *pui32Num, PSYNC_CHECKPOINT **papsOut, IMG_UINT64 *pui64UID)
++{
++	PSYNC_CHECKPOINT *list = NULL;
++	IMG_UINT32 i, n = 0;
++	FENCE *f;
++
++	*pui32Num = 0;
++	*papsOut = NULL;
++	*pui64UID = 0;
++	if (hFence < 0)
++	{
++		return PVRSRV_OK;
++	}
++
++	dgpu_host_lock(ghLock);
++	f = lookup(current_caller(), hFence);
++	if (f == NULL)
++	{
++		dgpu_host_unlock(ghLock);
++		return PVRSRV_ERROR_HANDLE_NOT_FOUND;
++	}
++	list = dgpu_host_alloc(f->count * sizeof(*list) + 1);
++	if (list == NULL)
++	{
++		dgpu_host_unlock(ghLock);
++		return PVRSRV_ERROR_OUT_OF_MEMORY;
++	}
++	for (i = 0; i < f->count; i++)
++	{
++		if (!SyncCheckpointIsSignalled(f->points[i].cp, PVRSRV_FENCE_FLAG_NONE))
++		{
++			SyncCheckpointTakeRef(f->points[i].cp);	/* dropped by the kick */
++			list[n++] = f->points[i].cp;
++		}
++	}
++	dgpu_host_unlock(ghLock);
++
++	if (n == 0)
++	{
++		dgpu_host_free(list);
++		list = NULL;
++	}
++	*pui32Num = n;
++	*papsOut = list;
++	*pui64UID = (IMG_UINT64)hFence;
++	return PVRSRV_OK;
++}
++
++static PVRSRV_ERROR CreateFence(const char *pszName, PVRSRV_TIMELINE iTimeline,
++		PSYNC_CHECKPOINT_CONTEXT psContext, PVRSRV_FENCE *piFence, IMG_UINT64 *pui64UID,
++		void **ppvFinaliseData, PSYNC_CHECKPOINT *ppsCheckpoint,
++		void **ppvTimelineSync, IMG_UINT32 *pui32TimelineValue)
++{
++	void *conn;
++	FENCE *f;
++	PVRSRV_ERROR eError;
++	int id;
++
++	dgpu_host_lock(ghLock);
++	conn = current_caller();
++	if (!VALID_TIMELINE(iTimeline) || gapvTimelines[TIMELINE_INDEX(iTimeline)] != conn ||
++	    conn == NULL)
++	{
++		dgpu_host_unlock(ghLock);
++		return PVRSRV_ERROR_INVALID_PARAMS;
++	}
++	dgpu_host_unlock(ghLock);
++
++	f = fence_alloc(conn, 1);
++	if (f == NULL)
++	{
++		return PVRSRV_ERROR_OUT_OF_MEMORY;
++	}
++	eError = SyncCheckpointAlloc(psContext, iTimeline, PVRSRV_NO_FENCE, pszName, &f->points[0].cp);
++	if (eError != PVRSRV_OK)
++	{
++		dgpu_host_free(f);
++		return eError;
++	}
++	f->points[0].owner = IMG_TRUE;
++
++	dgpu_host_lock(ghLock);
++	id = publish(f);
++	dgpu_host_unlock(ghLock);
++	if (id < 0)
++	{
++		fence_destroy(f);
++		return PVRSRV_ERROR_UNABLE_TO_ADD_HANDLE;
++	}
++
++	*piFence = id;
++	*pui64UID = (IMG_UINT64)id;
++	*ppvFinaliseData = f;
++	*ppsCheckpoint = f->points[0].cp;
++	if (ppvTimelineSync)
++	{
++		*ppvTimelineSync = NULL;
++	}
++	if (pui32TimelineValue)
++	{
++		*pui32TimelineValue = 0;
++	}
++	return PVRSRV_OK;
++}
++
++static PVRSRV_ERROR RollbackFence(PVRSRV_FENCE iFence, void *pvData)
++{
++	FENCE *f = NULL;
++
++	dgpu_host_lock(ghLock);
++	if (VALID_FENCE(iFence) && gapsFences[FENCE_INDEX(iFence)] == pvData)
++	{
++		f = pvData;
++		gapsFences[FENCE_INDEX(iFence)] = NULL;
++	}
++	dgpu_host_unlock(ghLock);
++	if (f == NULL)
++	{
++		return PVRSRV_ERROR_INVALID_PARAMS;
++	}
++	fence_destroy(f);
++	return PVRSRV_OK;
++}
++
++static PVRSRV_ERROR FinaliseFence(PVRSRV_FENCE iFence, void *pvData)
++{
++	FENCE *f = pvData;
++
++	f->ready = IMG_TRUE;
++	return PVRSRV_OK;
++}
++
++static void FreeCheckpointList(void *pvList) { dgpu_host_free(pvList); }
++static void NoHWUpdate(void *pvPrivate) {}
++static IMG_UINT32 DumpStalled(IMG_UINT32 ui32Count, IMG_UINT32 *pui32Addrs)
++{
++	dgpu_log("%u fence checkpoints stalled", ui32Count);
++	return 0;
++}
++
++static PFN_SYNC_CHECKPOINT_STRUCT gsFenceFuncs = {
++	.pfnFenceResolve = ResolveFence,
++	.pfnFenceCreate = CreateFence,
++	.pfnFenceDataRollback = RollbackFence,
++	.pfnFenceFinalise = FinaliseFence,
++	.pfnNoHWUpdateTimelines = NoHWUpdate,
++	.pfnFreeCheckpointListMem = FreeCheckpointList,
++	.pfnDumpInfoOnStalledUFOs = DumpStalled,
++	.pszImplName = "dandelion",
++};
++
++static void CmdComplete(PVRSRV_CMDCOMP_HANDLE hHandle)
++{
++	dgpu_host_event_signal(ghEvent);
++}
++
++PVRSRV_ERROR dgpu_fence_init(void)
++{
++	PVRSRV_ERROR eError;
++
++	ghLock = dgpu_host_lock_alloc();
++	ghEvent = dgpu_host_event_alloc();
++	if (ghLock == NULL || ghEvent == NULL)
++	{
++		return PVRSRV_ERROR_OUT_OF_MEMORY;
++	}
++	eError = SyncCheckpointRegisterFunctions(&gsFenceFuncs);
++	if (eError != PVRSRV_OK)
++	{
++		return eError;
++	}
++	return PVRSRVRegisterCmdCompleteNotify(&ghNotify, CmdComplete, &ghNotify);
++}
++
++/* software timelines are only used by clients we do not support */
++PVRSRV_ERROR pvr_sync_sw_timeline_get(int iTimeline, void **ppvTimeline) { return PVRSRV_ERROR_NOT_SUPPORTED; }
++PVRSRV_ERROR pvr_sync_sw_timeline_advance(void *pvTimeline, u64 *pui64Idx) { return PVRSRV_ERROR_NOT_SUPPORTED; }
++PVRSRV_ERROR pvr_sync_sw_timeline_release(void *pvTimeline) { return PVRSRV_ERROR_NOT_SUPPORTED; }
++
++/* ---- userspace operations ------------------------------------------------ */
++
++int dgpu_ddk_timeline_create(void *conn, int *timeline)
++{
++	int i, ret = PVRSRV_ERROR_UNABLE_TO_ADD_HANDLE;
++
++	dgpu_host_lock(ghLock);
++	for (i = 0; i < MAX_TIMELINES; i++)
++	{
++		if (gapvTimelines[i] == NULL)
++		{
++			gapvTimelines[i] = conn;
++			*timeline = DANDELION_PVR_TIMELINE_BASE + i;
++			ret = PVRSRV_OK;
++			break;
++		}
++	}
++	dgpu_host_unlock(ghLock);
++	return ret;
++}
++
++int dgpu_ddk_timeline_destroy(void *conn, int timeline)
++{
++	int ret = PVRSRV_ERROR_INVALID_PARAMS;
++
++	dgpu_host_lock(ghLock);
++	if (VALID_TIMELINE(timeline) && gapvTimelines[TIMELINE_INDEX(timeline)] == conn)
++	{
++		gapvTimelines[TIMELINE_INDEX(timeline)] = NULL;
++		ret = PVRSRV_OK;
++	}
++	dgpu_host_unlock(ghLock);
++	return ret;
++}
++
++/* lock held: 0 signalled, 1 pending, 2 errored */
++static int fence_state(FENCE *f)
++{
++	IMG_UINT32 i;
++	int state = 0;
++
++	for (i = 0; i < f->count; i++)
++	{
++		if (SyncCheckpointIsErrored(f->points[i].cp, PVRSRV_FENCE_FLAG_NONE))
++		{
++			return 2;
++		}
++		if (!SyncCheckpointIsSignalled(f->points[i].cp, PVRSRV_FENCE_FLAG_NONE))
++		{
++			state = 1;
++		}
++	}
++	return state;
++}
++
++int dgpu_ddk_fence_wait(void *conn, int fence, unsigned int timeout_ms)
++{
++	unsigned long long end = dgpu_host_time_ns() + (unsigned long long)timeout_ms * 1000000ULL;
++
++	for (;;)
++	{
++		unsigned long long seq = dgpu_host_event_seq(ghEvent);
++		FENCE *f;
++		int state;
++
++		dgpu_host_lock(ghLock);
++		f = lookup(conn, fence);
++		state = f ? fence_state(f) : 2;
++		dgpu_host_unlock(ghLock);
++
++		if (state != 1)
++		{
++			return state;
++		}
++		if (dgpu_host_time_ns() >= end)
++		{
++			return 1;
++		}
++		dgpu_irq_poke();
++		/* the short timeout covers a completion that raced the notify */
++		dgpu_host_event_wait(ghEvent, seq, 2000);
++	}
++}
++
++/* copy the points of one or two fences into a new one */
++static int combine(void *conn, int a, int b, int *out)
++{
++	FENCE *fa, *fb, *f = NULL;
++	IMG_UINT32 i, n = 0;
++	int id = -1;
++
++	dgpu_host_lock(ghLock);
++	fa = lookup(conn, a);
++	fb = (b >= 0) ? lookup(conn, b) : NULL;
++	if (fa && (b < 0 || fb) && fa->count + (fb ? fb->count : 0) <= 2 * MAX_POINTS)
++	{
++		f = fence_alloc(conn, fa->count + (fb ? fb->count : 0));
++	}
++	if (f)
++	{
++		FENCE *src[2] = { fa, fb };
++		int s;
++
++		for (s = 0; s < 2; s++)
++		{
++			for (i = 0; src[s] && i < src[s]->count; i++)
++			{
++				PSYNC_CHECKPOINT cp = src[s]->points[i].cp;
++
++				/* signalled points need no tracking, except to keep one */
++				if (SyncCheckpointIsSignalled(cp, PVRSRV_FENCE_FLAG_NONE) && n > 0)
++				{
++					continue;
++				}
++				SyncCheckpointTakeRef(cp);
++				f->points[n++].cp = cp;
++			}
++		}
++		f->count = n;
++		f->ready = IMG_TRUE;
++		if (n <= MAX_POINTS)
++		{
++			id = publish(f);
++		}
++	}
++	dgpu_host_unlock(ghLock);
++
++	if (id < 0)
++	{
++		if (f)
++		{
++			fence_destroy(f);
++		}
++		return PVRSRV_ERROR_INVALID_PARAMS;
++	}
++	*out = id;
++	return PVRSRV_OK;
++}
++
++int dgpu_ddk_fence_merge(void *conn, int a, int b, int *merged)
++{
++	return combine(conn, a, b, merged);
++}
++
++int dgpu_ddk_fence_dup(void *conn, int fence, int *copy)
++{
++	return combine(conn, fence, -1, copy);
++}
++
++int dgpu_ddk_fence_close(void *conn, int fence)
++{
++	FENCE *f;
++
++	dgpu_host_lock(ghLock);
++	f = lookup(conn, fence);
++	if (f)
++	{
++		gapsFences[FENCE_INDEX(fence)] = NULL;
++	}
++	dgpu_host_unlock(ghLock);
++	if (f == NULL)
++	{
++		return PVRSRV_ERROR_HANDLE_NOT_FOUND;
++	}
++	fence_destroy(f);
++	return PVRSRV_OK;
++}
++
++void dgpu_fence_close_connection(void *conn)
++{
++	int i;
++
++	for (i = 0; i < MAX_FENCES; i++)
++	{
++		(void)dgpu_ddk_fence_close(conn, DANDELION_PVR_FENCE_BASE + i);
++	}
++	for (i = 0; i < MAX_TIMELINES; i++)
++	{
++		(void)dgpu_ddk_timeline_destroy(conn, DANDELION_PVR_TIMELINE_BASE + i);
++	}
++}
+diff --git a/dandelion_ddk/port/env/os_handle.c b/dandelion_ddk/port/env/os_handle.c
+new file mode 100644
+index 0000000..ab51fc0
+--- /dev/null
++++ b/dandelion_ddk/port/env/os_handle.c
+@@ -0,0 +1,162 @@
++/* Handle tables: a growable array in place of the Linux IDR. Handle = index + 1. */
++#include "internal.h"
++#include "handle_impl.h"
++
++#define DGPU_HANDLE_MAX 65536U
++
++struct _HANDLE_IMPL_BASE_
++{
++	void **slots;
++	IMG_UINT32 capacity;
++	IMG_UINT32 hint;	/* no free slot below this index */
++};
++
++static PVRSRV_ERROR AcquireHandle(HANDLE_IMPL_BASE *b, IMG_HANDLE *phHandle, void *pvData)
++{
++	IMG_UINT32 i;
++
++	if (pvData == NULL)
++	{
++		return PVRSRV_ERROR_INVALID_PARAMS;
++	}
++	for (i = b->hint; i < b->capacity && b->slots[i]; i++)
++	{
++	}
++	if (i == b->capacity)
++	{
++		IMG_UINT32 grown = b->capacity ? b->capacity * 2 : 64;
++		void **slots;
++
++		if (grown > DGPU_HANDLE_MAX)
++		{
++			return PVRSRV_ERROR_UNABLE_TO_ADD_HANDLE;
++		}
++		slots = dgpu_host_alloc(grown * sizeof(*slots));
++		if (slots == NULL)
++		{
++			return PVRSRV_ERROR_OUT_OF_MEMORY;
++		}
++		if (b->slots)
++		{
++			memcpy(slots, b->slots, b->capacity * sizeof(*slots));
++			dgpu_host_free(b->slots);
++		}
++		b->slots = slots;
++		b->capacity = grown;
++	}
++	b->slots[i] = pvData;
++	b->hint = i + 1;
++	*phHandle = (IMG_HANDLE)(uintptr_t)(i + 1);
++	return PVRSRV_OK;
++}
++
++static void **slot(HANDLE_IMPL_BASE *b, IMG_HANDLE h)
++{
++	uintptr_t id = (uintptr_t)h;
++
++	if (id == 0 || id > b->capacity || b->slots[id - 1] == NULL)
++	{
++		return NULL;
++	}
++	return &b->slots[id - 1];
++}
++
++static PVRSRV_ERROR ReleaseHandle(HANDLE_IMPL_BASE *b, IMG_HANDLE h, void **ppvData)
++{
++	void **s = slot(b, h);
++
++	if (s == NULL)
++	{
++		return PVRSRV_ERROR_HANDLE_INDEX_OUT_OF_RANGE;
++	}
++	if (ppvData)
++	{
++		*ppvData = *s;
++	}
++	*s = NULL;
++	if ((uintptr_t)h - 1 < b->hint)
++	{
++		b->hint = (IMG_UINT32)((uintptr_t)h - 1);
++	}
++	return PVRSRV_OK;
++}
++
++static PVRSRV_ERROR GetHandleData(HANDLE_IMPL_BASE *b, IMG_HANDLE h, void **ppvData)
++{
++	void **s = slot(b, h);
++
++	if (s == NULL)
++	{
++		return PVRSRV_ERROR_HANDLE_INDEX_OUT_OF_RANGE;
++	}
++	*ppvData = *s;
++	return PVRSRV_OK;
++}
++
++static PVRSRV_ERROR SetHandleData(HANDLE_IMPL_BASE *b, IMG_HANDLE h, void *pvData)
++{
++	void **s = slot(b, h);
++
++	if (s == NULL || pvData == NULL)
++	{
++		return PVRSRV_ERROR_HANDLE_INDEX_OUT_OF_RANGE;
++	}
++	*s = pvData;
++	return PVRSRV_OK;
++}
++
++static PVRSRV_ERROR IterateOverHandles(HANDLE_IMPL_BASE *b, PFN_HANDLE_ITER pfnHandleIter, void *pvData)
++{
++	IMG_UINT32 i;
++
++	for (i = 0; i < b->capacity; i++)
++	{
++		if (b->slots[i])
++		{
++			PVRSRV_ERROR eError = pfnHandleIter((IMG_HANDLE)(uintptr_t)(i + 1), pvData);
++
++			if (eError != PVRSRV_OK)
++			{
++				return eError;
++			}
++		}
++	}
++	return PVRSRV_OK;
++}
++
++static PVRSRV_ERROR EnableHandlePurging(HANDLE_IMPL_BASE *b) { return PVRSRV_OK; }
++static PVRSRV_ERROR PurgeHandles(HANDLE_IMPL_BASE *b) { return PVRSRV_OK; }
++
++static PVRSRV_ERROR CreateHandleBase(HANDLE_IMPL_BASE **ppsBase)
++{
++	*ppsBase = dgpu_host_alloc(sizeof(**ppsBase));
++	return *ppsBase ? PVRSRV_OK : PVRSRV_ERROR_OUT_OF_MEMORY;
++}
++
++static PVRSRV_ERROR DestroyHandleBase(HANDLE_IMPL_BASE *b)
++{
++	if (b->slots)
++	{
++		dgpu_host_free(b->slots);
++	}
++	dgpu_host_free(b);
++	return PVRSRV_OK;
++}
++
++static const HANDLE_IMPL_FUNCTAB gsHandleFuncs = {
++	.pfnAcquireHandle = AcquireHandle,
++	.pfnReleaseHandle = ReleaseHandle,
++	.pfnGetHandleData = GetHandleData,
++	.pfnSetHandleData = SetHandleData,
++	.pfnIterateOverHandles = IterateOverHandles,
++	.pfnEnableHandlePurging = EnableHandlePurging,
++	.pfnPurgeHandles = PurgeHandles,
++	.pfnCreateHandleBase = CreateHandleBase,
++	.pfnDestroyHandleBase = DestroyHandleBase,
++};
++
++PVRSRV_ERROR PVRSRVHandleGetFuncTable(HANDLE_IMPL_FUNCTAB const **ppsFuncs)
++{
++	*ppsFuncs = &gsHandleFuncs;
++	return PVRSRV_OK;
++}
+diff --git a/dandelion_ddk/port/env/os_mem.c b/dandelion_ddk/port/env/os_mem.c
+new file mode 100644
+index 0000000..70670a4
+--- /dev/null
++++ b/dandelion_ddk/port/env/os_mem.c
+@@ -0,0 +1,196 @@
++/* Memory, register mapping, cache maintenance, strings and arithmetic. */
++#include "internal.h"
++#include "osfunc.h"
++#include "allocmem.h"
++
++#define DGPU_PAGE_SHIFT 14
++
++void *OSAllocMem(IMG_UINT32 ui32Size) { return dgpu_host_alloc(ui32Size); }
++void *OSAllocZMem(IMG_UINT32 ui32Size) { return dgpu_host_alloc(ui32Size); }
++void *OSAllocMemNoStats(IMG_UINT32 ui32Size) { return dgpu_host_alloc(ui32Size); }
++void *OSAllocZMemNoStats(IMG_UINT32 ui32Size) { return dgpu_host_alloc(ui32Size); }
++void (OSFreeMem)(void *p) { dgpu_host_free(p); }
++void (OSFreeMemNoStats)(void *p) { dgpu_host_free(p); }
++
++size_t OSGetPageSize(void) { return (size_t)1 << DGPU_PAGE_SHIFT; }
++size_t OSGetPageShift(void) { return DGPU_PAGE_SHIFT; }
++
++size_t OSGetOrder(size_t uSize)
++{
++	size_t pages = (uSize + OSGetPageSize() - 1) >> DGPU_PAGE_SHIFT;
++	size_t order = 0;
++
++	while (((size_t)1 << order) < pages)
++	{
++		order++;
++	}
++	return order;
++}
++
++IMG_UINT64 OSGetRAMSize(void) { return dgpu_host_ram_size(); }
++
++/* physically contiguous pages, used for MMU page tables and the MIPS trampoline */
++PVRSRV_ERROR OSPhyContigPagesAlloc(PVRSRV_DEVICE_NODE *psDevNode, size_t uiSize,
++		PG_HANDLE *psMemHandle, IMG_DEV_PHYADDR *psDevPAddr)
++{
++	void *pages = dgpu_host_pages_alloc(uiSize, 1);
++
++	PVR_UNREFERENCED_PARAMETER(psDevNode);
++	if (pages == NULL)
++	{
++		return PVRSRV_ERROR_FAILED_TO_ALLOC_PAGES;
++	}
++	psMemHandle->u.pvHandle = pages;
++	psMemHandle->ui32Order = (IMG_UINT32)OSGetOrder(uiSize);
++	psDevPAddr->uiAddr = dgpu_host_pages_phys(pages, 0);
++	return PVRSRV_OK;
++}
++
++void OSPhyContigPagesFree(PVRSRV_DEVICE_NODE *psDevNode, PG_HANDLE *psMemHandle)
++{
++	PVR_UNREFERENCED_PARAMETER(psDevNode);
++	dgpu_host_pages_free(psMemHandle->u.pvHandle);
++	psMemHandle->u.pvHandle = NULL;
++}
++
++PVRSRV_ERROR OSPhyContigPagesMap(PVRSRV_DEVICE_NODE *psDevNode, PG_HANDLE *psMemHandle,
++		size_t uiSize, IMG_DEV_PHYADDR *psDevPAddr, void **pvPtr)
++{
++	IMG_UINT64 base = dgpu_host_pages_phys(psMemHandle->u.pvHandle, 0);
++
++	PVR_UNREFERENCED_PARAMETER(psDevNode);
++	PVR_UNREFERENCED_PARAMETER(uiSize);
++	*pvPtr = (IMG_UINT8 *)dgpu_host_pages_kva(psMemHandle->u.pvHandle) +
++	         (psDevPAddr->uiAddr - base);
++	return PVRSRV_OK;
++}
++
++void OSPhyContigPagesUnmap(PVRSRV_DEVICE_NODE *psDevNode, PG_HANDLE *psMemHandle, void *pvPtr)
++{
++	PVR_UNREFERENCED_PARAMETER(psDevNode);
++	PVR_UNREFERENCED_PARAMETER(psMemHandle);
++	PVR_UNREFERENCED_PARAMETER(pvPtr);
++}
++
++PVRSRV_ERROR OSPhyContigPagesClean(PVRSRV_DEVICE_NODE *psDevNode, PG_HANDLE *psMemHandle,
++		IMG_UINT32 uiOffset, IMG_UINT32 uiLength)
++{
++	PVR_UNREFERENCED_PARAMETER(psDevNode);
++	PVR_UNREFERENCED_PARAMETER(psMemHandle);
++	PVR_UNREFERENCED_PARAMETER(uiOffset);
++	PVR_UNREFERENCED_PARAMETER(uiLength);
++	mb();	/* write-combined mapping: nothing is cached */
++	return PVRSRV_OK;
++}
++
++/* the only user is the register bank */
++void *OSMapPhysToLin(IMG_CPU_PHYADDR BasePAddr, size_t ui32Bytes, IMG_UINT32 ui32Flags)
++{
++	PVR_UNREFERENCED_PARAMETER(ui32Flags);
++	return dgpu_host_iomap(BasePAddr.uiAddr, ui32Bytes);
++}
++
++IMG_BOOL OSUnMapPhysToLin(void *pvLinAddr, size_t ui32Bytes, IMG_UINT32 ui32Flags)
++{
++	PVR_UNREFERENCED_PARAMETER(pvLinAddr);
++	PVR_UNREFERENCED_PARAMETER(ui32Bytes);
++	PVR_UNREFERENCED_PARAMETER(ui32Flags);
++	return IMG_TRUE;
++}
++
++/* all GPU-visible memory is mapped write-combined, so only barriers are needed */
++void OSCPUCacheFlushRangeKM(PVRSRV_DEVICE_NODE *psDevNode, void *pvVirtStart, void *pvVirtEnd,
++		IMG_CPU_PHYADDR sCPUPhysStart, IMG_CPU_PHYADDR sCPUPhysEnd)
++{
++	mb();
++}
++
++void OSCPUCacheCleanRangeKM(PVRSRV_DEVICE_NODE *psDevNode, void *pvVirtStart, void *pvVirtEnd,
++		IMG_CPU_PHYADDR sCPUPhysStart, IMG_CPU_PHYADDR sCPUPhysEnd)
++{
++	mb();
++}
++
++void OSCPUCacheInvalidateRangeKM(PVRSRV_DEVICE_NODE *psDevNode, void *pvVirtStart, void *pvVirtEnd,
++		IMG_CPU_PHYADDR sCPUPhysStart, IMG_CPU_PHYADDR sCPUPhysEnd)
++{
++	mb();
++}
++
++PVRSRV_ERROR OSCPUOperation(PVRSRV_CACHE_OP eCacheOp)
++{
++	PVR_UNREFERENCED_PARAMETER(eCacheOp);
++	mb();
++	return PVRSRV_OK;
++}
++
++PVRSRV_CACHE_OP_ADDR_TYPE OSCPUCacheOpAddressType(void)
++{
++	return PVRSRV_CACHE_OP_ADDR_TYPE_VIRTUAL;
++}
++
++IMG_UINT32 OSCPUCacheAttributeSize(IMG_DCACHE_ATTRIBUTE eCacheAttribute)
++{
++	PVR_UNREFERENCED_PARAMETER(eCacheAttribute);
++	return 64;	/* Cortex-A53 line size */
++}
++
++IMG_BOOL OSIsWriteCombineUnalignedSafe(void) { return IMG_TRUE; }
++
++PVRSRV_ERROR OSCopyFromUser(void *pvProcess, void *pvDest, const void __user *pvSrc, size_t ui32Bytes)
++{
++	PVR_UNREFERENCED_PARAMETER(pvProcess);
++	return dgpu_host_copyin(pvSrc, pvDest, ui32Bytes) ? PVRSRV_ERROR_INVALID_PARAMS : PVRSRV_OK;
++}
++
++PVRSRV_ERROR OSCopyToUser(void *pvProcess, void __user *pvDest, const void *pvSrc, size_t ui32Bytes)
++{
++	PVR_UNREFERENCED_PARAMETER(pvProcess);
++	return dgpu_host_copyout(pvSrc, pvDest, ui32Bytes) ? PVRSRV_ERROR_INVALID_PARAMS : PVRSRV_OK;
++}
++
++size_t OSStringLCopy(IMG_CHAR *pszDest, const IMG_CHAR *pszSrc, size_t uSize)
++{
++	return strlcpy(pszDest, pszSrc, uSize);
++}
++
++IMG_CHAR *OSStringNCopy(IMG_CHAR *pszDest, const IMG_CHAR *pszSrc, size_t uSize)
++{
++	return strncpy(pszDest, pszSrc, uSize);
++}
++
++size_t OSStringLength(const IMG_CHAR *pStr) { return strlen(pStr); }
++size_t OSStringNLength(const IMG_CHAR *pStr, size_t uiCount) { return strnlen(pStr, uiCount); }
++IMG_INT32 OSStringCompare(const IMG_CHAR *a, const IMG_CHAR *b) { return strcmp(a, b); }
++IMG_INT32 OSStringNCompare(const IMG_CHAR *a, const IMG_CHAR *b, size_t n) { return strncmp(a, b, n); }
++IMG_INT OSMemCmp(void *a, void *b, size_t n) { return memcmp(a, b, n); }
++
++IMG_INT32 OSSNPrintf(IMG_CHAR *pStr, size_t ui32Size, const IMG_CHAR *pszFormat, ...)
++{
++	va_list ap;
++	IMG_INT32 ret;
++
++	va_start(ap, pszFormat);
++	ret = vsnprintf(pStr, ui32Size, pszFormat, ap);
++	va_end(ap);
++	return ret;
++}
++
++/* only used to parse a BVNC override string, which is never set */
++IMG_UINT32 OSVSScanf(IMG_CHAR *pStr, const IMG_CHAR *pszFormat, ...)
++{
++	PVR_UNREFERENCED_PARAMETER(pStr);
++	PVR_UNREFERENCED_PARAMETER(pszFormat);
++	return 0;
++}
++
++IMG_UINT64 OSDivide64r64(IMG_UINT64 ui64Divident, IMG_UINT32 ui32Divisor, IMG_UINT32 *pui32Remainder)
++{
++	*pui32Remainder = (IMG_UINT32)(ui64Divident % ui32Divisor);
++	return ui64Divident / ui32Divisor;
++}
++
++IMG_UINT32 OSDivide64(IMG_UINT64 ui64Divident, IMG_UINT32 ui32Divisor, IMG_UINT32 *pui32Remainder)
++{
++	return (IMG_UINT32)OSDivide64r64(ui64Divident, ui32Divisor, pui32Remainder);
++}
+diff --git a/dandelion_ddk/port/env/os_pmr.c b/dandelion_ddk/port/env/os_pmr.c
+new file mode 100644
+index 0000000..65a4384
+--- /dev/null
++++ b/dandelion_ddk/port/env/os_pmr.c
+@@ -0,0 +1,179 @@
++/*
++ * RAM-backed PMRs. A PMR owns one wired, write-combined allocation holding its
++ * physical chunks. The PMR core translates logical offsets through the sparse
++ * mapping table before calling us, so offsets here are physical.
++ */
++#include "internal.h"
++#include "pmr.h"
++#include "pmr_impl.h"
++#include "physmem_osmem.h"
++#include "physmem_dmabuf.h"
++#include "osfunc.h"
++#include "pvrsrv_memallocflags.h"
++#include "osmmap.h"
++
++typedef struct
++{
++	void *pages;		/* NULL for a sparse PMR with nothing backed */
++	IMG_UINT64 size;	/* backed bytes */
++} DGPU_PMR;
++
++static PVRSRV_ERROR LockPhys(PMR_IMPL_PRIVDATA pvPriv) { return PVRSRV_OK; }
++static PVRSRV_ERROR UnlockPhys(PMR_IMPL_PRIVDATA pvPriv) { return PVRSRV_OK; }
++
++static PVRSRV_ERROR DevPhysAddr(PMR_IMPL_PRIVDATA pvPriv, IMG_UINT32 ui32Log2PageSize,
++		IMG_UINT32 ui32NumOfAddr, IMG_DEVMEM_OFFSET_T *puiOffset,
++		IMG_BOOL *pbValid, IMG_DEV_PHYADDR *psDevPAddr)
++{
++	DGPU_PMR *p = pvPriv;
++	IMG_UINT32 i;
++
++	PVR_UNREFERENCED_PARAMETER(ui32Log2PageSize);
++	for (i = 0; i < ui32NumOfAddr; i++)
++	{
++		if (!pbValid[i])
++		{
++			continue;
++		}
++		if (puiOffset[i] >= p->size)
++		{
++			return PVRSRV_ERROR_BAD_MAPPING;
++		}
++		psDevPAddr[i].uiAddr = dgpu_host_pages_phys(p->pages, puiOffset[i]);
++	}
++	return PVRSRV_OK;
++}
++
++static PVRSRV_ERROR AcquireKernelMapping(PMR_IMPL_PRIVDATA pvPriv, size_t uiOffset,
++		size_t uiSize, void **ppvKernelAddressOut, IMG_HANDLE *phHandleOut,
++		PMR_FLAGS_T ulFlags)
++{
++	DGPU_PMR *p = pvPriv;
++
++	if (p->pages == NULL || uiOffset + uiSize > p->size)
++	{
++		return PVRSRV_ERROR_BAD_MAPPING;
++	}
++	*ppvKernelAddressOut = (IMG_UINT8 *)dgpu_host_pages_kva(p->pages) + uiOffset;
++	*phHandleOut = p;
++	return PVRSRV_OK;
++}
++
++static void ReleaseKernelMapping(PMR_IMPL_PRIVDATA pvPriv, IMG_HANDLE hHandle) {}
++
++static PVRSRV_ERROR Finalize(PMR_IMPL_PRIVDATA pvPriv)
++{
++	DGPU_PMR *p = pvPriv;
++
++	if (p->pages)
++	{
++		dgpu_host_pages_free(p->pages);
++	}
++	dgpu_host_free(p);
++	return PVRSRV_OK;
++}
++
++static const PMR_IMPL_FUNCTAB gsFuncTab = {
++	.pfnLockPhysAddresses = LockPhys,
++	.pfnUnlockPhysAddresses = UnlockPhys,
++	.pfnDevPhysAddr = DevPhysAddr,
++	.pfnAcquireKernelMappingData = AcquireKernelMapping,
++	.pfnReleaseKernelMappingData = ReleaseKernelMapping,
++	.pfnFinalize = Finalize,
++};
++
++void *dgpu_pmr_pages(PMR *psPMR)
++{
++	DGPU_PMR *p = PMRGetPrivateData(psPMR, &gsFuncTab);
++
++	return p ? p->pages : NULL;
++}
++
++PVRSRV_ERROR PhysmemNewOSRamBackedPMR(PVRSRV_DEVICE_NODE *psDevNode, IMG_DEVMEM_SIZE_T uiSize,
++		IMG_DEVMEM_SIZE_T uiChunkSize, IMG_UINT32 ui32NumPhysChunks,
++		IMG_UINT32 ui32NumVirtChunks, IMG_UINT32 *pui32MappingTable,
++		IMG_UINT32 uiLog2PageSize, PVRSRV_MEMALLOCFLAGS_T uiFlags,
++		const IMG_CHAR *pszAnnotation, IMG_PID uiPid, PMR **ppsPMROut)
++{
++	DGPU_PMR *p;
++	IMG_UINT64 backed = (IMG_UINT64)uiChunkSize * ui32NumPhysChunks;
++	PVRSRV_ERROR eError;
++
++	PVR_UNREFERENCED_PARAMETER(uiPid);
++	if (uiLog2PageSize > 21 || backed > OSGetRAMSize() / 4 ||
++	    ui32NumPhysChunks > ui32NumVirtChunks)
++	{
++		return PVRSRV_ERROR_INVALID_PARAMS;
++	}
++	p = dgpu_host_alloc(sizeof(*p));
++	if (p == NULL)
++	{
++		return PVRSRV_ERROR_OUT_OF_MEMORY;
++	}
++	p->size = backed;
++	if (backed)
++	{
++		/* the host guarantees 16 KiB runs; bigger GPU pages need contiguity */
++		p->pages = dgpu_host_pages_alloc(backed, uiLog2PageSize > OSGetPageShift());
++		if (p->pages == NULL)
++		{
++			dgpu_host_free(p);
++			return PVRSRV_ERROR_PMR_FAILED_TO_ALLOC_PAGES;
++		}
++		if (PVRSRV_CHECK_POISON_ON_ALLOC(uiFlags) && !PVRSRV_CHECK_ZERO_ON_ALLOC(uiFlags))
++		{
++			memset(dgpu_host_pages_kva(p->pages), PVRSRV_POISON_ON_ALLOC_VALUE, backed);
++		}
++		mb();
++	}
++
++	eError = PMRCreatePMR(psDevNode,
++	                      psDevNode->apsPhysHeap[PVRSRV_DEVICE_PHYS_HEAP_GPU_LOCAL],
++	                      uiSize, uiChunkSize, ui32NumPhysChunks, ui32NumVirtChunks,
++	                      pui32MappingTable, uiLog2PageSize,
++	                      (PMR_FLAGS_T)(uiFlags & PVRSRV_MEMALLOCFLAGS_PMRFLAGSMASK),
++	                      pszAnnotation, &gsFuncTab, p, PMR_TYPE_OSMEM, ppsPMROut, 0);
++	if (eError != PVRSRV_OK)
++	{
++		Finalize(p);
++	}
++	return eError;
++}
++
++/* Cross-process buffer sharing is not implemented yet. */
++PVRSRV_ERROR PhysmemExportDmaBuf(CONNECTION_DATA *psConnection, PVRSRV_DEVICE_NODE *psDevNode,
++		PMR *psPMR, IMG_INT *piFd)
++{
++	return PVRSRV_ERROR_NOT_SUPPORTED;
++}
++
++PVRSRV_ERROR PhysmemImportDmaBuf(CONNECTION_DATA *psConnection, PVRSRV_DEVICE_NODE *psDevNode,
++		IMG_INT fd, PVRSRV_MEMALLOCFLAGS_T uiFlags, IMG_UINT32 ui32NameSize,
++		const IMG_CHAR pszName[DEVMEM_ANNOTATION_MAX_LEN], PMR **ppsPMRPtr,
++		IMG_DEVMEM_SIZE_T *puiSize, IMG_DEVMEM_ALIGN_T *puiAlign)
++{
++	return PVRSRV_ERROR_NOT_SUPPORTED;
++}
++
++PVRSRV_ERROR PhysmemImportSparseDmaBuf(CONNECTION_DATA *psConnection, PVRSRV_DEVICE_NODE *psDevNode,
++		IMG_INT fd, PVRSRV_MEMALLOCFLAGS_T uiFlags, IMG_DEVMEM_SIZE_T uiChunkSize,
++		IMG_UINT32 ui32NumPhysChunks, IMG_UINT32 ui32NumVirtChunks,
++		IMG_UINT32 *pui32MappingTable, IMG_UINT32 ui32NameSize,
++		const IMG_CHAR pszName[DEVMEM_ANNOTATION_MAX_LEN], PMR **ppsPMRPtr,
++		IMG_DEVMEM_SIZE_T *puiSize, IMG_DEVMEM_ALIGN_T *puiAlign)
++{
++	return PVRSRV_ERROR_NOT_SUPPORTED;
++}
++
++PVRSRV_ERROR OSMMapPMRGeneric(PMR *psPMR, PMR_MMAP_DATA pOSMMapData)
++{
++	return PVRSRV_ERROR_NOT_SUPPORTED;	/* clients map through the user client */
++}
++
++PVRSRV_ERROR OSChangeSparseMemCPUAddrMap(void **psPageArray, IMG_UINT64 sCpuVAddrBase,
++		IMG_CPU_PHYADDR sCpuPAHeapBase, IMG_UINT32 ui32AllocPageCount,
++		IMG_UINT32 *pai32AllocIndices, IMG_UINT32 ui32FreePageCount,
++		IMG_UINT32 *pai32FreeIndices, IMG_BOOL bIsLMA)
++{
++	return PVRSRV_ERROR_NOT_SUPPORTED;
++}
+diff --git a/dandelion_ddk/port/env/os_sys.c b/dandelion_ddk/port/env/os_sys.c
+new file mode 100644
+index 0000000..6380b46
+--- /dev/null
++++ b/dandelion_ddk/port/env/os_sys.c
+@@ -0,0 +1,422 @@
++/* Platform description, interrupts, firmware loading, apphints and logging. */
++#include "internal.h"
++#include "osfunc.h"
++#include "syscommon.h"
++#include "physheap.h"
++#include "pvrsrv.h"
++#include "pvrsrv_device.h"
++#include "vz_support.h"
++#include "rgxdevice.h"
++#include "rgxfwload.h"
++#include "km_apphint.h"
++#include "km_apphint_defs.h"
++#include "pvrsrv_apphint.h"
++#include "htbuffer_types.h"
++#include "rgx_fwif_km.h"
++#include "osconnection_server.h"
++
++struct dgpu_params dgpu_params;
++
++/* ---- logging ---------------------------------------------------------- */
++
++#define DGPU_LOG_BUDGET 400	/* the on-screen console must stay readable */
++
++static void log_va(const char *prefix, const char *fmt, va_list ap)
++{
++	char line[200];
++	size_t n = strlcpy(line, prefix, sizeof(line));
++
++	vsnprintf(line + n, sizeof(line) - n, fmt, ap);
++	dgpu_host_log(line);
++}
++
++void dgpu_log(const char *fmt, ...)
++{
++	va_list ap;
++
++	va_start(ap, fmt);
++	log_va("", fmt, ap);
++	va_end(ap);
++}
++
++static int log_allowed(void)
++{
++	static int used;
++	int n = __atomic_add_fetch(&used, 1, __ATOMIC_RELAXED);
++
++	if (n == DGPU_LOG_BUDGET)
++	{
++		dgpu_host_log("PVR: further driver messages suppressed");
++	}
++	return n < DGPU_LOG_BUDGET;
++}
++
++void PVRSRVDebugPrintf(IMG_UINT32 ui32DebugLevel, const IMG_CHAR *pszFileName,
++		IMG_UINT32 ui32Line, const IMG_CHAR *pszFormat, ...)
++{
++	char prefix[64];
++	const char *base = pszFileName;
++	const char *s;
++	va_list ap;
++
++	if (!log_allowed())
++	{
++		return;
++	}
++	for (s = pszFileName; *s; s++)
++	{
++		if (*s == '/')
++		{
++			base = s + 1;
++		}
++	}
++	snprintf(prefix, sizeof(prefix), "PVR %s:%u: ", base, ui32Line);
++	va_start(ap, pszFormat);
++	log_va(prefix, pszFormat, ap);
++	va_end(ap);
++}
++
++void PVRSRVReleasePrintf(const IMG_CHAR *pszFormat, ...)
++{
++	va_list ap;
++
++	if (!log_allowed())
++	{
++		return;
++	}
++	va_start(ap, pszFormat);
++	log_va("PVR: ", pszFormat, ap);
++	va_end(ap);
++}
++
++void dgpu_bug(const char *file, int line)
++{
++	char msg[160];
++
++	snprintf(msg, sizeof(msg), "DDK BUG at %s:%d", file, line);
++	dgpu_host_panic(msg);
++}
++
++void OSPanic(void) { dgpu_host_panic("DDK OSPanic"); }
++void OSDumpStack(void) {}
++void OSDumpVersionInfo(DUMPDEBUG_PRINTF_FUNC *pfnDumpDebugPrintf, void *pvDumpDebugFile) {}
++PVRSRV_ERROR OSDebugSignalPID(IMG_UINT32 ui32PID) { return PVRSRV_ERROR_NOT_SUPPORTED; }
++void *OSCreateStatisticEntry(IMG_CHAR *pszName, void *pvFolder, OS_STATS_PRINT_FUNC *pfnStatsPrint,
++		void *pvData)
++{
++	return NULL;
++}
++void OSRemoveStatisticEntry(void **ppvEntry) {}
++
++PVRSRV_ERROR OSInitEnvData(void) { return PVRSRV_OK; }
++void OSDeInitEnvData(void) {}
++PVRSRV_ERROR OSPlatformBridgeInit(void) { return PVRSRV_OK; }
++PVRSRV_ERROR OSPlatformBridgeDeInit(void) { return PVRSRV_OK; }
++
++PVRSRV_ERROR OSConnectionPrivateDataInit(IMG_HANDLE *phOsPrivateData, void *pvOSData)
++{
++	*phOsPrivateData = NULL;
++	return PVRSRV_OK;
++}
++PVRSRV_ERROR OSConnectionPrivateDataDeInit(IMG_HANDLE hOsPrivateData) { return PVRSRV_OK; }
++
++/* hooks that MediaTek added to the core for its own tools */
++unsigned int dgpu_mtkpp_id;
++unsigned int (*mtk_get_gpu_memory_usage_fp)(void);
++bool (*mtk_dump_gpu_memory_usage_fp)(void);
++
++void PVRGpuTraceEnqueueEvent(PVRSRV_DEVICE_NODE *psDevNode, IMG_UINT32 ui32FirmwareCtx,
++		IMG_UINT32 ui32ExternalJobRef, IMG_UINT32 ui32InternalJobRef,
++		RGX_HWPERF_KICK_TYPE eKickType)
++{
++}
++
++/* ---- device and system configuration ---------------------------------- */
++
++static RGX_TIMING_INFORMATION gsTiming;
++static RGX_DATA gsRGXData;
++static PVRSRV_DEVICE_CONFIG gsDevConfig;
++static PHYS_HEAP_FUNCTIONS gsHeapFuncs;
++static PHYS_HEAP_CONFIG gsHeapConfig;
++static PHYS_HEAP_REGION gsHeapRegion;
++static IMG_UINT32 gaui32BIFTilingXStrides[RGXFWIF_NUM_BIF_TILING_CONFIGS] = { 0, 1, 2, 3 };
++
++/* unified memory: the GPU sees CPU physical addresses */
++static void CpuToDev(IMG_HANDLE hPrivData, IMG_UINT32 n, IMG_DEV_PHYADDR *psDev, IMG_CPU_PHYADDR *psCpu)
++{
++	while (n--)
++	{
++		psDev[n].uiAddr = psCpu[n].uiAddr;
++	}
++}
++
++static void DevToCpu(IMG_HANDLE hPrivData, IMG_UINT32 n, IMG_CPU_PHYADDR *psCpu, IMG_DEV_PHYADDR *psDev)
++{
++	while (n--)
++	{
++		psCpu[n].uiAddr = psDev[n].uiAddr;
++	}
++}
++
++PVRSRV_ERROR SysDevInit(void *pvOSDevice, PVRSRV_DEVICE_CONFIG **ppsDevConfig)
++{
++	gsHeapFuncs.pfnCpuPAddrToDevPAddr = CpuToDev;
++	gsHeapFuncs.pfnDevPAddrToCpuPAddr = DevToCpu;
++	gsHeapConfig.ui32PhysHeapID = 0;
++	gsHeapConfig.eType = PHYS_HEAP_TYPE_UMA;
++	gsHeapConfig.pszPDumpMemspaceName = "SYSMEM";
++	gsHeapConfig.psMemFuncs = &gsHeapFuncs;
++	gsHeapConfig.pasRegions = &gsHeapRegion;
++
++	gsTiming.ui32CoreClockSpeed = dgpu_params.core_clock_hz;
++	gsTiming.bEnableActivePM = IMG_FALSE;	/* power stays on */
++	gsTiming.bEnableRDPowIsland = IMG_FALSE;
++	gsRGXData.psRGXTimingInfo = &gsTiming;
++
++	gsDevConfig.pvOSDevice = pvOSDevice;
++	gsDevConfig.pszName = "RGX";
++	gsDevConfig.sRegsCpuPBase.uiAddr = dgpu_params.regs_phys;
++	gsDevConfig.ui32RegsSize = dgpu_params.regs_size;
++	gsDevConfig.ui32IRQ = dgpu_params.irq;
++	gsDevConfig.eCacheSnoopingMode = PVRSRV_DEVICE_SNOOP_NONE;
++	gsDevConfig.hDevData = &gsRGXData;
++	gsDevConfig.pasPhysHeaps = &gsHeapConfig;
++	gsDevConfig.ui32PhysHeapCount = 1;
++	gsDevConfig.eBIFTilingMode = RGXFWIF_BIFTILINGMODE_256x16;
++	gsDevConfig.pui32BIFTilingHeapConfigs = gaui32BIFTilingXStrides;
++	gsDevConfig.ui32BIFTilingHeapCount = RGXFWIF_NUM_BIF_TILING_CONFIGS;
++
++	*ppsDevConfig = &gsDevConfig;
++	return PVRSRV_OK;
++}
++
++void SysDevDeInit(PVRSRV_DEVICE_CONFIG *psDevConfig) {}
++
++PVRSRV_ERROR SysDebugInfo(PVRSRV_DEVICE_CONFIG *psDevConfig,
++		DUMPDEBUG_PRINTF_FUNC *pfnDumpDebugPrintf, void *pvDumpDebugFile)
++{
++	return PVRSRV_OK;
++}
++
++/* native (not virtualised) operation: nothing to do */
++PVRSRV_ERROR SysVzDevInit(PVRSRV_DEVICE_CONFIG *psDevConfig) { return PVRSRV_OK; }
++PVRSRV_ERROR SysVzDevDeInit(PVRSRV_DEVICE_CONFIG *psDevConfig) { return PVRSRV_OK; }
++PVRSRV_ERROR SysVzRegisterFwPhysHeap(PVRSRV_DEVICE_CONFIG *psDevConfig) { return PVRSRV_OK; }
++PVRSRV_ERROR SysVzUnregisterFwPhysHeap(PVRSRV_DEVICE_CONFIG *psDevConfig) { return PVRSRV_OK; }
++
++PVRSRV_ERROR SysVzGetPhysHeapOrigin(PVRSRV_DEVICE_CONFIG *psDevConfig,
++		PVRSRV_DEVICE_PHYS_HEAP eHeap, PVRSRV_DEVICE_PHYS_HEAP_ORIGIN *peOrigin)
++{
++	*peOrigin = PVRSRV_DEVICE_PHYS_HEAP_ORIGIN_HOST;
++	return PVRSRV_OK;
++}
++
++/* ---- interrupt: polled ------------------------------------------------- */
++
++/*
++ * The GPU line (GIC SPI 0x103) is not wired up yet; a thread calls the handler,
++ * which reads and clears the firmware's interrupt status itself. It runs every
++ * millisecond while there is work and slows down when idle.
++ */
++static struct
++{
++	void *thread;
++	void *ev;
++	PFN_LISR fn;
++	void *data;
++	int stop;
++	int busy;
++} gsPoll;
++
++#define DGPU_POLL_BUSY_TICKS 200
++
++void dgpu_irq_poke(void)
++{
++	__atomic_store_n(&gsPoll.busy, DGPU_POLL_BUSY_TICKS, __ATOMIC_RELAXED);
++	if (gsPoll.ev)
++	{
++		dgpu_host_event_signal(gsPoll.ev);
++	}
++}
++
++static void poll_thread(void *arg)
++{
++	while (!__atomic_load_n(&gsPoll.stop, __ATOMIC_ACQUIRE))
++	{
++		unsigned long long seen = dgpu_host_event_seq(gsPoll.ev);
++
++		if (gsPoll.fn(gsPoll.data))
++		{
++			__atomic_store_n(&gsPoll.busy, DGPU_POLL_BUSY_TICKS, __ATOMIC_RELAXED);
++		}
++		if (__atomic_load_n(&gsPoll.busy, __ATOMIC_RELAXED) > 0)
++		{
++			__atomic_sub_fetch(&gsPoll.busy, 1, __ATOMIC_RELAXED);
++			dgpu_host_sleep_ms(1);
++		}
++		else
++		{
++			dgpu_host_event_wait(gsPoll.ev, seen, 20000);
++		}
++	}
++}
++
++PVRSRV_ERROR SysInstallDeviceLISR(IMG_HANDLE hSysData, IMG_UINT32 ui32IRQ, const IMG_CHAR *pszName,
++		PFN_LISR pfnLISR, void *pvData, IMG_HANDLE *phLISRData)
++{
++	if (gsPoll.thread)
++	{
++		return PVRSRV_ERROR_ISR_ALREADY_INSTALLED;
++	}
++	gsPoll.fn = pfnLISR;
++	gsPoll.data = pvData;
++	gsPoll.stop = 0;
++	gsPoll.ev = dgpu_host_event_alloc();
++	gsPoll.thread = gsPoll.ev ? dgpu_host_thread_start(poll_thread, NULL, "pvr_irq_poll") : NULL;
++	if (gsPoll.thread == NULL)
++	{
++		return PVRSRV_ERROR_UNABLE_TO_INSTALL_ISR;
++	}
++	*phLISRData = &gsPoll;
++	return PVRSRV_OK;
++}
++
++PVRSRV_ERROR SysUninstallDeviceLISR(IMG_HANDLE hLISRData)
++{
++	__atomic_store_n(&gsPoll.stop, 1, __ATOMIC_RELEASE);
++	dgpu_host_event_signal(gsPoll.ev);
++	while (dgpu_host_thread_join(gsPoll.thread, 1000) != 0)
++	{
++	}
++	dgpu_host_event_free(gsPoll.ev);
++	gsPoll.thread = NULL;
++	gsPoll.ev = NULL;
++	return PVRSRV_OK;
++}
++
++/* ---- firmware ----------------------------------------------------------- */
++
++struct RGXFW
++{
++	void *data;
++	unsigned long size;
++};
++
++struct RGXFW *RGXLoadFirmware(PVRSRV_DEVICE_NODE *psDeviceNode, const IMG_CHAR *pszName)
++{
++	char path[192];
++	struct RGXFW *fw;
++
++	/*
++	 * Refuse the unversioned "rgx.fw" fallback: the root image ships a 1.13
++	 * firmware under that name, which this 1.11 driver must not boot.
++	 */
++	if (strcmp(pszName, "rgx.fw") == 0)
++	{
++		return NULL;
++	}
++	fw = dgpu_host_alloc(sizeof(*fw));
++	if (fw == NULL)
++	{
++		return NULL;
++	}
++	snprintf(path, sizeof(path), "%s/%s", dgpu_params.fw_dir, pszName);
++	if (dgpu_host_read_file(path, &fw->data, &fw->size) != 0)
++	{
++		dgpu_log("no firmware at %s", path);
++		dgpu_host_free(fw);
++		return NULL;
++	}
++	dgpu_log("firmware %s, %lu bytes", path, fw->size);
++	return fw;
++}
++
++const void *RGXFirmwareData(struct RGXFW *fw) { return fw->data; }
++size_t RGXFirmwareSize(struct RGXFW *fw) { return fw->size; }
++
++void RGXUnloadFirmware(struct RGXFW *fw)
++{
++	dgpu_host_free(fw->data);
++	dgpu_host_free(fw);
++}
++
++/* ---- apphints: always the build defaults -------------------------------- */
++
++#define DGPU_NUM_BOOL(name, def)		case APPHINT_ID_ ## name: *v = (def); return 0;
++#define DGPU_NUM_UINT32(name, def)		DGPU_NUM_BOOL(name, def)
++#define DGPU_NUM_UINT64(name, def)		DGPU_NUM_BOOL(name, def)
++#define DGPU_NUM_UINT32Bitfield(name, def)	DGPU_NUM_BOOL(name, def)
++#define DGPU_NUM_UINT32List(name, def)		DGPU_NUM_BOOL(name, def)
++#define DGPU_NUM_STRING(name, def)
++
++static int apphint_number(APPHINT_ID id, IMG_UINT64 *v)
++{
++	switch (id)
++	{
++#define X(name, type, class, def, helper) DGPU_NUM_ ## type(name, def)
++	APPHINT_LIST_ALL
++#undef X
++	default:
++		return -1;
++	}
++}
++
++int pvr_apphint_get_uint64(APPHINT_ID ue, IMG_UINT64 *pVal)
++{
++	return apphint_number(ue, pVal);
++}
++
++int pvr_apphint_get_uint32(APPHINT_ID ue, IMG_UINT32 *pVal)
++{
++	IMG_UINT64 v;
++	int err = apphint_number(ue, &v);
++
++	if (!err)
++	{
++		*pVal = (IMG_UINT32)v;
++	}
++	return err;
++}
++
++int pvr_apphint_get_bool(APPHINT_ID ue, IMG_BOOL *pVal)
++{
++	IMG_UINT64 v;
++	int err = apphint_number(ue, &v);
++
++	if (!err)
++	{
++		*pVal = v ? IMG_TRUE : IMG_FALSE;
++	}
++	return err;
++}
++
++/* the only string hint is the BVNC override: leave it empty */
++int pvr_apphint_get_string(APPHINT_ID ue, IMG_CHAR *pBuffer, size_t size)
++{
++	if (size)
++	{
++		pBuffer[0] = '\0';
++	}
++	return 0;
++}
++
++void pvr_apphint_register_handlers_uint64(APPHINT_ID id,
++		PVRSRV_ERROR (*query)(const PVRSRV_DEVICE_NODE *, const void *, IMG_UINT64 *),
++		PVRSRV_ERROR (*set)(const PVRSRV_DEVICE_NODE *, const void *, IMG_UINT64),
++		const PVRSRV_DEVICE_NODE *device, const void *private_data)
++{
++}
++
++void pvr_apphint_register_handlers_uint32(APPHINT_ID id,
++		PVRSRV_ERROR (*query)(const PVRSRV_DEVICE_NODE *, const void *, IMG_UINT32 *),
++		PVRSRV_ERROR (*set)(const PVRSRV_DEVICE_NODE *, const void *, IMG_UINT32),
++		const PVRSRV_DEVICE_NODE *device, const void *private_data)
++{
++}
++
++void pvr_apphint_register_handlers_bool(APPHINT_ID id,
++		PVRSRV_ERROR (*query)(const PVRSRV_DEVICE_NODE *, const void *, IMG_BOOL *),
++		PVRSRV_ERROR (*set)(const PVRSRV_DEVICE_NODE *, const void *, IMG_BOOL),
++		const PVRSRV_DEVICE_NODE *device, const void *private_data)
++{
++}
+diff --git a/dandelion_ddk/port/env/os_thread.c b/dandelion_ddk/port/env/os_thread.c
+new file mode 100644
+index 0000000..bf54f34
+--- /dev/null
++++ b/dandelion_ddk/port/env/os_thread.c
+@@ -0,0 +1,270 @@
++/* Time, locks, event objects, threads, deferred interrupt work and processes. */
++#include "internal.h"
++#include "osfunc.h"
++
++#define DGPU_EVENT_TIMEOUT_US 100000ULL	/* as env/linux/event.c */
++
++IMG_UINT64 OSClockns64(void) { return dgpu_host_time_ns(); }
++IMG_UINT64 OSClockus64(void) { return dgpu_host_time_ns() / 1000; }
++IMG_UINT32 OSClockus(void) { return (IMG_UINT32)(dgpu_host_time_ns() / 1000); }
++IMG_UINT32 OSClockms(void) { return (IMG_UINT32)(dgpu_host_time_ns() / 1000000); }
++IMG_UINT64 OSClockMonotonicRawns64(void) { return dgpu_host_time_ns(); }
++
++PVRSRV_ERROR OSClockMonotonicns64(IMG_UINT64 *pui64Time)
++{
++	*pui64Time = dgpu_host_time_ns();
++	return PVRSRV_OK;
++}
++
++void OSSleepms(IMG_UINT32 ui32Timems) { dgpu_host_sleep_ms(ui32Timems); }
++void OSWaitus(IMG_UINT32 ui32Timeus) { dgpu_host_delay_us(ui32Timeus); }
++void OSReleaseThreadQuanta(void) { dgpu_host_yield(); }
++
++void mutex_init(struct mutex *m) { m->impl = dgpu_host_lock_alloc(); m->locked = 0; }
++void mutex_destroy(struct mutex *m) { dgpu_host_lock_free(m->impl); m->impl = NULL; }
++
++/* statically initialised Linux mutexes do not exist here, but stay safe */
++static void *mutex_impl(struct mutex *m)
++{
++	void *impl = __atomic_load_n(&m->impl, __ATOMIC_ACQUIRE);
++
++	if (impl == NULL)
++	{
++		void *fresh = dgpu_host_lock_alloc();
++
++		if (__atomic_compare_exchange_n(&m->impl, &impl, fresh, 0,
++		        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++		{
++			return fresh;
++		}
++		dgpu_host_lock_free(fresh);
++	}
++	return impl;
++}
++
++void mutex_lock(struct mutex *m)
++{
++	dgpu_host_lock(mutex_impl(m));
++	__atomic_store_n(&m->locked, 1, __ATOMIC_RELAXED);
++}
++
++void mutex_unlock(struct mutex *m)
++{
++	__atomic_store_n(&m->locked, 0, __ATOMIC_RELAXED);
++	dgpu_host_unlock(m->impl);
++}
++
++int mutex_trylock(struct mutex *m)
++{
++	if (!dgpu_host_trylock(mutex_impl(m)))
++	{
++		return 0;
++	}
++	__atomic_store_n(&m->locked, 1, __ATOMIC_RELAXED);
++	return 1;
++}
++
++/* an event object is one host event; each open handle remembers what it has seen */
++typedef struct
++{
++	void *ev;
++	unsigned long long seen;
++} DGPU_OS_EVENT;
++
++PVRSRV_ERROR OSEventObjectCreate(const IMG_CHAR *pszName, IMG_HANDLE *phEventObject)
++{
++	PVR_UNREFERENCED_PARAMETER(pszName);
++	*phEventObject = dgpu_host_event_alloc();
++	return *phEventObject ? PVRSRV_OK : PVRSRV_ERROR_OUT_OF_MEMORY;
++}
++
++PVRSRV_ERROR OSEventObjectDestroy(IMG_HANDLE hEventObject)
++{
++	dgpu_host_event_free(hEventObject);
++	return PVRSRV_OK;
++}
++
++PVRSRV_ERROR OSEventObjectOpen(IMG_HANDLE hEventObject, IMG_HANDLE *phOSEvent)
++{
++	DGPU_OS_EVENT *e = dgpu_host_alloc(sizeof(*e));
++
++	if (e == NULL)
++	{
++		return PVRSRV_ERROR_OUT_OF_MEMORY;
++	}
++	e->ev = hEventObject;
++	e->seen = dgpu_host_event_seq(hEventObject);
++	*phOSEvent = e;
++	return PVRSRV_OK;
++}
++
++PVRSRV_ERROR OSEventObjectClose(IMG_HANDLE hOSEventKM)
++{
++	dgpu_host_free(hOSEventKM);
++	return PVRSRV_OK;
++}
++
++PVRSRV_ERROR OSEventObjectSignal(IMG_HANDLE hEventObject)
++{
++	dgpu_host_event_signal(hEventObject);
++	return PVRSRV_OK;
++}
++
++static PVRSRV_ERROR event_wait(IMG_HANDLE hOSEventKM, IMG_UINT64 uiTimeoutus)
++{
++	DGPU_OS_EVENT *e = hOSEventKM;
++	int timed_out = dgpu_host_event_wait(e->ev, e->seen, uiTimeoutus);
++
++	e->seen = dgpu_host_event_seq(e->ev);
++	return timed_out ? PVRSRV_ERROR_TIMEOUT : PVRSRV_OK;
++}
++
++PVRSRV_ERROR OSEventObjectWait(IMG_HANDLE h) { return event_wait(h, DGPU_EVENT_TIMEOUT_US); }
++PVRSRV_ERROR OSEventObjectWaitTimeout(IMG_HANDLE h, IMG_UINT64 us) { return event_wait(h, us); }
++PVRSRV_ERROR OSEventObjectWaitKernel(IMG_HANDLE h, IMG_UINT64 us) { return event_wait(h, us); }
++PVRSRV_ERROR OSEventObjectWaitAndHoldBridgeLock(IMG_HANDLE h) { return event_wait(h, DGPU_EVENT_TIMEOUT_US); }
++
++typedef struct
++{
++	void *host;
++	PFN_THREAD fn;
++	void *data;
++} DGPU_THREAD;
++
++PVRSRV_ERROR OSThreadCreate(IMG_HANDLE *phThread, IMG_CHAR *pszThreadName, PFN_THREAD pfnThread,
++		PFN_THREAD_DEBUG_DUMP pfnDebugDumpCB, IMG_BOOL bIsSupportingThread, void *hData)
++{
++	DGPU_THREAD *t = dgpu_host_alloc(sizeof(*t));
++
++	PVR_UNREFERENCED_PARAMETER(pfnDebugDumpCB);
++	PVR_UNREFERENCED_PARAMETER(bIsSupportingThread);
++	if (t == NULL)
++	{
++		return PVRSRV_ERROR_OUT_OF_MEMORY;
++	}
++	t->fn = pfnThread;
++	t->data = hData;
++	t->host = dgpu_host_thread_start(pfnThread, hData, pszThreadName);
++	if (t->host == NULL)
++	{
++		dgpu_host_free(t);
++		return PVRSRV_ERROR_OUT_OF_MEMORY;
++	}
++	*phThread = t;
++	return PVRSRV_OK;
++}
++
++PVRSRV_ERROR OSThreadCreatePriority(IMG_HANDLE *phThread, IMG_CHAR *pszThreadName,
++		PFN_THREAD pfnThread, PFN_THREAD_DEBUG_DUMP pfnDebugDumpCB,
++		IMG_BOOL bIsSupportingThread, void *hData, OS_THREAD_LEVEL eThreadPriority)
++{
++	PVR_UNREFERENCED_PARAMETER(eThreadPriority);
++	return OSThreadCreate(phThread, pszThreadName, pfnThread, pfnDebugDumpCB,
++	                      bIsSupportingThread, hData);
++}
++
++PVRSRV_ERROR OSThreadDestroy(IMG_HANDLE hThread)
++{
++	DGPU_THREAD *t = hThread;
++
++	if (dgpu_host_thread_join(t->host, 100) != 0)
++	{
++		return PVRSRV_ERROR_RETRY;	/* callers retry */
++	}
++	dgpu_host_free(t);
++	return PVRSRV_OK;
++}
++
++void OSThreadDumpInfo(DUMPDEBUG_PRINTF_FUNC *pfnDumpDebugPrintf, void *pvDumpDebugFile) {}
++
++typedef struct
++{
++	void *thread;
++	void *ev;
++	PFN_MISR fn;
++	void *data;
++	int stop;
++} DGPU_MISR;
++
++static void misr_thread(void *arg)
++{
++	DGPU_MISR *m = arg;
++	unsigned long long seen = 0;
++
++	while (!__atomic_load_n(&m->stop, __ATOMIC_ACQUIRE))
++	{
++		unsigned long long now = dgpu_host_event_seq(m->ev);
++
++		if (now == seen)
++		{
++			dgpu_host_event_wait(m->ev, seen, 1000000);
++			continue;
++		}
++		seen = now;
++		m->fn(m->data);
++	}
++}
++
++PVRSRV_ERROR OSInstallMISR(IMG_HANDLE *hMISRData, PFN_MISR pfnMISR, void *hData,
++		const IMG_CHAR *pszMisrName)
++{
++	DGPU_MISR *m = dgpu_host_alloc(sizeof(*m));
++
++	if (m == NULL)
++	{
++		return PVRSRV_ERROR_OUT_OF_MEMORY;
++	}
++	m->fn = pfnMISR;
++	m->data = hData;
++	m->ev = dgpu_host_event_alloc();
++	m->thread = m->ev ? dgpu_host_thread_start(misr_thread, m, pszMisrName) : NULL;
++	if (m->thread == NULL)
++	{
++		if (m->ev)
++		{
++			dgpu_host_event_free(m->ev);
++		}
++		dgpu_host_free(m);
++		return PVRSRV_ERROR_OUT_OF_MEMORY;
++	}
++	*hMISRData = m;
++	return PVRSRV_OK;
++}
++
++PVRSRV_ERROR OSScheduleMISR(IMG_HANDLE hMISRData)
++{
++	DGPU_MISR *m = hMISRData;
++
++	dgpu_host_event_signal(m->ev);
++	return PVRSRV_OK;
++}
++
++PVRSRV_ERROR OSUninstallMISR(IMG_HANDLE hMISRData)
++{
++	DGPU_MISR *m = hMISRData;
++
++	__atomic_store_n(&m->stop, 1, __ATOMIC_RELEASE);
++	dgpu_host_event_signal(m->ev);
++	while (dgpu_host_thread_join(m->thread, 1000) != 0)
++	{
++		dgpu_log("MISR thread is slow to stop");
++	}
++	dgpu_host_event_free(m->ev);
++	dgpu_host_free(m);
++	return PVRSRV_OK;
++}
++
++IMG_PID OSGetCurrentProcessID(void) { return dgpu_host_pid(); }
++IMG_PID OSGetCurrentClientProcessIDKM(void) { return dgpu_host_pid(); }
++uintptr_t OSGetCurrentClientThreadIDKM(void) { return dgpu_host_tid(); }
++
++IMG_CHAR *OSGetCurrentClientProcessNameKM(void)
++{
++	/* the caller copies this at once, under the connection setup path */
++	static IMG_CHAR name[32];
++
++	dgpu_host_proc_name(name, sizeof(name));
++	return name;
++}
++
++IMG_UINT64 OSGetCurrentProcessVASpaceSize(void) { return 1ULL << 39; }
+diff --git a/dandelion_ddk/port/exports.txt b/dandelion_ddk/port/exports.txt
+new file mode 100644
+index 0000000..45bac51
+--- /dev/null
++++ b/dandelion_ddk/port/exports.txt
+@@ -0,0 +1,15 @@
++_dgpu_ddk_create
++_dgpu_ddk_initialise
++_dgpu_ddk_selftest
++_dgpu_ddk_error_string
++_dgpu_ddk_open
++_dgpu_ddk_close
++_dgpu_ddk_bridge
++_dgpu_ddk_pmr_acquire
++_dgpu_ddk_pmr_release
++_dgpu_ddk_timeline_create
++_dgpu_ddk_timeline_destroy
++_dgpu_ddk_fence_wait
++_dgpu_ddk_fence_merge
++_dgpu_ddk_fence_dup
++_dgpu_ddk_fence_close
+diff --git a/dandelion_ddk/port/gen-rgxinit.py b/dandelion_ddk/port/gen-rgxinit.py
+new file mode 100644
+index 0000000..2b5d5f4
+--- /dev/null
++++ b/dandelion_ddk/port/gen-rgxinit.py
+@@ -0,0 +1,26 @@
++"""Copy rgxinit.c with 4 KiB pages for everything the MIPS firmware maps.
++
++The firmware heaps, and the code and data allocations in them, use 4 KiB: the
++firmware's data segment sits at 0xC0032000, which is not 16 KiB aligned. Client
++heaps keep the CPU page size, as the userspace driver requires.
++
++usage: gen-rgxinit.py <original> <output>
++"""
++import sys
++
++source = open(sys.argv[1], encoding="latin-1").read()
++
++blueprint = ".uiLog2DataPageSize = RGXHeapDerivePageSize(OSGetPageShift()),"
++assert source.count(blueprint) == 1, "heap blueprint changed"
++source = source.replace(blueprint, """.uiLog2DataPageSize =
++					(!OSStringCompare(name, RGX_FIRMWARE_MAIN_HEAP_IDENT) ||
++					 !OSStringCompare(name, RGX_FIRMWARE_CONFIG_HEAP_IDENT)) ?
++					12 : RGXHeapDerivePageSize(OSGetPageShift()),""")
++
++parts = source.split("RGXHeapDerivePageSize(OSGetPageShift())")
++assert len(parts) == 2
++for i, part in enumerate(parts):
++    parts[i] = (part.replace("OSGetPageShift()", "12 /* FW page */")
++                    .replace("OSGetPageSize()", "4096 /* FW page */"))
++open(sys.argv[2], "w", encoding="latin-1").write(
++    "RGXHeapDerivePageSize(OSGetPageShift())".join(parts))
+diff --git a/dandelion_ddk/port/include/dgpu_config.h b/dandelion_ddk/port/include/dgpu_config.h
+new file mode 100644
+index 0000000..ac4504d
+--- /dev/null
++++ b/dandelion_ddk/port/include/dgpu_config.h
+@@ -0,0 +1,130 @@
++/* Generated from DDK include/config_kernel_user_mt6765.h (1.11ED5425693) with the
++ * Linux/Android/MediaTek-kernel-only options removed. Options that change the
++ * firmware or userspace ABI are kept unchanged. */
++#ifndef DGPU_CONFIG_H
++#define DGPU_CONFIG_H
++#define SUPPORT_PERCONTEXT_FREELIST
++#define GPUVIRT_VALIDATION_NUM_OS 8
++#define GPUVIRT_VALIDATION_NUM_REGIONS 2
++#define PVRSRV_APPHINT_OSIDREGION0MIN "0x00000000 0x04000000 0x10000000 0x18000000 0x20000000 0x28000000 0x30000000 0x38000000"
++#define PVRSRV_APPHINT_OSIDREGION0MAX "0x3FFFFFFF 0x0FFFFFFF 0x17FFFFFF 0x1FFFFFFF 0x27FFFFFF 0x2FFFFFFF 0x37FFFFFF 0x3FFFFFFF"
++#define PVRSRV_APPHINT_OSIDREGION1MIN "0x3F000000 0x3F000000 0x3F000000 0x3F000000 0x3F000000 0x3F000000 0x3F000000 0x3F000000"
++#define PVRSRV_APPHINT_OSIDREGION1MAX "0x3FFFFFFF 0x3FFFFFFF 0x3FFFFFFF 0x3FFFFFFF 0x3FFFFFFF 0x3FFFFFFF 0x3FFFFFFF 0x3FFFFFFF"
++#define PVRSRV_APPHINT_VALIDATEIRQ 0
++#define RGX_FW_FILENAME "rgx.fw"
++#define SUPPORT_MULTIBVNC
++#define PVR_BUILD_TYPE "release"
++#define PVRSRV_MODNAME "pvrsrvkm"
++#define PVRSYNC_MODNAME "pvr_sync"
++#define SUPPORT_RGX 1
++#define RELEASE
++#define RGX_BVNC_CORE_KM_HEADER "cores/rgxcore_km_22.87.104.18.h"
++#define RGX_BNC_CONFIG_KM_HEADER "configs/rgxconfig_km_22.V.104.18.h"
++#define SUPPORT_MULTIBVNC_RUNTIME_BVNC_ACQUISITION
++#define PDUMP_STREAMBUF_MAX_SIZE_MB 16
++#define PVRSRV_VZ_NUM_OSID
++#define PVRSRV_APPHINT_DRIVERMODE 0x7FFFFFFF
++#define RGX_FW_HEAP_SHIFT 25
++#define PVRSRV_FULL_SYNC_TRACKING_HISTORY_LEN 256
++#define SUPPORT_MMU_PENDING_FAULT_PROTECTION
++#define CACHEFLUSH_NO_KMRBF_USING_UMVA
++#define IMG_1_11_OPTS 0xffffffff
++#define HWR_DEFAULT_ENABLED
++#define PVRSRV_APPHINT_HWRDEBUGDUMPLIMIT APPHNT_BLDVAR_DBGDUMPLIMIT
++#define PVRSRV_APPHINT_ENABLETRUSTEDDEVICEACECONFIG IMG_FALSE
++#define PVRSRV_APPHINT_GENERAL_NON4K_HEAP_PAGE_SIZE 0x4000
++#define PVRSRV_APPHINT_HWPERFCLIENTBUFFERSIZE 786432
++#define PVRSRV_APPHINT_ENABLESIGNATURECHECKS APPHNT_BLDVAR_ENABLESIGNATURECHECKS
++#define PVRSRV_APPHINT_SIGNATURECHECKSBUFSIZE RGXFW_SIG_BUFFER_SIZE_MIN
++#define PVRSRV_APPHINT_BIFTILINGMODE 4
++#define PVRSRV_APPHINT_ENABLEFULLSYNCTRACKING IMG_FALSE
++#define PVRSRV_APPHINT_ENABLEPAGEFAULTDEBUG IMG_FALSE
++#define PVRSRV_APPHINT_DISABLECLOCKGATING 0
++#define PVRSRV_APPHINT_DISABLEDMOVERLAP 0
++#define PVRSRV_APPHINT_ENABLECDMKILLINGRANDMODE 0
++#define PVRSRV_APPHINT_ENABLEFWCONTEXTSWITCH RGXFWIF_INICFG_CTXSWITCH_DM_ALL
++#define PVRSRV_APPHINT_VDMCONTEXTSWITCHMODE RGXFWIF_INICFG_VDM_CTX_STORE_MODE_INDEX
++#define PVRSRV_APPHINT_ENABLERDPOWERISLAND RGX_RD_POWER_ISLAND_DEFAULT
++#define PVRSRV_APPHINT_FIRMWAREPERF FW_PERF_CONF_NONE
++#define PVRSRV_APPHINT_FWCONTEXTSWITCHPROFILE RGXFWIF_CTXSWITCH_PROFILE_MEDIUM_EN
++#define PVRSRV_APPHINT_HWPERFDISABLECUSTOMCOUNTERFILTER 0
++#define PVRSRV_APPHINT_HWPERFFWBUFSIZEINKB 2048
++#define PVRSRV_APPHINT_HWPERFHOSTBUFSIZEINKB 2048
++#define PVRSRV_APPHINT_HWPERFHOSTTHREADTIMEOUTINMS 50
++#define PVRSRV_APPHINT_JONESDISABLEMASK 0
++#define PVRSRV_APPHINT_NEWFILTERINGMODE 1
++#define PVRSRV_APPHINT_TRUNCATEMODE 0
++#define PVRSRV_APPHINT_USEMETAT1 RGX_META_T1_OFF
++#define PVRSRV_APPHINT_EMUMAXFREQ 0
++#define PVRSRV_APPHINT_GPIOVALIDATIONMODE 0
++#define PVRSRV_APPHINT_RGXBVNC ""
++#define PVRSRV_APPHINT_ENABLETRUSTEDDEVICEACECONFIG IMG_FALSE
++#define PVRSRV_APPHINT_CLEANUPTHREADPRIORITY 5
++#define PVRSRV_APPHINT_WATCHDOGTHREADPRIORITY 0
++#define PVRSRV_APPHINT_ASSERTONHWRTRIGGER IMG_FALSE
++#define PVRSRV_APPHINT_ASSERTOUTOFMEMORY IMG_FALSE
++#define PVRSRV_APPHINT_CHECKMLIST APPHNT_BLDVAR_DEBUG
++#define PVRSRV_APPHINT_DISABLEFEDLOGGING IMG_FALSE
++#define PVRSRV_APPHINT_ENABLEAPM RGX_ACTIVEPM_DEFAULT
++#define PVRSRV_APPHINT_ENABLEHTBLOGGROUP 0
++#define PVRSRV_APPHINT_ENABLELOGGROUP RGXFWIF_LOG_TYPE_NONE
++#define PVRSRV_APPHINT_FIRMWARELOGTYPE 0
++#define PVRSRV_APPHINT_FWTRACEBUFSIZEINDWORDS RGXFW_TRACE_BUF_DEFAULT_SIZE_IN_DWORDS
++#define PVRSRV_APPHINT_HTBOPERATIONMODE HTB_OPMODE_DROPOLDEST
++#define PVRSRV_APPHINT_FBCDCVERSIONOVERRIDE 0
++#define PVRSRV_APPHINT_HTBUFFERSIZE 64
++#define PVRSRV_APPHINT_ENABLEFTRACEGPU IMG_FALSE
++#define PVRSRV_APPHINT_HWPERFFWFILTER 0
++#define PVRSRV_APPHINT_HWPERFHOSTFILTER 0
++#define PVRSRV_APPHINT_HWPERFCLIENTFILTER_SERVICES 0
++#define PVRSRV_APPHINT_HWPERFCLIENTFILTER_EGL 0
++#define PVRSRV_APPHINT_HWPERFCLIENTFILTER_OPENGLES 0
++#define PVRSRV_APPHINT_HWPERFCLIENTFILTER_OPENCL 0
++#define PVRSRV_APPHINT_HWPERFCLIENTFILTER_VULKAN 0
++#define PVRSRV_APPHINT_TIMECORRCLOCK 0
++#define PVRSRV_APPHINT_ENABLEFWPOISONONFREE IMG_FALSE
++#define PVRSRV_APPHINT_FWPOISONONFREEVALUE 0xBD
++#define PVRSRV_APPHINT_ZEROFREELIST IMG_FALSE
++#define PVRSRV_APPHINT_DUSTREQUESTINJECT IMG_FALSE
++#define PVRSRV_APPHINT_DISABLEPDUMPPANIC IMG_FALSE
++#define PVRSRV_APPHINT_CACHEOPCONFIG 0
++#define PVRSRV_APPHINT_CACHEOPGFTHRESHOLDSIZE 0
++#define PVRSRV_APPHINT_CACHEOPUMKMHRESHOLDSIZE 0
++#define PVRSRV_APPHINT_IGNOREHWREPORTEDBVNC IMG_FALSE
++#define PVRSRV_APPHINT_PHYSMEMTESTPASSES APPHNT_PHYSMEMTEST_ENABLE
++#define SOC_TIMER_FREQ 20
++#define PDVFS_COM_HOST 1
++#define PDVFS_COM_AP 2
++#define PDVFS_COM_PMC 3
++#define PDVFS_COM PDVFS_COM_HOST
++#define PVR_GPIO_MODE_GENERAL 1
++#define PVR_GPIO_MODE_POWMON_PIN 2
++#define PVR_GPIO_MODE PVR_GPIO_MODE_GENERAL
++#define PVR_ANNOTATION_MAX_LEN 63
++#define PVRSRV_ENABLE_CCCB_UTILISATION_INFO
++#define PVRSRV_ENABLE_CCCB_UTILISATION_INFO_THRESHOLD 90
++#define SUPPORT_SERVER_SYNC_IMPL
++#define PVR_USE_FENCE_SYNC_MODEL 1
++#define PVRSRV_SYNC_CHECKPOINT_CCB
++#define PVR_DRM_NAME "pvr"
++#define DEVICE_MEMSETCPY_ALIGN_IN_BYTES 8
++#define PVRSRV_RGX_LOG2_CLIENT_CCB_SIZE_TQ3D 14
++#define PVRSRV_RGX_LOG2_CLIENT_CCB_SIZE_TQ2D 14
++#define PVRSRV_RGX_LOG2_CLIENT_CCB_SIZE_CDM 13
++#define PVRSRV_RGX_LOG2_CLIENT_CCB_SIZE_TA 15
++#define PVRSRV_RGX_LOG2_CLIENT_CCB_SIZE_3D 16
++#define PVRSRV_RGX_LOG2_CLIENT_CCB_SIZE_KICKSYNC 13
++#define PVRSRV_RGX_LOG2_CLIENT_CCB_MAX_SIZE_TQ3D 15
++#define PVRSRV_RGX_LOG2_CLIENT_CCB_MAX_SIZE_TQ2D 15
++#define PVRSRV_RGX_LOG2_CLIENT_CCB_MAX_SIZE_CDM 15
++#define PVRSRV_RGX_LOG2_CLIENT_CCB_MAX_SIZE_TA 16
++#define PVRSRV_RGX_LOG2_CLIENT_CCB_MAX_SIZE_3D 17
++#define PVRSRV_RGX_LOG2_CLIENT_CCB_MAX_SIZE_KICKSYNC 13
++#define SUPPORT_NATIVE_FENCE_SYNC
++#define PVRSRV_POISON_ON_ALLOC_VALUE 0xd9
++#define PVRSRV_POISON_ON_FREE_VALUE 0x63
++#define PVR_DIRTY_BYTES_FLUSH_THRESHOLD 524288
++#define PVR_BUILD_DIR "xnu_dandelion"
++#define PVRSRV_NEED_PVR_DPF
++#define LINUX 1 /* selects the DDK code paths for a hosted kernel; no Linux headers are used */
++#endif
+diff --git a/dandelion_ddk/port/include/dgpu_linux.h b/dandelion_ddk/port/include/dgpu_linux.h
+new file mode 100644
+index 0000000..a50af16
+--- /dev/null
++++ b/dandelion_ddk/port/include/dgpu_linux.h
+@@ -0,0 +1,211 @@
++/*
++ * The small subset of the Linux kernel API that the DDK 1.11 services core uses
++ * directly, mapped to compiler builtins or to the dgpu_os.h layer.
++ */
++#ifndef DGPU_LINUX_H
++#define DGPU_LINUX_H
++
++#include <stdarg.h>
++#include <stddef.h>
++#include <stdbool.h>
++#include <limits.h>
++
++typedef unsigned char u8, __u8;
++typedef unsigned short u16, __u16;
++typedef unsigned int u32, __u32;
++typedef unsigned long long u64, __u64;
++typedef signed char s8, __s8;
++typedef short s16, __s16;
++typedef int s32, __s32;
++typedef long long s64, __s64;
++
++typedef __UINT8_TYPE__ uint8_t;
++typedef __UINT16_TYPE__ uint16_t;
++typedef __UINT32_TYPE__ uint32_t;
++typedef __UINT64_TYPE__ uint64_t;
++typedef __INT8_TYPE__ int8_t;
++typedef __INT16_TYPE__ int16_t;
++typedef __INT32_TYPE__ int32_t;
++typedef __INT64_TYPE__ int64_t;
++typedef __UINTPTR_TYPE__ uintptr_t;
++typedef __INTPTR_TYPE__ intptr_t;
++typedef __INTMAX_TYPE__ intmax_t;
++typedef __UINTMAX_TYPE__ uintmax_t;
++
++typedef long ssize_t;
++typedef long long loff_t;
++typedef long off_t;
++typedef int pid_t;
++typedef unsigned long long phys_addr_t, dma_addr_t, resource_size_t;
++typedef unsigned int gfp_t;
++
++#define UINT32_MAX 0xffffffffU
++#define UINT64_MAX 0xffffffffffffffffULL
++#define INT32_MAX 0x7fffffff
++#ifndef SIZE_MAX
++#define SIZE_MAX ULONG_MAX
++#endif
++
++#define U32_C(x) x ## U
++#define U64_C(x) x ## ULL
++#define S32_C(x) x
++#define S64_C(x) x ## LL
++#define UINT32_C(x) x ## U
++#define UINT64_C(x) x ## ULL
++#define array_index_nospec(i, s) ((i) < (s) ? (i) : 0)
++
++#define __user
++#define __kernel
++#define __iomem
++#define __force
++#define __init
++#define __exit
++#define __maybe_unused __attribute__((unused))
++#ifndef __printf
++#define __printf(a, b) __attribute__((format(printf, a, b)))
++#endif
++#ifndef __always_inline
++#define __always_inline inline __attribute__((always_inline))
++#endif
++#define likely(x) __builtin_expect(!!(x), 1)
++#define unlikely(x) __builtin_expect(!!(x), 0)
++#define barrier() __asm__ volatile("" ::: "memory")
++#define EXPORT_SYMBOL(x)
++#define MODULE_PARM_DESC(a, b)
++#define module_param(a, b, c)
++#define module_param_named(a, b, c, d)
++#define IS_ENABLED(x) 0
++#define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
++#define LINUX_VERSION_CODE KERNEL_VERSION(4, 9, 117)
++
++#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
++#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
++#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
++#define min(a, b) ({ __typeof__(a) _a = (a); __typeof__(b) _b = (b); _a < _b ? _a : _b; })
++#define max(a, b) ({ __typeof__(a) _a = (a); __typeof__(b) _b = (b); _a > _b ? _a : _b; })
++#define min_t(t, a, b) ({ t _a = (a); t _b = (b); _a < _b ? _a : _b; })
++#define max_t(t, a, b) ({ t _a = (a); t _b = (b); _a > _b ? _a : _b; })
++#define do_div(n, base) ({ u32 _r = (u64)(n) % (u32)(base); (n) = (u64)(n) / (u32)(base); _r; })
++
++/* string and format functions: all exported by XNU's libkern */
++extern void *memcpy(void *, const void *, size_t);
++extern void *memmove(void *, const void *, size_t);
++extern void *memset(void *, int, size_t);
++extern int memcmp(const void *, const void *, size_t);
++static inline char *dgpu_strcpy(char *d, const char *s) { __builtin_memcpy(d, s, __builtin_strlen(s) + 1); return d; }
++#define strcpy dgpu_strcpy
++static inline char *dgpu_strcat(char *d, const char *s) { dgpu_strcpy(d + __builtin_strlen(d), s); return d; }
++#define strcat dgpu_strcat
++extern size_t strlen(const char *);
++extern size_t strnlen(const char *, size_t);
++extern size_t strlcpy(char *, const char *, size_t);
++extern size_t strlcat(char *, const char *, size_t);
++extern char *strncpy(char *, const char *, size_t);
++extern char *strncat(char *, const char *, size_t);
++extern int strcmp(const char *, const char *);
++extern int strncmp(const char *, const char *, size_t);
++extern char *strstr(const char *, const char *);
++extern char *strchr(const char *, int);
++extern int snprintf(char *, size_t, const char *, ...) __printf(3, 4);
++extern int vsnprintf(char *, size_t, const char *, va_list) __printf(3, 0);
++extern int sprintf(char *, const char *, ...) __printf(2, 3);
++extern int sscanf(const char *, const char *, ...);
++extern int printf(const char *, ...) __printf(1, 2);
++#define printk printf
++#define scnprintf snprintf
++#define pr_err(...) printf(__VA_ARGS__)
++#define pr_info(...) printf(__VA_ARGS__)
++#define pr_warn(...) printf(__VA_ARGS__)
++#define KERN_ERR ""
++#define KERN_INFO ""
++#define KERN_WARNING ""
++
++static inline int isdigit(int c) { return c >= '0' && c <= '9'; }
++static inline int isspace(int c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
++
++#define mb() __asm__ volatile("dsb sy" ::: "memory")
++#define rmb() __asm__ volatile("dsb ld" ::: "memory")
++#define wmb() __asm__ volatile("dsb st" ::: "memory")
++#define smp_mb() __asm__ volatile("dmb ish" ::: "memory")
++#define smp_wmb() __asm__ volatile("dmb ishst" ::: "memory")
++#define smp_rmb() __asm__ volatile("dmb ishld" ::: "memory")
++
++/* device registers (little endian) */
++static inline u8 readb(const volatile void *a) { u8 v = *(const volatile u8 *)a; rmb(); return v; }
++static inline u16 readw(const volatile void *a) { u16 v = *(const volatile u16 *)a; rmb(); return v; }
++static inline u32 readl(const volatile void *a) { u32 v = *(const volatile u32 *)a; rmb(); return v; }
++static inline u64 readq(const volatile void *a) { u64 v = *(const volatile u64 *)a; rmb(); return v; }
++static inline void writeb(u8 v, volatile void *a) { wmb(); *(volatile u8 *)a = v; }
++static inline void writew(u16 v, volatile void *a) { wmb(); *(volatile u16 *)a = v; }
++static inline void writel(u32 v, volatile void *a) { wmb(); *(volatile u32 *)a = v; }
++static inline void writeq(u64 v, volatile void *a) { wmb(); *(volatile u64 *)a = v; }
++#define readl_relaxed(a) (*(const volatile u32 *)(a))
++#define writel_relaxed(v, a) (*(volatile u32 *)(a) = (v))
++
++/* atomics */
++typedef struct { int counter; } atomic_t;
++#define ATOMIC_INIT(i) { (i) }
++static inline int atomic_read(const atomic_t *a) { return __atomic_load_n(&a->counter, __ATOMIC_RELAXED); }
++static inline void atomic_set(atomic_t *a, int i) { __atomic_store_n(&a->counter, i, __ATOMIC_RELAXED); }
++static inline int atomic_add_return(int i, atomic_t *a) { return __atomic_add_fetch(&a->counter, i, __ATOMIC_SEQ_CST); }
++static inline void atomic_add(int i, atomic_t *a) { (void)atomic_add_return(i, a); }
++static inline int atomic_inc_return(atomic_t *a) { return atomic_add_return(1, a); }
++static inline int atomic_dec_return(atomic_t *a) { return atomic_add_return(-1, a); }
++static inline void atomic_inc(atomic_t *a) { atomic_add(1, a); }
++static inline void atomic_dec(atomic_t *a) { atomic_add(-1, a); }
++static inline int atomic_dec_and_test(atomic_t *a) { return atomic_dec_return(a) == 0; }
++static inline int atomic_cmpxchg(atomic_t *a, int o, int n)
++{
++	__atomic_compare_exchange_n(&a->counter, &o, n, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
++	return o;
++}
++static inline int __atomic_add_unless(atomic_t *a, int add, int unless)
++{
++	int c = atomic_read(a);
++	while (c != unless) {
++		int old = atomic_cmpxchg(a, c, c + add);
++		if (old == c)
++			break;
++		c = old;
++	}
++	return c;
++}
++
++/* locks, backed by dgpu_os.h mutexes (rw semaphores are exclusive here) */
++struct mutex { void *impl; int locked; };
++struct rw_semaphore { struct mutex m; };
++void mutex_init(struct mutex *);
++void mutex_destroy(struct mutex *);
++void mutex_lock(struct mutex *);
++void mutex_unlock(struct mutex *);
++int mutex_trylock(struct mutex *);
++static inline int mutex_is_locked(struct mutex *m) { return __atomic_load_n(&m->locked, __ATOMIC_RELAXED); }
++#define mutex_lock_nested(m, s) mutex_lock(m)
++#define init_rwsem(s) mutex_init(&(s)->m)
++#define down_read(s) mutex_lock(&(s)->m)
++#define up_read(s) mutex_unlock(&(s)->m)
++#define down_write(s) mutex_lock(&(s)->m)
++#define up_write(s) mutex_unlock(&(s)->m)
++#define down_read_nested(s, c) down_read(s)
++#define down_write_nested(s, c) down_write(s)
++
++typedef struct { struct mutex m; } spinlock_t;
++#define spin_lock_init(l) mutex_init(&(l)->m)
++#define spin_lock(l) mutex_lock(&(l)->m)
++#define spin_unlock(l) mutex_unlock(&(l)->m)
++#define spin_lock_irqsave(l, f) do { (f) = 0; mutex_lock(&(l)->m); } while (0)
++#define spin_unlock_irqrestore(l, f) do { (void)(f); mutex_unlock(&(l)->m); } while (0)
++
++/* XNU arm64 pages: GPU and CPU mappings both use 16 KiB */
++#define PAGE_SHIFT 14
++#define PAGE_SIZE (1UL << PAGE_SHIFT)
++#define PAGE_MASK (~(PAGE_SIZE - 1))
++
++void dgpu_bug(const char *file, int line);
++#define BUG() dgpu_bug(__FILE__, __LINE__)
++#define BUG_ON(c) do { if (c) BUG(); } while (0)
++#define WARN_ON(c) ({ int _w = !!(c); if (_w) printf("DANDELION GPU: warning at %s:%d\n", __FILE__, __LINE__); _w; })
++#define WARN_ON_ONCE(c) WARN_ON(c)
++#define BUILD_BUG_ON(c) _Static_assert(!(c), #c)
++
++#endif
+diff --git a/dandelion_ddk/port/include/dgpu_mtkpp.h b/dandelion_ddk/port/include/dgpu_mtkpp.h
+new file mode 100644
+index 0000000..371c1eb
+--- /dev/null
++++ b/dandelion_ddk/port/include/dgpu_mtkpp.h
+@@ -0,0 +1 @@
++extern int dgpu_mtkpp_id;
+diff --git a/dandelion_ddk/port/include/dgpu_prefix.h b/dandelion_ddk/port/include/dgpu_prefix.h
+new file mode 100644
+index 0000000..3221037
+--- /dev/null
++++ b/dandelion_ddk/port/include/dgpu_prefix.h
+@@ -0,0 +1,4 @@
++#ifndef DGPU_PREFIX_H
++#define DGPU_PREFIX_H
++#include "dgpu_linux.h"
++#endif
+diff --git a/dandelion_ddk/port/include/rogue_trace_events.h b/dandelion_ddk/port/include/rogue_trace_events.h
+new file mode 100644
+index 0000000..75ab2ae
+--- /dev/null
++++ b/dandelion_ddk/port/include/rogue_trace_events.h
+@@ -0,0 +1,2 @@
++/* no tracepoints on XNU; the single caller is compiled out (CONFIG_EVENT_TRACING unset) */
++#define trace_rogue_create_fw_context(a, b, c) ((void)0)
+diff --git a/dandelion_ddk/port/include/sysinfo.h b/dandelion_ddk/port/include/sysinfo.h
+new file mode 100644
+index 0000000..592b96b
+--- /dev/null
++++ b/dandelion_ddk/port/include/sysinfo.h
+@@ -0,0 +1,11 @@
++#if !defined(__SYSINFO_H__)
++#define __SYSINFO_H__
++/* MT6765 values from services/system/rgx_mtk/{sysinfo,sysconfig}.h of 1.11ED5425693 */
++#define MAX_HW_TIME_US				(1000000)
++#define DEVICES_WATCHDOG_POWER_ON_SLEEP_TIMEOUT	(10000)
++#define DEVICES_WATCHDOG_POWER_OFF_SLEEP_TIMEOUT	(3600000)
++#define WAIT_TRY_COUNT				(20000)
++#define SYS_DEVICE_COUNT			1
++#define SYS_PHYS_HEAP_COUNT			1
++#define SYS_RGX_DEV_DRM_BUS_ID			"platform:pvrsrvkm"
++#endif
+diff --git a/dandelion_ddk/port/xnu/dandelion_pvr_abi.h b/dandelion_ddk/port/xnu/dandelion_pvr_abi.h
+new file mode 100644
+index 0000000..c09083c
+--- /dev/null
++++ b/dandelion_ddk/port/xnu/dandelion_pvr_abi.h
+@@ -0,0 +1,55 @@
++/*
++ * The IOKit interface between the "DandelionPVR" kernel service and userspace.
++ * It replaces what img-pvr gets from /dev/dri/renderD*, mmap and sync files on
++ * Linux. Include from both sides.
++ */
++#ifndef DANDELION_PVR_ABI_H
++#define DANDELION_PVR_ABI_H
++
++#include <stdint.h>
++
++#define DANDELION_PVR_SERVICE	"DandelionPVR"
++#define DANDELION_PVR_ABI	1
++
++/*
++ * Fences and timelines are numbers in ranges that no real file descriptor
++ * reaches, so userspace can hand them around where Linux code expects fds
++ * (including inside the job kick structures) and still tell them apart.
++ */
++#define DANDELION_PVR_FENCE_BASE	0x40000000
++#define DANDELION_PVR_TIMELINE_BASE	0x41000000
++
++enum {
++	/* struct in: dandelion_pvr_bridge. scalar out: [0] PVRSRV_ERROR of dispatch */
++	kDandelionPVRBridge = 0,
++	/* scalar in: [0] PMR handle. scalar out: [0] address, [1] size */
++	kDandelionPVRMap,
++	/* scalar in: [0] address returned by Map */
++	kDandelionPVRUnmap,
++	/* scalar out: [0] timeline */
++	kDandelionPVRTimelineCreate,
++	/* scalar in: [0] timeline */
++	kDandelionPVRTimelineDestroy,
++	/* scalar in: [0] fence, [1] timeout ms. scalar out: [0] 0 done, 1 timeout, 2 error */
++	kDandelionPVRFenceWait,
++	/* scalar in: [0] fence, [1] fence. scalar out: [0] merged fence */
++	kDandelionPVRFenceMerge,
++	/* scalar in: [0] fence. scalar out: [0] new fence */
++	kDandelionPVRFenceDup,
++	/* scalar in: [0] fence */
++	kDandelionPVRFenceClose,
++	/* scalar out: [0] DANDELION_PVR_ABI, [1] GPU page shift */
++	kDandelionPVRInfo,
++	kDandelionPVRMethodCount
++};
++
++struct dandelion_pvr_bridge {
++	uint32_t bridge_id;
++	uint32_t func_id;
++	uint64_t in_ptr;
++	uint64_t out_ptr;
++	uint32_t in_size;
++	uint32_t out_size;
++};
++
++#endif
+diff --git a/iokit/Kernel/dandelion_pvr.cpp b/iokit/Kernel/dandelion_pvr.cpp
+new file mode 100644
+index 0000000..3628bd1
+--- /dev/null
++++ b/iokit/Kernel/dandelion_pvr.cpp
+@@ -0,0 +1,698 @@
++/*
++ * XNU side of the PowerVR DDK port: the host services declared in dgpu_os.h and
++ * the "DandelionPVR" IOKit service that userspace drives the GPU through.
++ * The DDK itself is a separately built object (dandelion_ddk/, staged by 0150-stage-dandelion-ddk.sh).
++ */
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOKitKeysPrivate.h>
++#include <mach/vm_param.h>
++#include <pexpert/pexpert.h>
++#include <sys/systm.h>
++
++#include "../../dandelion_ddk/port/env/dgpu_os.h"
++#include "../../dandelion_ddk/port/env/dgpu_api.h"
++#include "../../dandelion_ddk/port/xnu/dandelion_pvr_abi.h"
++
++extern "C" {
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/clock.h>
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern kern_return_t thread_terminate(thread_t);
++extern uint64_t thread_tid(thread_t);
++extern int proc_selfpid(void);
++extern void proc_selfname(char *buf, int size);
++void dandelion_pvr_bringup(uint32_t level, uint64_t regs_phys, uint32_t regs_size,
++    uint32_t core_hz, const char *fw_dir);
++}
++
++#define LOG(fmt, ...) printf("DANDELION GPU: " fmt "\n", ##__VA_ARGS__)
++
++/* ---- heap, time ------------------------------------------------------- */
++
++struct alloc_header {
++	uint64_t size;
++	uint64_t pad;
++};
++
++extern "C" void *
++dgpu_host_alloc(unsigned long size)
++{
++	struct alloc_header *h;
++
++	if (size > (64ul << 20)) {
++		return NULL;
++	}
++	h = (struct alloc_header *)IOMallocZeroData(size + sizeof(*h));
++	if (h == NULL) {
++		return NULL;
++	}
++	h->size = size + sizeof(*h);
++	return h + 1;
++}
++
++extern "C" void
++dgpu_host_free(void *p)
++{
++	if (p != NULL) {
++		struct alloc_header *h = (struct alloc_header *)p - 1;
++		IOFreeData(h, h->size);
++	}
++}
++
++extern "C" unsigned long long
++dgpu_host_time_ns(void)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns;
++}
++
++extern "C" void
++dgpu_host_sleep_ms(unsigned int ms)
++{
++	IOSleep(ms);
++}
++
++extern "C" void
++dgpu_host_delay_us(unsigned int us)
++{
++	IODelay(us);
++}
++
++extern "C" void
++dgpu_host_yield(void)
++{
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* ---- locks and events ------------------------------------------------- */
++
++extern "C" void *
++dgpu_host_lock_alloc(void)
++{
++	return IOLockAlloc();
++}
++
++extern "C" void
++dgpu_host_lock_free(void *lock)
++{
++	if (lock != NULL) {
++		IOLockFree((IOLock *)lock);
++	}
++}
++
++extern "C" void
++dgpu_host_lock(void *lock)
++{
++	IOLockLock((IOLock *)lock);
++}
++
++extern "C" void
++dgpu_host_unlock(void *lock)
++{
++	IOLockUnlock((IOLock *)lock);
++}
++
++extern "C" int
++dgpu_host_trylock(void *lock)
++{
++	return IOLockTryLock((IOLock *)lock) ? 1 : 0;
++}
++
++struct dgpu_event {
++	IOLock *lock;
++	unsigned long long seq;
++};
++
++extern "C" void *
++dgpu_host_event_alloc(void)
++{
++	struct dgpu_event *e = (struct dgpu_event *)dgpu_host_alloc(sizeof(*e));
++
++	if (e == NULL) {
++		return NULL;
++	}
++	e->lock = IOLockAlloc();
++	if (e->lock == NULL) {
++		dgpu_host_free(e);
++		return NULL;
++	}
++	return e;
++}
++
++extern "C" void
++dgpu_host_event_free(void *ev)
++{
++	struct dgpu_event *e = (struct dgpu_event *)ev;
++
++	IOLockFree(e->lock);
++	dgpu_host_free(e);
++}
++
++extern "C" unsigned long long
++dgpu_host_event_seq(void *ev)
++{
++	struct dgpu_event *e = (struct dgpu_event *)ev;
++	unsigned long long seq;
++
++	IOLockLock(e->lock);
++	seq = e->seq;
++	IOLockUnlock(e->lock);
++	return seq;
++}
++
++extern "C" int
++dgpu_host_event_wait(void *ev, unsigned long long seq, unsigned long long timeout_us)
++{
++	struct dgpu_event *e = (struct dgpu_event *)ev;
++	uint64_t interval, deadline;
++	int timed_out = 0;
++
++	nanoseconds_to_absolutetime(timeout_us * 1000ULL, &interval);
++	deadline = mach_absolute_time() + interval;
++
++	IOLockLock(e->lock);
++	while (e->seq == seq) {
++		if (IOLockSleepDeadline(e->lock, e, *(AbsoluteTime *)&deadline,
++		    THREAD_UNINT) == THREAD_TIMED_OUT) {
++			timed_out = (e->seq == seq);
++			break;
++		}
++	}
++	IOLockUnlock(e->lock);
++	return timed_out;
++}
++
++extern "C" void
++dgpu_host_event_signal(void *ev)
++{
++	struct dgpu_event *e = (struct dgpu_event *)ev;
++
++	IOLockLock(e->lock);
++	e->seq++;
++	IOLockWakeup(e->lock, e, false);
++	IOLockUnlock(e->lock);
++}
++
++/* ---- threads and processes -------------------------------------------- */
++
++struct dgpu_thread_state {
++	dgpu_thread_fn fn;
++	void *arg;
++	void *done;	/* event, signalled once */
++};
++
++static void
++thread_trampoline(void *param, wait_result_t wr __unused)
++{
++	struct dgpu_thread_state *t = (struct dgpu_thread_state *)param;
++
++	t->fn(t->arg);
++	dgpu_host_event_signal(t->done);
++	thread_terminate(current_thread());
++}
++
++extern "C" void *
++dgpu_host_thread_start(dgpu_thread_fn fn, void *arg, const char *name __unused)
++{
++	struct dgpu_thread_state *t = (struct dgpu_thread_state *)dgpu_host_alloc(sizeof(*t));
++	thread_t th;
++
++	if (t == NULL) {
++		return NULL;
++	}
++	t->fn = fn;
++	t->arg = arg;
++	t->done = dgpu_host_event_alloc();
++	if (t->done == NULL || kernel_thread_start(thread_trampoline, t, &th) != KERN_SUCCESS) {
++		if (t->done != NULL) {
++			dgpu_host_event_free(t->done);
++		}
++		dgpu_host_free(t);
++		return NULL;
++	}
++	thread_deallocate(th);
++	return t;
++}
++
++extern "C" int
++dgpu_host_thread_join(void *thread, unsigned int timeout_ms)
++{
++	struct dgpu_thread_state *t = (struct dgpu_thread_state *)thread;
++
++	if (dgpu_host_event_wait(t->done, 0, timeout_ms * 1000ULL)) {
++		return 1;
++	}
++	dgpu_host_event_free(t->done);
++	dgpu_host_free(t);
++	return 0;
++}
++
++extern "C" int
++dgpu_host_pid(void)
++{
++	return proc_selfpid();
++}
++
++extern "C" unsigned long
++dgpu_host_tid(void)
++{
++	return (unsigned long)thread_tid(current_thread());
++}
++
++extern "C" void
++dgpu_host_proc_name(char *buf, int len)
++{
++	proc_selfname(buf, len);
++}
++
++extern "C" int
++dgpu_host_copyin(const void *user, void *kernel, unsigned long size)
++{
++	return copyin((user_addr_t)user, kernel, size);
++}
++
++extern "C" int
++dgpu_host_copyout(const void *kernel, void *user, unsigned long size)
++{
++	return copyout(kernel, (user_addr_t)user, size);
++}
++
++/* ---- GPU memory ------------------------------------------------------- */
++
++struct dgpu_pages {
++	IOBufferMemoryDescriptor *md;
++	IOMemoryMap *map;	/* kernel write-combined view */
++};
++
++extern "C" void *
++dgpu_host_pages_alloc(unsigned long long size, int contiguous)
++{
++	struct dgpu_pages *p;
++	IOOptionBits options = kIODirectionInOut | kIOMemoryKernelUserShared |
++	    kIOMapWriteCombineCache;
++
++	if (size == 0) {
++		return NULL;
++	}
++	size = (size + PAGE_SIZE - 1) & ~(unsigned long long)PAGE_MASK;
++	if (contiguous) {
++		options |= kIOMemoryHostPhysicallyContiguous;
++	}
++	p = (struct dgpu_pages *)dgpu_host_alloc(sizeof(*p));
++	if (p == NULL) {
++		return NULL;
++	}
++	p->md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, options, size, PAGE_SIZE);
++	if (p->md != NULL) {
++		p->map = p->md->createMappingInTask(kernel_task, 0,
++		    kIOMapAnywhere | kIOMapWriteCombineCache);
++	}
++	if (p->map == NULL) {
++		OSSafeReleaseNULL(p->md);
++		dgpu_host_free(p);
++		return NULL;
++	}
++	bzero((void *)p->map->getVirtualAddress(), size);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	return p;
++}
++
++extern "C" void
++dgpu_host_pages_free(void *pages)
++{
++	struct dgpu_pages *p = (struct dgpu_pages *)pages;
++
++	p->map->release();
++	p->md->release();
++	dgpu_host_free(p);
++}
++
++extern "C" void *
++dgpu_host_pages_kva(void *pages)
++{
++	return (void *)((struct dgpu_pages *)pages)->map->getVirtualAddress();
++}
++
++extern "C" unsigned long long
++dgpu_host_pages_phys(void *pages, unsigned long long offset)
++{
++	struct dgpu_pages *p = (struct dgpu_pages *)pages;
++	IOByteCount length = 0;
++
++	return p->md->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
++}
++
++extern "C" void *
++dgpu_host_iomap(unsigned long long phys, unsigned long size)
++{
++	return (void *)ml_io_map((vm_offset_t)phys, size);
++}
++
++extern "C" unsigned long long
++dgpu_host_ram_size(void)
++{
++	return max_mem;
++}
++
++extern "C" void
++dgpu_host_log(const char *line)
++{
++	LOG("%s", line);
++}
++
++extern "C" void
++dgpu_host_panic(const char *msg)
++{
++	panic("DANDELION GPU: %s", msg);
++}
++
++/* ---- user client ------------------------------------------------------ */
++
++class DandelionPVR : public IOService
++{
++	OSDeclareDefaultStructors(DandelionPVR);
++public:
++	virtual IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++};
++
++struct pvr_mapping {
++	struct pvr_mapping *next;
++	IOMemoryMap *map;
++	void *ref;
++};
++
++class DandelionPVRUserClient : public IOUserClient
++{
++	OSDeclareDefaultStructors(DandelionPVRUserClient);
++
++	task_t fTask;
++	void *fConnection;
++	IOLock *fLock;
++	struct pvr_mapping *fMappings;
++
++	IOReturn map(uint64_t handle, uint64_t *address, uint64_t *size);
++	IOReturn unmap(uint64_t address);
++
++public:
++	virtual bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	virtual void free(void) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(DandelionPVR, IOService);
++OSDefineMetaClassAndStructors(DandelionPVRUserClient, IOUserClient);
++
++IOReturn
++DandelionPVR::newUserClient(task_t owningTask, void *securityID, UInt32 type,
++    OSDictionary *properties __unused, IOUserClient **handler)
++{
++	DandelionPVRUserClient *client = OSTypeAlloc(DandelionPVRUserClient);
++
++	if (client == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (!client->initWithTask(owningTask, securityID, type)) {
++		client->release();
++		return kIOReturnNoMemory;
++	}
++	if (!client->attach(this)) {
++		client->release();
++		return kIOReturnNoResources;
++	}
++	if (!client->start(this)) {
++		client->detach(this);
++		client->release();
++		return kIOReturnNoResources;
++	}
++	*handler = client;
++	return kIOReturnSuccess;
++}
++
++bool
++DandelionPVRUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fTask = owningTask;
++	fLock = IOLockAlloc();
++	return fLock != NULL;
++}
++
++bool
++DandelionPVRUserClient::start(IOService *provider)
++{
++	if (!IOUserClient::start(provider)) {
++		return false;
++	}
++	/* close and map/unmap never run while an external method does */
++	setProperty(kIOUserClientDefaultLockingKey, kOSBooleanTrue);
++	setProperty(kIOUserClientDefaultLockingSetPropertiesKey, kOSBooleanTrue);
++	setProperty(kIOUserClientDefaultLockingSingleThreadExternalMethodKey, kOSBooleanFalse);
++	return dgpu_ddk_open(&fConnection) == 0;
++}
++
++IOReturn
++DandelionPVRUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++/* runs when the last reference goes, so no method is still using the state */
++void
++DandelionPVRUserClient::free(void)
++{
++	while (fMappings != NULL) {
++		struct pvr_mapping *m = fMappings;
++
++		fMappings = m->next;
++		m->map->release();
++		dgpu_ddk_pmr_release(m->ref);
++		IOFreeType(m, struct pvr_mapping);
++	}
++	if (fConnection != NULL) {
++		dgpu_ddk_close(fConnection);
++		fConnection = NULL;
++	}
++	if (fLock != NULL) {
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++DandelionPVRUserClient::map(uint64_t handle, uint64_t *address, uint64_t *size)
++{
++	unsigned long long length = 0;
++	void *ref = NULL, *pages = NULL;
++	struct pvr_mapping *m;
++
++	if (dgpu_ddk_pmr_acquire(fConnection, handle, &ref, &pages, &length) != 0) {
++		return kIOReturnBadArgument;
++	}
++	m = IOMallocType(struct pvr_mapping);
++	m->ref = ref;
++	m->map = ((struct dgpu_pages *)pages)->md->createMappingInTask(fTask, 0,
++	    kIOMapAnywhere | kIOMapWriteCombineCache);
++	if (m->map == NULL) {
++		dgpu_ddk_pmr_release(ref);
++		IOFreeType(m, struct pvr_mapping);
++		return kIOReturnVMError;
++	}
++	*address = m->map->getAddress();
++	*size = length;
++
++	IOLockLock(fLock);
++	m->next = fMappings;
++	fMappings = m;
++	IOLockUnlock(fLock);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++DandelionPVRUserClient::unmap(uint64_t address)
++{
++	struct pvr_mapping **link, *m = NULL;
++
++	IOLockLock(fLock);
++	for (link = &fMappings; *link != NULL; link = &(*link)->next) {
++		if ((*link)->map->getAddress() == address) {
++			m = *link;
++			*link = m->next;
++			break;
++		}
++	}
++	IOLockUnlock(fLock);
++	if (m == NULL) {
++		return kIOReturnNotFound;
++	}
++	m->map->release();
++	dgpu_ddk_pmr_release(m->ref);
++	IOFreeType(m, struct pvr_mapping);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++DandelionPVRUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    IOExternalMethodDispatch *dispatch __unused, OSObject *target __unused, void *reference __unused)
++{
++	static const struct {
++		uint32_t in, out, structIn;
++	} shape[kDandelionPVRMethodCount] = {
++		/* in selector order: scalars in, scalars out, structure in */
++		{ 0, 1, sizeof(struct dandelion_pvr_bridge) },	/* Bridge */
++		{ 1, 2, 0 },	/* Map */
++		{ 1, 0, 0 },	/* Unmap */
++		{ 0, 1, 0 },	/* TimelineCreate */
++		{ 1, 0, 0 },	/* TimelineDestroy */
++		{ 2, 1, 0 },	/* FenceWait */
++		{ 2, 1, 0 },	/* FenceMerge */
++		{ 1, 1, 0 },	/* FenceDup */
++		{ 1, 0, 0 },	/* FenceClose */
++		{ 0, 2, 0 },	/* Info */
++	};
++	const uint64_t *in;
++	uint64_t *out;
++	int value = 0, err;
++
++	if (selector >= kDandelionPVRMethodCount ||
++	    args->scalarInputCount != shape[selector].in ||
++	    args->scalarOutputCount != shape[selector].out ||
++	    args->structureInputSize != shape[selector].structIn ||
++	    args->structureInputDescriptor != NULL || fConnection == NULL) {
++		return kIOReturnBadArgument;
++	}
++	in = args->scalarInput;
++	out = args->scalarOutput;
++
++	switch (selector) {
++	case kDandelionPVRBridge: {
++		struct dandelion_pvr_bridge b;
++
++		bcopy(args->structureInput, &b, sizeof(b));
++		out[0] = (uint64_t)dgpu_ddk_bridge(fConnection, b.bridge_id, b.func_id,
++		    b.in_ptr, b.in_size, b.out_ptr, b.out_size);
++		return kIOReturnSuccess;
++	}
++	case kDandelionPVRMap:
++		return map(in[0], &out[0], &out[1]);
++	case kDandelionPVRUnmap:
++		return unmap(in[0]);
++	case kDandelionPVRTimelineCreate:
++		err = dgpu_ddk_timeline_create(fConnection, &value);
++		break;
++	case kDandelionPVRTimelineDestroy:
++		return dgpu_ddk_timeline_destroy(fConnection, (int)in[0]) ?
++		       kIOReturnBadArgument : kIOReturnSuccess;
++	case kDandelionPVRFenceWait:
++		/* bounded so that a hung GPU cannot trap the process forever */
++		out[0] = (uint64_t)dgpu_ddk_fence_wait(fConnection, (int)in[0],
++		    (uint32_t)(in[1] > 10000 ? 10000 : in[1]));
++		return kIOReturnSuccess;
++	case kDandelionPVRFenceMerge:
++		err = dgpu_ddk_fence_merge(fConnection, (int)in[0], (int)in[1], &value);
++		break;
++	case kDandelionPVRFenceDup:
++		err = dgpu_ddk_fence_dup(fConnection, (int)in[0], &value);
++		break;
++	case kDandelionPVRFenceClose:
++		return dgpu_ddk_fence_close(fConnection, (int)in[0]) ?
++		       kIOReturnBadArgument : kIOReturnSuccess;
++	case kDandelionPVRInfo:
++		out[0] = DANDELION_PVR_ABI;
++		out[1] = PAGE_SHIFT;
++		return kIOReturnSuccess;
++	default:
++		return kIOReturnUnsupported;
++	}
++	if (err != 0) {
++		return kIOReturnNoResources;
++	}
++	out[0] = (uint64_t)value;
++	return kIOReturnSuccess;
++}
++
++/* ---- bring-up --------------------------------------------------------- */
++
++static void
++publish_service(void)
++{
++	DandelionPVR *service = OSTypeAlloc(DandelionPVR);
++
++	if (service == NULL || !service->init() ||
++	    !service->attach(IOService::getResourceService())) {
++		LOG("stage 6 FAILED: cannot create the IOKit service");
++		OSSafeReleaseNULL(service);
++		return;
++	}
++	service->registerService();
++	LOG("stage 6 ok: IOService " DANDELION_PVR_SERVICE " published");
++}
++
++extern "C" void
++dandelion_pvr_bringup(uint32_t level, uint64_t regs_phys, uint32_t regs_size,
++    uint32_t core_hz, const char *fw_dir)
++{
++	struct dgpu_params params;
++	int err;
++
++	params.regs_phys = regs_phys;
++	params.regs_size = regs_size;
++	params.irq = 0x103 + 32;
++	params.core_clock_hz = core_hz;
++	params.fw_dir = fw_dir;
++
++	/* each stage is announced and flushed first, in case the next step hangs */
++	LOG("stage 3: DDK 1.11 services init");
++	IOSleep(2000);
++	err = dgpu_ddk_create(&params);
++	if (err != 0) {
++		LOG("stage 3 FAILED: %s", dgpu_ddk_error_string(err));
++		return;
++	}
++	LOG("stage 3 ok");
++	if (level < 4) {
++		return;
++	}
++
++	LOG("stage 4: firmware boot on the MIPS core");
++	IOSleep(2000);
++	err = dgpu_ddk_initialise();
++	if (err != 0) {
++		LOG("stage 4 FAILED: %s", dgpu_ddk_error_string(err));
++		return;
++	}
++	LOG("stage 4 ok: firmware running");
++	if (level < 5) {
++		return;
++	}
++
++	LOG("stage 5: self-test");
++	IOSleep(2000);
++	err = dgpu_ddk_selftest();
++	if (err != 0) {
++		LOG("stage 5 FAILED: %s", dgpu_ddk_error_string(err));
++		return;
++	}
++	LOG("stage 5 ok");
++	if (level >= 6) {
++		publish_service();
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_DANDELION */
+diff --git a/iokit/conf/files b/iokit/conf/files
+index 27e21be..2a017ba 100644
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -146,6 +146,9 @@ iokit/Kernel/IOPerfControl.cpp		optional iokitcpp
+ # Workload Configuration
+ iokit/Kernel/IOWorkloadConfig.cpp			optional iokitcpp
+ 
++# Redmi 10A PowerVR GPU (compiles to nothing on other machines)
++iokit/Kernel/dandelion_pvr.cpp				optional iokitcpp
++
+ # Skywalk
+ iokit/bsddev/skywalk/IOSkywalkSupport.cpp		optional iokitcpp skywalk
+ iokit/Kernel/RedwoodWLAN.cpp				optional iokitcpp
+diff --git a/makedefs/MakeInc.kernel b/makedefs/MakeInc.kernel
+index b303c42..b96944c 100644
+--- a/makedefs/MakeInc.kernel
++++ b/makedefs/MakeInc.kernel
+@@ -193,6 +193,17 @@ else
+ 	$(_v)$(LD) $(LDFLAGS_KERNEL) $(LDFLAGS_KERNEL_ONLY) -filelist link.filelist version.o $(filter %.o,$+) -o $@ $(LD_KERNEL_LIBS) $(LD_KERNEL_ARCHIVES)
+ endif
+ 
++# Redmi 10A GPU: the PowerVR DDK is built separately (dandelion_ddk/, staged by
++# patches/0150-stage-dandelion-ddk.sh) and joins the link through a file list, so
++# that it lands before the objects that mark the end of each segment.
++ifeq ($(CURRENT_MACHINE_CONFIG),DANDELION)
++$(TARGET)/dandelion_ddk.filelist: $(wildcard $(SRCROOT)/dandelion_ddk/port/env/*) $(SRCROOT)/dandelion_ddk/port/build.sh
++	$(_v)bash $(SRCROOT)/dandelion_ddk/port/build.sh $(SRCROOT)/dandelion_ddk/src $(TARGET)/dandelion_ddk
++	$(_v)echo $(TARGET)/dandelion_ddk/dandelion_ddk.o > $@
++
++$(TARGET)/$(KERNEL_FILE_NAME).unstripped: $(TARGET)/dandelion_ddk.filelist
++endif
++
+ # for now, rename LASTDATA_CONST to LAST on static kernel cache builds
+ EXTRA_KC_LINKARGS = -Wl,-rename_segment,__LASTDATA_CONST,__LAST
+ 

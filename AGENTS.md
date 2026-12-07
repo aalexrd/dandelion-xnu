@@ -168,3 +168,8 @@ Cactus (paused): Stage 26: fix actual XNU early page-table allocation for frameb
 - Touch log of the `123` taps: clean single down/up at logical (65,2267), no moves or dropouts; Shift at (98,2146). The 0154 debounce was not the fix; the fault is in iOS.
 - **Slow start:** `DANDELION BOOT` shows the root search starts at ~45 s and takes no time (0153 guess wrong). `IOKitInitializeTime` waits 30 s for `IORTC`, which nothing publishes. **0155** (untested) skips it and prints `calendar init, no RTC wait`.
 - Shim `QUIET=1` build option: no red screen or loader text (LK logo stays); faults and loader errors still show. First in `0154-quiet-daily`, untested.
+- User: none of the keyboard settings changed `123`; **Settings > Accessibility crashes** (new). Next: `msdclogfind=CRASH`.
+- User: on the Siri bottom sheet the main button works but "Do not use Siri" below it does nothing (another dead control low on the screen; 123 is at logical y 2267 of 2436).
+- **Accessibility crash = no GPU (2026-12-07):** `CRASH Preferences` sig 11 pc 0 (slide 0x108f0000): app icon -> `__LICGImageCreateCoreImageLanczosScaled` -> `+[CIContext _MI_sharedIconCompositorContext]` -> `-[CIContext initWithOptions:]` -> `CI::GLContext::init` -> NULL. Merlinx `docs/metal.md` measured the same: CoreImage cannot be created without a GL implementation, not even with the software renderer. Needs the GL layer (GPU work) or an injected userland stub for the icon scaler. Not shown to be related to `123`/Siri.
+- Symbolicate: `ipsw` + dsc in the earlier session scratchpad (`ipswtool`); the console font makes 0/8 look alike, check readings against a2s.
+- `0155` compiled (run 47859809445); `xnu-ios-0155-quiet-daily` built, not flashed.

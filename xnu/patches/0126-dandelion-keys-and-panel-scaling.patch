@@ -360,3 +360,23 @@ index 6ab0987..bf3c922 100644
  bool
  IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
  {
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 72a3e45..a113aaa 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -902,7 +902,14 @@ fbcon_stage65_pid1_running(void)
+ void
+ fbcon_stage53_progress(const char *message)
+ {
+-    if (fbcon_base == NULL || fbcon_log_first_row != FBCON_HEADER_ROWS) {
++    /*
++     * Once the console is muted (iOS presents frames, sweetfb_noconsole=1)
++     * the panel belongs to the UI: every exec would otherwise repaint this
++     * line over it (osfmk/console/serial_console.c).
++     */
++    extern int sweet_console_muted;
++    if (fbcon_base == NULL || fbcon_log_first_row != FBCON_HEADER_ROWS ||
++        sweet_console_muted) {
+         return;
+     }
+     if (cactus_pid1_bar_state == 0u) {

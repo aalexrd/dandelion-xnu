@@ -167,6 +167,7 @@ jobs:
                   '0135-dandelion-spi-finish-ie-and-bl-no-28.patch',
                   '0136-dandelion-dsi-bl-rmw.patch',
                   '0137-dandelion-touch-read14-and-diag.patch',
+                  '0138-dandelion-touch-irq0-and-poll.patch',
               ])
           failures = []
           for name in required:

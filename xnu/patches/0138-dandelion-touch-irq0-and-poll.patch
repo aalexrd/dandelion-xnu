@@ -1,0 +1,144 @@
+diff --git a/bsd/dev/dandelion_touch.c b/bsd/dev/dandelion_touch.c
+index 6be7a9d..65fee1d 100644
+--- a/bsd/dev/dandelion_touch.c
++++ b/bsd/dev/dandelion_touch.c
+@@ -125,6 +125,9 @@ spi_hw_init(void)
+ 	}
+ 	/* Reset line of the touch controller stays high (the display driver released it). */
+ 	gpio_out(174, 1);
++	/* Touch IRQ pin GPIO0 as input. */
++	gpio_mode(0, 0);
++	wr(gpio, 0x0u, rd(gpio, 0x0u) & ~1u);
+ 
+ 	/* Controller soft reset, then mode 0, MSB first. */
+ 	wr(spi, SPI_CMD, CMD_RST);
+@@ -542,7 +545,8 @@ touch_poll_loop(void)
+ 	uint8_t last_raw[6] = {0};
+ 	bool down[10] = {false};
+ 	int last_x[10] = {0}, last_y[10] = {0};
+-	unsigned bad = 0, raw_logs = 0, ticks = 0;
++	unsigned bad = 0, raw_logs = 0, ticks = 0, irq_edges = 0, edge_logs = 0;
++	unsigned prev_irq0 = rd(gpio, 0x200u) & 1u;
+ 
+ 	/* Wait briefly for RESET_STATE_NORMAL_RUN (0xA3) and log full FW info. */
+ 	{
+@@ -560,59 +564,78 @@ touch_poll_loop(void)
+ 		    fi[10], rd(gpio, 0x200u) & 1u);
+ 	}
+ 
++	nvt_set_page(mm->event_buf);
++
+ 	for (;;) {
+ 		bool seen[10] = {false};
++		unsigned irq0 = rd(gpio, 0x200u) & 1u;
++		bool edge = (irq0 != prev_irq0);
+ 
+-		nvt_read(mm->event_buf, d, 12);
+-		if (touch_log && raw_logs < 25 &&
+-		    (memcmp(d, last_raw, 6) != 0 || (ticks > 0 && ticks <= 2500 && (ticks % 625) == 0))) {
+-			uint8_t rs = 0;
+-			nvt_read(mm->event_buf | 0x60, &rs, 1);
+-			LOG("raw t=%u irq0=%u rs=0x%02x bad=%u d=%02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x",
+-			    ticks, rd(gpio, 0x200u) & 1u, rs, bad,
+-			    d[0], d[1], d[2], d[3], d[4], d[5],
+-			    d[6], d[7], d[8], d[9], d[10], d[11]);
+-			memcpy(last_raw, d, 6);
+-			raw_logs++;
++		if (edge) {
++			irq_edges++;
++			prev_irq0 = irq0;
+ 		}
+-		ticks++;
+-		for (int i = 0; i < 2; i++) {
+-			const uint8_t *p = &d[6 * i];
+-			unsigned id = p[0] >> 3, status = p[0] & 7;
+-
+-			if (id == 0 || id > 10 || (status != 1 && status != 2)) {
+-				continue;
++		if (edge || (ticks & 1u) == 0) {
++			uint8_t tx[16] = {0}, rx[16] = {0};
++			if (!spi_xfer(tx, rx, 14u)) {
++				spi_failed++;
++			}
++			memcpy(d, rx + 2, 12);
++			if (touch_log && edge && edge_logs < 10) {
++				LOG("irq0 edge->%u t=%u d=%02x %02x %02x %02x %02x %02x",
++				    irq0, ticks, d[0], d[1], d[2], d[3], d[4], d[5]);
++				edge_logs++;
+ 			}
+-			int x = (p[1] << 4) + (p[3] >> 4);
+-			int y = (p[2] << 4) + (p[3] & 0xf);
+-			int f = (int)id - 1;
+-			seen[f] = true;
+-			if (x >= PANEL_W + 64 || y >= PANEL_H + 64) {
+-				bad++;
+-				continue;
++			if (touch_log && raw_logs < 30 &&
++			    (memcmp(d, last_raw, 6) != 0 || (ticks > 0 && ticks <= 37500 && (ticks % 1875) == 0))) {
++				uint8_t rs = 0;
++				nvt_read(mm->event_buf | 0x60, &rs, 1);
++				nvt_set_page(mm->event_buf);
++				LOG("raw t=%u irq0=%u edges=%u rs=0x%02x bad=%u d=%02x %02x %02x %02x %02x %02x",
++				    ticks, irq0, irq_edges, rs, bad,
++				    d[0], d[1], d[2], d[3], d[4], d[5]);
++				memcpy(last_raw, d, 6);
++				raw_logs++;
+ 			}
+-			if (x != last_x[f] || y != last_y[f] || !down[f]) {
+-				int lx = x * 25 / 16;
+-				int ly = (y - SCALE_TOP) * 25 / 16;
++			for (int i = 0; i < 2; i++) {
++				const uint8_t *p = &d[6 * i];
++				unsigned id = p[0] >> 3, status = p[0] & 7;
+ 
+-				if (touch_log) {
+-					LOG("finger %d %s raw %d,%d -> %d,%d", f, down[f] ? "move" : "down", x, y, lx, ly);
++				if (id == 0 || id > 10 || (status != 1 && status != 2)) {
++					continue;
++				}
++				int x = (p[1] << 4) + (p[3] >> 4);
++				int y = (p[2] << 4) + (p[3] & 0xf);
++				int f = (int)id - 1;
++				seen[f] = true;
++				if (x >= PANEL_W + 64 || y >= PANEL_H + 64) {
++					bad++;
++					continue;
++				}
++				if (x != last_x[f] || y != last_y[f] || !down[f]) {
++					int lx = x * 25 / 16;
++					int ly = (y - SCALE_TOP) * 25 / 16;
++
++					if (touch_log) {
++						LOG("finger %d %s raw %d,%d -> %d,%d", f, down[f] ? "move" : "down", x, y, lx, ly);
++					}
++					sweet_hid_touch_logical(f, 1, lx, ly < 0 ? 0 : ly);
++					last_x[f] = x;
++					last_y[f] = y;
++					down[f] = true;
+ 				}
+-				sweet_hid_touch_logical(f, 1, lx, ly < 0 ? 0 : ly);
+-				last_x[f] = x;
+-				last_y[f] = y;
+-				down[f] = true;
+ 			}
+-		}
+-		for (int f = 0; f < 10; f++) {
+-			if (down[f] && !seen[f]) {
+-				if (touch_log) {
+-					LOG("finger %d up", f);
++			for (int f = 0; f < 10; f++) {
++				if (down[f] && !seen[f]) {
++					if (touch_log) {
++						LOG("finger %d up", f);
++					}
++					sweet_hid_touch_logical(f, 0, last_x[f] * 25 / 16, (last_y[f] - SCALE_TOP) * 25 / 16);
++					down[f] = false;
+ 				}
+-				sweet_hid_touch_logical(f, 0, last_x[f] * 25 / 16, (last_y[f] - SCALE_TOP) * 25 / 16);
+-				down[f] = false;
+ 			}
+ 		}
++		ticks++;
+ 		delay_ms(8);
+ 	}
+ }

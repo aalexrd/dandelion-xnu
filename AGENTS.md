@@ -126,3 +126,5 @@ Cactus (paused): Stage 26: fix actual XNU early page-table allocation for frameb
 - Firmware `rgx.fw.22.87.104.18` (from Redmi 9A MIUI 12.0.22 Android 10 ROM) in `backup/firmware/`, installed by the root patch; the old `rgx.fw` is 1.13 and unusable by this driver. Needs a userdata reflash.
 - Boot-args `dgpu=3` init, 4 firmware boot, 5 self-test, 6 userspace service. Nothing reaches the screen yet (no display buffers, Zink or EAGL layer).
 - img-pvr AGENTS.md asks AI agents not to modify `src/imagination`; any change there is the user's decision, never upstream it.
+- 0150/0151 compiled and linked with Apple clang first try (run 47793473232, same kernel includes 0146 Wi-Fi). Images `shim-xnu-ios-0151-{bt-wifi,gpu4,gpu5,show-wlan,show-80211,show-gpu,show-bt,daily}-boot.img`, none flashed.
+- Root image update is one script: `tools/dandelion-update-root.sh [--flash]` (run as user; sudo only for mount/patch).

@@ -30,6 +30,16 @@ fi
 # BSD; the PowerVR driver reads it everywhere. (Outside src/imagination.)
 sed -i.orig 's/^#if DETECT_OS_LINUX || DETECT_OS_BSD$/#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE/' \
 	"$W/img-pvr/src/vulkan/runtime/vk_image.h" "$W/img-pvr/src/vulkan/runtime/vk_image.c"
+# A Mach-O UUID is 16 bytes and the PowerVR driver wants a 20-byte build id.
+# (Outside src/imagination.)
+sed -i.orig 's/return sizeof(note->uuid_cmd.uuid);/return 20;/' "$W/img-pvr/src/util/build_id.c"
+grep -q 'return 20;' "$W/img-pvr/src/util/build_id.c"
+# The driver takes its device page size from the OS. iOS reports 16 KiB, the GPU
+# heaps of our kernel are 4 KiB, and the mismatch maps a quarter of each buffer.
+# (Outside src/imagination.)
+sed -i.orig 's/const long page_size = sysconf(_SC_PAGESIZE);/const long page_size = 4096;/' \
+	"$W/img-pvr/src/util/os_misc.c"
+grep -q 'const long page_size = 4096;' "$W/img-pvr/src/util/os_misc.c"
 # headers only: Mesa does not use libdrm on Darwin, the shim provides the calls
 fetch "$W/libdrm" https://gitlab.freedesktop.org/mesa/drm.git refs/tags/libdrm-2.4.133
 

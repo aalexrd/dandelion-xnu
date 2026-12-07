@@ -40,6 +40,12 @@ extern dpvr_port_t mach_task_self_;
 #define MAX_DEVICES	16
 #define MAX_MAPS	8192
 
+/*
+ * The kernel and the GPU heaps use 4 KiB pages (Cortex-A53), whatever iOS tells
+ * a program. The driver is built with the same value (build-mesa-ios.sh).
+ */
+#define DPVR_PAGE_SIZE	4096u
+
 #define RENDER_NODE	"/dev/dri/renderD128"
 #define SYNC_NODE	"/dev/pvr_sync"
 
@@ -329,7 +335,7 @@ void *dpvr_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offse
 		return MAP_FAILED;
 	}
 	dev = fd - DEVICE_BASE;
-	in = (uint64_t)offset / (uint64_t)getpagesize();	/* offset = handle * page size */
+	in = (uint64_t)offset / DPVR_PAGE_SIZE;	/* offset = handle * page size */
 
 	pthread_mutex_lock(&lock);
 	for (i = 0; i < MAX_MAPS && slot < 0; i++)
@@ -372,7 +378,7 @@ int dpvr_munmap(void *addr, size_t len)
 
 struct dpvr_drm_version *drmGetVersion(int fd)
 {
-	static char name[] = "pvrsrvkm", date[] = "0", desc[] = "DandelionPVR";
+	static char name[] = "pvr", date[] = "0", desc[] = "DandelionPVR";
 	struct dpvr_drm_version *v;
 
 	if (!is_device(fd) || !(v = calloc(1, sizeof(*v))))
@@ -419,7 +425,7 @@ int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime) { re
 
 /*
  * Referenced by the upstream powervr DRM winsys, which is linked in but never
- * used: the kernel only identifies itself as pvrsrvkm.
+ * used: the kernel only identifies itself as pvr, the services driver.
  */
 int drmPrimeFDToHandle(int fd, int prime, uint32_t *handle) { return fail(ENOTSUP); }
 int drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle) { return fail(ENOTSUP); }

@@ -64,7 +64,7 @@ int main(void)
 	fd = dpvr_open("/dev/dri/renderD128", O_RDWR, 0);
 	assert(fd >= 0x50000000);
 	v = drmGetVersion(fd);
-	assert(v && !strcmp(v->name, "pvrsrvkm") && v->version_minor == 11);
+	assert(v && !strcmp(v->name, "pvr") && v->version_minor == 11);
 	drmFreeVersion(v);
 	assert(drmIoctl(fd, cmd, &b) == 0);
 	b.bridge_id = 99;
@@ -73,7 +73,7 @@ int main(void)
 	assert(tl == DANDELION_PVR_TIMELINE_BASE + 2);
 	assert(dpvr_ioctl(tl, _IO('W', 5), NULL) == 0);
 
-	m = dpvr_mmap(NULL, 16384, PROT_READ, MAP_SHARED, fd, (off_t)3 * getpagesize());
+	m = dpvr_mmap(NULL, 16384, PROT_READ, MAP_SHARED, fd, (off_t)3 * 4096);
 	assert(m == backing);
 	assert(dpvr_munmap(m, 16384) == 0);
 

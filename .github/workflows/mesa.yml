@@ -34,6 +34,8 @@ jobs:
         run: |
           gpu/userspace/build-mesa-ios.sh "$RUNNER_TEMP/mesa"
           cp "$RUNNER_TEMP/mesa/img-pvr/build-ios/src/imagination/vulkan/libvulkan_powervr_mesa.dylib" "$RUNNER_TEMP/out/"
+      - name: Vulkan check tool
+        run: gpu/userspace/build-vktest.sh "$RUNNER_TEMP/mesa/img-pvr/include" "$RUNNER_TEMP/out"
       - name: Meson logs
         if: failure()
         run: cat "$RUNNER_TEMP"/mesa/img-pvr/build-*/meson-logs/meson-log.txt 2>/dev/null | tail -150

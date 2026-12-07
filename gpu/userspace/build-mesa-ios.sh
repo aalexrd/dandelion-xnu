@@ -59,6 +59,8 @@ cat > "$W/ios.ini" <<INI
 [binaries]
 c = '$CC'
 cpp = '$CC++'
+objc = '$CC'
+objcpp = '$CC++'
 ar = '$(xcrun --sdk iphoneos -find ar)'
 strip = '$(xcrun --sdk iphoneos -find strip)'
 pkg-config = 'pkg-config'
@@ -66,8 +68,12 @@ pkg-config = 'pkg-config'
 [built-in options]
 c_args = $(list $CARGS)
 cpp_args = $(list $CARGS)
+objc_args = $(list $CARGS)
+objcpp_args = $(list $CARGS)
 c_link_args = $(list $LARGS)
 cpp_link_args = $(list $LARGS)
+objc_link_args = $(list $LARGS)
+objcpp_link_args = $(list $LARGS)
 
 [properties]
 pkg_config_libdir = ['$W/pkgconfig-empty']

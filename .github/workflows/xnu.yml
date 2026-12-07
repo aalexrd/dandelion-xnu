@@ -191,6 +191,7 @@ jobs:
                   '0154-dandelion-touch-release-debounce.patch',
                   '0155-dandelion-skip-rtc-wait.patch',
                   '0156-dandelion-gpu-pmr-heap.patch',
+                  '0157-dandelion-battery.patch',
               ])
           failures = []
           for name in required:

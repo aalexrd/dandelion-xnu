@@ -1,0 +1,515 @@
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 9969739..5f4cc6b 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -3,6 +3,9 @@
+  * sweetbattery=1: read-only PM6150 polling every 30 seconds; voltage-derived
+  * SOC is an UNCALIBRATED estimate, not a replacement for the Linux QG algo.
+  * See report.md for binary evidence, register provenance and integration.
++ *
++ * DANDELION (Redmi 10A, MT6357 PMIC) uses none of the PM6150 code: see the
++ * "DANDELION BATT" block below. Boot-arg dbatt, not sweetbattery.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <device/device_types.h> /* io_buf_ptr_t for private OSKext headers */
+@@ -16,6 +19,219 @@
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ 
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++/*
++ * DANDELION BATT: the battery as read from the MT6357 through the PMIC
++ * wrapper's WACS2 channel (shared mutex with dandelion_keys.c/_wmt.c).
++ *
++ * The percentage is an ESTIMATE FROM VOLTAGE, not a fuel gauge. Nothing
++ * here talks to the charger IC (bq2560x class / SGM41513 on I2C) and no
++ * PMIC charger or charging-control register is written.
++ *
++ * Boot-arg dbatt:
++ *   0  off: the static values (100%, 4200 mV, external, not charging)
++ *   1  (default) cable detect + battery/charger-input voltage by AUXADC.
++ *      Writes only AUXADC_RQST0 (conversion request). "Charging" is
++ *      INFERRED: cable present and the estimate below 100%.
++ *   2  also the fuel gauge's instantaneous current, which needs the
++ *      read latch in FGADC_CON1 (bits 0 and 3, restored afterwards; the
++ *      coulomb counter is neither reset nor configured).
++ * Every failure is bounded; the first PMIC access happens on this
++ * service's own work loop one second after start, never during start().
++ *
++ * Sources ("MTK 4.19" = the MediaTek/Xiaomi downstream tree for this SoC,
++ * with include/linux/mfd/mt6357/registers.h = "regs.h"):
++ *   HWCID 0x0008            regs.h; reads 0x5721 on this phone (0127 log)
++ *   CHR_TOP_CON0 0x0a88     RGS_CHRDET = bit 4: regs.h and
++ *                           drivers/power/supply/mt6357-charger-type.c
++ *                           (the MT6358 uses bit 5: do not copy that)
++ *   AUXADC_RQST0 0x110e     bit 0 = BATADC, bit 2 = VCDT: regs.h and
++ *                           drivers/iio/adc/mt635x-auxadc.c
++ *   AUXADC_ADC0 0x1088      bit 15 ready, 15-bit result (same files)
++ *   AUXADC_ADC2 0x108c      bit 15 ready, 12-bit result (same files)
++ *   full scale 1.8 V; BATADC divider 3:1 (device tree pmic_auxadc/batadc
++ *                           resistance-ratio <3 1>); VCDT 1:1 at the ADC
++ *   VCDT -> charger volts   x (330 + 39) / 39 (R_CHARGER_1/2 in
++ *                           mt6357-charger-type.c); logged only
++ *   FGADC_CON1 0x0d0a       bit 0 latch request, bit 3 clear, bit 15
++ *                           latched: mt6357-gauge.c pre/post_gauge_update
++ *   FGADC_CUR 0x0d8a        314.331 uA a count, positive = charging, for
++ *                           R_FG_VALUE 10 mOhm and CAR_TUNE_VALUE 100 (the
++ *                           phone's device tree): mt6357-gauge.c
++ *   WACS2 0xc20/0xc24/0xc28 mtk-pmic-wrap (as dandelion_keys.c)
++ */
++extern "C" void dandelion_pwrap_lock(void);
++extern "C" void dandelion_pwrap_unlock(void);
++extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++#define DB_PWRAP_PA             0x1000d000u
++#define DB_WACS2_CMD            0xc20u
++#define DB_WACS2_RDATA          0xc24u
++#define DB_WACS2_VLDCLR         0xc28u
++#define DB_FSM(x)               (((x) >> 16) & 7u)
++#define DB_FSM_IDLE             0u
++#define DB_FSM_WFVLDCLR         6u
++
++#define DB_HWCID                0x0008u
++#define DB_CHR_TOP_CON0         0x0a88u
++#define DB_CHRDET               (1u << 4)
++#define DB_FGADC_CON1           0x0d0au
++#define DB_FG_READ_PRE          (1u << 0)
++#define DB_FG_CLEAR             (1u << 3)
++#define DB_FG_LATCHED           (1u << 15)
++#define DB_FGADC_CUR            0x0d8au
++#define DB_AUXADC_ADC0          0x1088u
++#define DB_AUXADC_ADC2          0x108cu
++#define DB_AUXADC_RQST0         0x110eu
++#define DB_AUXADC_READY         (1u << 15)
++
++#define DB_DESIGN_MAH           5000u
++#define DB_TICK_MS              2000u   /* cable detect */
++#define DB_SAMPLE_TICKS         15u     /* full sample every 30 s */
++#define DB_MAX_FAILURES         5u      /* then back to the static values */
++#define DB_CELL_MOHM            150     /* dbatt=2 IR correction: ASSUMED */
++#define DB_TERM_MA              240     /* device tree termination-current */
++
++static vm_offset_t db_pwrap;
++
++static bool
++db_wait(uint32_t state)
++{
++	for (unsigned i = 0; i < 10000; i++) {
++		uint32_t fsm = DB_FSM(*(volatile uint32_t *)(db_pwrap + DB_WACS2_RDATA));
++		if (fsm == state) {
++			return true;
++		}
++		if (state == DB_FSM_IDLE && fsm == DB_FSM_WFVLDCLR) {
++			*(volatile uint32_t *)(db_pwrap + DB_WACS2_VLDCLR) = 1;
++		}
++		IODelay(1);
++	}
++	return false;
++}
++
++static bool
++db_read(uint32_t reg, uint16_t *value)
++{
++	bool ok = false;
++
++	dandelion_pwrap_lock();
++	if (db_wait(DB_FSM_IDLE)) {
++		*(volatile uint32_t *)(db_pwrap + DB_WACS2_CMD) = (reg >> 1) << 16;
++		if (db_wait(DB_FSM_WFVLDCLR)) {
++			*value = (uint16_t)*(volatile uint32_t *)(db_pwrap + DB_WACS2_RDATA);
++			*(volatile uint32_t *)(db_pwrap + DB_WACS2_VLDCLR) = 1;
++			ok = true;
++		}
++	}
++	dandelion_pwrap_unlock();
++	return ok;
++}
++
++/* The only PMIC writer here. Measurement request/latch registers only. */
++static bool
++db_write_measure(uint32_t reg, uint16_t value)
++{
++	bool ok = false;
++
++	if (reg != DB_AUXADC_RQST0 && reg != DB_FGADC_CON1) {
++		return false;
++	}
++	dandelion_pwrap_lock();
++	if (db_wait(DB_FSM_IDLE)) {
++		*(volatile uint32_t *)(db_pwrap + DB_WACS2_CMD) =
++		    (1u << 31) | ((reg >> 1) << 16) | value;
++		ok = db_wait(DB_FSM_IDLE);
++	}
++	dandelion_pwrap_unlock();
++	return ok;
++}
++
++/* Poll (reg & mask) == want, 1 ms apart. */
++static bool
++db_until(uint32_t reg, uint16_t mask, uint16_t want, unsigned ms, uint16_t *last)
++{
++	for (unsigned t = 0; t < ms; t++) {
++		if (!db_read(reg, last)) {
++			return false;
++		}
++		if ((*last & mask) == want) {
++			return true;
++		}
++		IOSleep(1);
++	}
++	return false;
++}
++
++/* One fresh conversion of AUXADC channel 0 (BATADC) or 2 (VCDT). */
++static bool
++db_adc(unsigned channel, uint32_t out_reg, uint16_t *raw)
++{
++	*raw = 0;
++	if (!db_write_measure(DB_AUXADC_RQST0, (uint16_t)(1u << channel))) {
++		return false;
++	}
++	/* Linux sleeps avg-num (128) x 10 us before it looks at "ready". */
++	IOSleep(3);
++	return db_until(out_reg, DB_AUXADC_READY, DB_AUXADC_READY, 40, raw);
++}
++
++/* dbatt=2: latch the fuel gauge, read the current, release the latch. */
++static bool
++db_fg_current(uint16_t *raw, int *ma)
++{
++	uint16_t con1, last = 0;
++
++	if (!db_read(DB_FGADC_CON1, &con1)) {
++		return false;
++	}
++	con1 &= (uint16_t)~(DB_FG_READ_PRE | DB_FG_CLEAR | DB_FG_LATCHED);
++	bool ok = db_write_measure(DB_FGADC_CON1, (uint16_t)(con1 | DB_FG_READ_PRE)) &&
++	    db_until(DB_FGADC_CON1, DB_FG_LATCHED, DB_FG_LATCHED, 40, &last) &&
++	    db_read(DB_FGADC_CUR, raw);
++	/* Release whatever happened (post_gauge_update's order). */
++	(void)db_write_measure(DB_FGADC_CON1,
++	    (uint16_t)(con1 | DB_FG_READ_PRE | DB_FG_CLEAR));
++	(void)db_write_measure(DB_FGADC_CON1, (uint16_t)(con1 | DB_FG_CLEAR));
++	(void)db_until(DB_FGADC_CON1, DB_FG_LATCHED, 0, 40, &last);
++	(void)db_write_measure(DB_FGADC_CON1, con1);
++	if (ok) {
++		int count = *raw > 32767 ? -(int)(65535u - *raw) : (int)*raw;
++		*ma = (int)(((int64_t)count * 314331) / 1000000);
++	}
++	return ok;
++}
++
++/*
++ * Open-circuit voltage -> percent, from the phone's own 25 C profile
++ * (device tree mtk_gauge battery0_profile_t1), 0% at the vendor's 3400 mV
++ * shutdown voltage and 100% at 97% of the table (g_FG_PSEUDO100_T1). The
++ * three battery makers' tables differ by about 20 mV. Never below 1: an
++ * estimate must not make iOS shut down.
++ */
++static unsigned
++db_percent(unsigned mv)
++{
++	static const struct { unsigned mv, percent; } curve[] = {
++		{3509, 1}, {3632, 3}, {3684, 5}, {3695, 10}, {3725, 15},
++		{3749, 20}, {3790, 30}, {3821, 40}, {3867, 50}, {3962, 60},
++		{4047, 70}, {4148, 80}, {4260, 90}, {4338, 100},
++	};
++
++	if (mv <= curve[0].mv) {
++		return curve[0].percent;
++	}
++	for (unsigned i = 1; i < sizeof(curve) / sizeof(curve[0]); i++) {
++		if (mv < curve[i].mv) {
++			return curve[i - 1].percent + (mv - curve[i - 1].mv) *
++			       (curve[i].percent - curve[i - 1].percent) /
++			       (curve[i].mv - curve[i - 1].mv);
++		}
++	}
++	return 100;
++}
++#endif /* ARM64_BOARD_CONFIG_DANDELION */
++
+ class SweetBattery : public IOPMPowerSource {
+ 	OSDeclareDefaultStructors(SweetBattery);
+ public:
+@@ -37,6 +253,16 @@ private:
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+ 	static bool readWord(unsigned address, uint16_t *value);
+ 	static unsigned estimatePercent(unsigned mv);
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	unsigned fMode, fTicks, fSamples, fFailures, fFilteredMv;
++	unsigned fLoggedPercent;
++	int fCable, fLoggedState;
++	bool fChecked;
++	void dandelionTick(void);
++	bool dandelionSample(bool external);
++	void dandelionFail(const char *what, uint16_t raw);
++	void dandelionAdapter(bool external);
++#endif
+ };
+ OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
+ 
+@@ -102,10 +328,18 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+     bool capable, bool charging, bool full, bool measured, bool currentValid)
+ {
+ 	/* Use consistent mAh units (DT nominal=5020). powerd computes C*100/M. */
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	/* As current iPhones do: CurrentCapacity is the percentage, of 100. */
++	const unsigned design = DB_DESIGN_MAH, full_scale = 100;
++	const unsigned capacity = percent;
++#else
++	const unsigned design = 5020, full_scale = 5020;
+ 	const unsigned capacity = (5020u * percent + 50u) / 100u;
++#endif
++	const unsigned raw_capacity = (design * percent + 50u) / 100u;
+ 	setBatteryInstalled(true);
+ 	setCurrentCapacity(capacity);
+-	setMaxCapacity(5020);
++	setMaxCapacity(full_scale);
+ 	setExternalConnected(external);
+ 	setExternalChargeCapable(capable);
+ 	setIsCharging(charging);
+@@ -118,9 +352,9 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	setCycleCount(0);     /* Placeholder: cycle learning is not implemented. */
+ 	putBool("FullyCharged", full);
+ 	putBool("AppleRawExternalConnected", external);
+-	putNumber("AppleRawCurrentCapacity", capacity);
+-	putNumber("AppleRawMaxCapacity", 5020);
+-	putNumber("DesignCapacity", 5020);
++	putNumber("AppleRawCurrentCapacity", raw_capacity);
++	putNumber("AppleRawMaxCapacity", design);
++	putNumber("DesignCapacity", design);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+ 	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
+ 	putNumber("Temperature", 2500);
+@@ -137,7 +371,7 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
+ 		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
+ 		    kIOBatteryFlagsKey};
+-		UInt32 values[] = {capacity, 5020, mv, (UInt32)ma, 0,
++		UInt32 values[] = {capacity, full_scale, mv, (UInt32)ma, 0,
+ 		    (UInt32)(kIOBatteryInstalled | (external ? kIOBatteryChargerConnect : 0) |
+ 		    (charging ? kIOBatteryCharge : 0))};
+ 		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+@@ -150,11 +384,20 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 		setLegacyIOBatteryInfo(legacy);
+ 		legacy->release();
+ 	}
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	dandelionAdapter(external);
++#endif
+ 	updateStatus(); /* Flush PS properties and send 0xe0024100 on change. */
+ 	int mode = measured ? 1 : 0;
+ 	if (mode != fLastMode) {
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++		IOLog("DANDELION BATT: publishing %s, %u%% %umV external=%d charging=%d\n",
++		    measured ? "MT6357 readings (percent estimated from voltage)" :
++		    "static fallback",
++#else
+ 		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
+ 		    measured ? "PM6150 / estimated SOC" : "static fallback",
++#endif
+ 		    percent, mv, external, charging);
+ 		fLastMode = mode;
+ 	}
+@@ -246,13 +489,157 @@ SweetBattery::poll(void)
+ 	    charging, full, true, currentValid);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++void
++SweetBattery::dandelionAdapter(bool external)
++{
++	const OSSymbol *key = OSSymbol::withCString(kIOPMPSAdapterDetailsKey);
++	OSDictionary *adapter = OSDictionary::withCapacity(1);
++	/* IOPSKeys: 0 = disconnected, 0xe0004007 = USB of unknown kind. */
++	OSNumber *family = OSNumber::withNumber(external ? 0xe0004007u : 0u, 32);
++
++	if (key && adapter && family) {
++		adapter->setObject(kIOPMPSAdapterDetailsFamilyKey, family);
++		setPSProperty(key, adapter);
++	}
++	OSSafeReleaseNULL(family);
++	OSSafeReleaseNULL(adapter);
++	OSSafeReleaseNULL(key);
++}
++
++void
++SweetBattery::dandelionFail(const char *what, uint16_t raw)
++{
++	fFailures++;
++	if (fFailures <= DB_MAX_FAILURES) {
++		IOLog("DANDELION BATT: %s failed (raw 0x%04x), %u in a row\n",
++		    what, raw, fFailures);
++	}
++	if (fFailures == DB_MAX_FAILURES) {
++		fFilteredMv = 0;
++		publish(100, 4200, 0, true, true, false, true, false, false);
++	}
++}
++
++bool
++SweetBattery::dandelionSample(bool external)
++{
++	uint16_t raw = 0, vcdt = 0, fg = 0;
++	uint32_t sum = 0;
++	unsigned low = 0x7fff, high = 0;
++
++	for (unsigned i = 0; i < 4; i++) {
++		if (!db_adc(0, DB_AUXADC_ADC0, &raw)) {
++			dandelionFail("BATADC conversion", raw);
++			return false;
++		}
++		unsigned counts = raw & 0x7fffu;
++		sum += counts;
++		low = counts < low ? counts : low;
++		high = counts > high ? counts : high;
++	}
++	unsigned counts = sum / 4;
++	unsigned mv = (unsigned)(((uint64_t)counts * 3u * 1800u) >> 15);
++	if (mv < 2800 || mv > 4600) {
++		dandelionFail("BATADC range check", (uint16_t)counts);
++		return false;
++	}
++	/* Charger input voltage: a cross-check for the log, nothing else. */
++	unsigned vchr = 0;
++	if (db_adc(2, DB_AUXADC_ADC2, &vcdt)) {
++		vchr = (((vcdt & 0xfffu) * 1800u) >> 12) * (330u + 39u) / 39u;
++	}
++	int ma = 0;
++	bool current = fMode >= 2 && db_fg_current(&fg, &ma);
++
++	unsigned rest = mv;
++	if (current) {
++		int corrected = (int)mv - ma * DB_CELL_MOHM / 1000;
++		rest = corrected < 2800 ? 2800u : (unsigned)corrected;
++	}
++	/* Smooth over about four samples so load steps do not show. */
++	fFilteredMv = fFilteredMv ? (fFilteredMv * 3 + rest + 2) / 4 : rest;
++	unsigned percent = db_percent(fFilteredMv);
++
++	bool full, charging;
++	if (current) {
++		full = external && mv >= 4300 && percent >= 90 && ma < DB_TERM_MA;
++		charging = external && !full && ma > 20;
++		if (full) {
++			percent = 100;
++		}
++	} else {
++		full = external && percent == 100;
++		charging = external && !full;
++	}
++	fFailures = 0;
++	publish(percent, mv, ma, external, external, charging, full, true, current);
++
++	int state = (external ? 1 : 0) | (charging ? 2 : 0) | (full ? 4 : 0);
++	if (fSamples < 10 || fSamples % 10 == 0 || state != fLoggedState ||
++	    percent != fLoggedPercent) {
++		IOLog("DANDELION BATT: adc0 %u (%u..%u) = %u mV, filtered %u mV -> %u%%, "
++		    "vcdt 0x%04x = %u mV, external=%d charging=%d full=%d\n",
++		    counts, low, high, mv, fFilteredMv, percent, vcdt, vchr,
++		    external, charging, full);
++		if (fMode >= 2) {
++			IOLog("DANDELION BATT: fg %s raw 0x%04x = %d mA\n",
++			    current ? "ok" : "FAILED", fg, ma);
++		}
++		fLoggedState = state;
++		fLoggedPercent = percent;
++	}
++	fSamples++;
++	return true;
++}
++
++void
++SweetBattery::dandelionTick(void)
++{
++	uint16_t chr = 0;
++
++	if (!fChecked) {
++		uint16_t hwcid = 0;
++		if (!db_read(DB_HWCID, &hwcid) || (hwcid >> 8) != 0x57) {
++			dandelionFail("MT6357 HWCID check", hwcid);
++			return;
++		}
++		IOLog("DANDELION BATT: hwcid 0x%04x, dbatt=%u\n", hwcid, fMode);
++		fChecked = true;
++		fFailures = 0;
++	}
++	if (!db_read(DB_CHR_TOP_CON0, &chr)) {
++		dandelionFail("CHR_TOP_CON0 read", chr);
++		return;
++	}
++	int cable = (chr & DB_CHRDET) != 0;
++	bool changed = cable != fCable;
++	if (changed) {
++		IOLog("DANDELION BATT: CHR_TOP_CON0 0x%04x, cable %s\n", chr,
++		    cable ? "in" : "out");
++		fCable = cable;
++	}
++	if (changed || fFilteredMv == 0 || ++fTicks >= DB_SAMPLE_TICKS) {
++		fTicks = 0;
++		(void)dandelionSample(cable != 0);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_DANDELION */
++
+ void
+ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++		self->dandelionTick();
++		/* A PMIC that keeps failing is asked less often. */
++		sender->setTimeoutMS(self->fFailures >= DB_MAX_FAILURES ?
++		    DB_TICK_MS * DB_SAMPLE_TICKS : DB_TICK_MS);
++#else
+ 		self->poll();
+ 		sender->setTimeoutMS(30000);
++#endif
+ 	}
+ }
+ 
+@@ -262,18 +649,42 @@ SweetBattery::start(IOService *provider)
+ 	if (!IOPMPowerSource::start(provider)) {
+ 		return false;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	/* sweetbattery's SPMI is Qualcomm hardware: never touched here. */
++	unsigned mode = 1;
++	(void)PE_parse_boot_argn("dbatt", &mode, sizeof(mode));
++	fMode = mode;
++	fTicks = fSamples = fFailures = fFilteredMv = fLoggedPercent = 0;
++	fCable = fLoggedState = -1;
++	fChecked = false;
++	if (fMode) {
++		db_pwrap = ml_io_map(DB_PWRAP_PA, 0x1000);
++	} else {
++		IOLog("DANDELION BATT: off (dbatt=0)\n");
++	}
++	fReal = false; /* poll() below publishes the static values */
++#else
+ 	int real = 0;
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+ 	fReal = real == 1 && sweet_spmi_init() == 0;
++#endif
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	if (fMode && db_pwrap) {
++#else
+ 	if (fReal) {
++#endif
+ 		fLoop = IOWorkLoop::workLoop();
+ 		fTimer = IOTimerEventSource::timerEventSource(this, &SweetBattery::timerFired);
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+ 			fTimerAdded = true;
+ 			fRunning = true;
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++			fTimer->setTimeoutMS(1000);
++#else
+ 			fTimer->setTimeoutMS(30000);
++#endif
+ 		} else {
+ 			fReal = false;
+ 			poll();

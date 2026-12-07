@@ -147,7 +147,7 @@ def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False, w
         # from /chosen, the pixel size from IOMobileFramebuffer. Scale 0 makes
         # SpringBoard's FBSDisplayMode "infxinf@0x" invalid. 1080x2400 @3x =
         # 360x800 points (like iPhone X class devices).
-        ('display-scale', u32(scale if scale else (2 if (mtk or xr) else 3))),
+        ('display-scale', u32(scale if scale else (2 if (cactus or xr) else 3))),
         # XNU derives IOPlatformUUID (gethostuuid) from these on arm; without
         # them CFPreferences cannot use kCFPreferencesCurrentHost (no ByHost
         # files), so e.g. DataMigration never records LastSystemVersion and

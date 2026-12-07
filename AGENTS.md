@@ -89,13 +89,13 @@ This fork (`aalexrd/dandelion-xnu`) now targets **dandelion**; the cactus guidan
 | CONNSYS Wi-Fi/BT bring-up, Wi-Fi scan | PASS | `dwifi=6 dwlan=2 dwscan=1` |
 | Wi-Fi in Settings (scan, join, data), Safari | PASS (hotspot, password without digits) | 0152 + `dandelion-wlan.adt`, `dwifi=6 dwlan=3` |
 | Bluetooth in Settings | lists nearby devices; pairing untested | `dbt=1` (0152 kernel) |
-| Keyboard `123` key | FAILS: iOS resets the keyboard instead of switching; touch input verified clean | |
+| Keyboard (alignment, `123`), Siri sheet link | PASS | `/chosen display-scale 3` (mkadt default) |
 | GPU power-on, BVNC, 1.13 firmware parse | PASS | `dgpu=1`, `dgpu=2` |
 | GPU DDK 1.11 services (firmware boot, self-test, user client) | compiled, UNTESTED; needs userdata reflash for the firmware | 0150-0151, `dgpu=3..6` |
 | GPU on screen (display buffers, Mesa/Zink, EAGL layer) | NOT written | |
 
 **Next, in order:**
-1. Keyboard `123` / shifted first layout. Daily image: `xnu-ios-0154-srgb-daily`.
+1. GPU stage 4 and on; daily images use the default ADT (`dandelion-wlan.adt`).
 2. Slow start: read `DANDELION BOOT:` lines (`msdclogfind=BOOT`).
 3. GPU: userdata reflash, `dgpu=3`, then 4, 5, 6; then Mesa and the OpenGL ES layer.
 4. Later: Bluetooth pairing, PosterBoard wallpaper crash, interrupt touch, battery, audio, USB, faster eMMC bus mode, cellular.
@@ -189,3 +189,4 @@ Cactus (paused): Stage 26: fix actual XNU early page-table allocation for frameb
 - 0161 committed with 0160 in one build (user: cancel the young build instead of holding).
 - **Display identity mismatch (2026-12-07):** mkadt still emitted `/chosen display-scale 2` for dandelion (cactus leftover) with the iPhone X canvas 1125x2436 and `artwork-scale-factor 3`. Suspect for the shifted keyboard / dead `123` (unproven). `mkadt.py --scale=3` -> `dandelion-wlan-s3.adt` (ADT only).
 - **iPhone XR option:** no XR iOS needed or usable (A12 = arm64e). `mkadt.py --xr` (screen keys from the real N841AP tree in `research/ipsw-x/n841ap.adt`, fetched with `ipsw extract --remote`) + kernel boot-arg `dxr=1` (`research/0162-wip-xr-canvas.patch`, not yet committed).
+- **PASS (user, `0157-scale3`):** with `display-scale 3` the keyboard opens aligned, `123` works, and the Siri "do not use" link works. The cause of all three was the leftover 2x. Lesson: check that screen identity values agree (canvas, display-scale, artwork-scale-factor, subtype) before debugging UI behaviour.

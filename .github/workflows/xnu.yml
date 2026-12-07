@@ -161,6 +161,7 @@ jobs:
                   '0129-dandelion-wlan-skeleton.patch',
                   '0130-dandelion-touch-nt36525b.patch',
                   '0131-dandelion-lcd-backlight.patch',
+                  '0132-dandelion-828x1792-bilinear.patch',
               ])
           failures = []
           for name in required:

@@ -1,0 +1,155 @@
+diff --git a/bsd/dev/dandelion_touch.c b/bsd/dev/dandelion_touch.c
+index 5e64de5..0422f4d 100644
+--- a/bsd/dev/dandelion_touch.c
++++ b/bsd/dev/dandelion_touch.c
+@@ -443,7 +443,7 @@ nvt_download(const uint8_t *fw, uint32_t fwsize)
+ 
+ #define PANEL_W         720
+ #define PANEL_H         1600
+-#define SCALE_TOP       20   /* SweetFramebuffer: 1125x2436 shown at 16/25 from row 20 */
++#define SCALE_TOP       21   /* SweetFramebuffer: 828x1792 shown at 20/23 from row 21 */
+ 
+ static int touch_log;
+ 
+@@ -475,8 +475,8 @@ touch_poll_loop(void)
+ 				continue;
+ 			}
+ 			if (x != last_x[f] || y != last_y[f] || !down[f]) {
+-				int lx = x * 25 / 16;
+-				int ly = (y - SCALE_TOP) * 25 / 16;
++				int lx = x * 23 / 20;
++				int ly = (y - SCALE_TOP) * 23 / 20;
+ 
+ 				if (touch_log) {
+ 					LOG("finger %d %s raw %d,%d -> %d,%d", f, down[f] ? "move" : "down", x, y, lx, ly);
+@@ -492,7 +492,7 @@ touch_poll_loop(void)
+ 				if (touch_log) {
+ 					LOG("finger %d up", f);
+ 				}
+-				sweet_hid_touch_logical(f, 0, last_x[f] * 25 / 16, (last_y[f] - SCALE_TOP) * 25 / 16);
++				sweet_hid_touch_logical(f, 0, last_x[f] * 23 / 20, (last_y[f] - SCALE_TOP) * 23 / 20);
+ 				down[f] = false;
+ 			}
+ 		}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 7485239..4436ecc 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -107,17 +107,15 @@ enum {
+ #define SWEET_FB_NOTIFY_TYPES           8
+ #define SWEET_FB_NOTIFY_VSYNC           5
+ #define SWEET_FB_VSYNC_US               16667
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++#define SWEET_FB_DOT_PITCH              326     /* ppi, as the iPhone XR/11 panel */
++#define SWEET_FB_LOGICAL_W              828
++#define SWEET_FB_LOGICAL_H              1792
++#else
+ #define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
+-/*
+- * The iOS userland only has status bar / layout data for real iPhone
+- * screens (UIKit: "No status bar visual provider for screen", the red
+- * rdar://45025538 bar for 360x800 points). The display is therefore
+- * presented as the iPhone X panel, 1125x2436 (375x812 points @3x), and the
+- * centered 1080x2400 part of it is shown on the 1080x2400 panel.
+- * Boot-arg sweetfb_native=1 presents the real panel size instead.
+- */
+ #define SWEET_FB_LOGICAL_W              1125
+ #define SWEET_FB_LOGICAL_H              2436
++#endif
+ #define SWEET_FB_FORMAT_BGRA            0x42475241
+ 
+ class IOMobileFramebuffer : public IOService {
+@@ -539,23 +537,49 @@ AppleCLCD::presentScaled(SweetSurface *s, uintptr_t src, int32_t sx, int32_t sy,
+ 	if (py1 > fHeight) {
+ 		py1 = fHeight;
+ 	}
++	int32_t max_sx = (int32_t)s->width - 1;
++	int32_t max_sy = (int32_t)s->height - 1;
+ 	for (uint32_t py = py0; py < py1; py++) {
+-		int32_t ly = (int32_t)((((uint64_t)(py - fScaleTop)) * step) >> 16);
++		uint64_t fy = (uint64_t)(py - fScaleTop) * step;
++		int32_t ly = (int32_t)(fy >> 16);
+ 		if (ly < dy || ly >= dy + h) {
+ 			continue;
+ 		}
+-		uint64_t row = (uint64_t)s->offset + (uint64_t)(sy + ly - dy) * s->bytesPerRow;
++		int32_t iy0 = sy + ly - dy;
++		int32_t iy1 = (iy0 < max_sy) ? (iy0 + 1) : iy0;
++		uint32_t wy = (uint32_t)((fy >> 8) & 0xff);
++		uint32_t iwy = 256u - wy;
++		uint64_t row0 = (uint64_t)s->offset + (uint64_t)iy0 * s->bytesPerRow;
++		uint64_t row1 = (uint64_t)s->offset + (uint64_t)iy1 * s->bytesPerRow;
+ 		uint32_t *out = (uint32_t *)(fPixels + (uint64_t)py * fRowBytes);
+ 		for (uint32_t px = px0; px < px1; px++) {
+-			int32_t lx = (int32_t)(((uint64_t)px * step) >> 16);
++			uint64_t fx = (uint64_t)px * step;
++			int32_t lx = (int32_t)(fx >> 16);
+ 			if (lx < dx || lx >= dx + w) {
+ 				continue;
+ 			}
+-			uint64_t off = row + (uint64_t)(sx + lx - dx) * 4;
+-			if (off + 4 > len) {
++			int32_t ix0 = sx + lx - dx;
++			int32_t ix1 = (ix0 < max_sx) ? (ix0 + 1) : ix0;
++			uint64_t off00 = row0 + (uint64_t)ix0 * 4;
++			uint64_t off01 = row0 + (uint64_t)ix1 * 4;
++			uint64_t off10 = row1 + (uint64_t)ix0 * 4;
++			uint64_t off11 = row1 + (uint64_t)ix1 * 4;
++			if (off11 + 4 > len) {
+ 				break;
+ 			}
+-			out[px] = *(const uint32_t *)(src + off);
++			uint32_t c00 = *(const uint32_t *)(src + off00);
++			uint32_t c01 = *(const uint32_t *)(src + off01);
++			uint32_t c10 = *(const uint32_t *)(src + off10);
++			uint32_t c11 = *(const uint32_t *)(src + off11);
++			uint32_t wx = (uint32_t)((fx >> 8) & 0xff);
++			uint32_t iwx = 256u - wx;
++			uint32_t rb0 = (((c00 & 0x00ff00ffu) * iwx + (c01 & 0x00ff00ffu) * wx) >> 8) & 0x00ff00ffu;
++			uint32_t ga0 = ((((c00 >> 8) & 0x00ff00ffu) * iwx + ((c01 >> 8) & 0x00ff00ffu) * wx) >> 8) & 0x00ff00ffu;
++			uint32_t rb1 = (((c10 & 0x00ff00ffu) * iwx + (c11 & 0x00ff00ffu) * wx) >> 8) & 0x00ff00ffu;
++			uint32_t ga1 = ((((c10 >> 8) & 0x00ff00ffu) * iwx + ((c11 >> 8) & 0x00ff00ffu) * wx) >> 8) & 0x00ff00ffu;
++			uint32_t rb = ((rb0 * iwy + rb1 * wy) >> 8) & 0x00ff00ffu;
++			uint32_t ga = ((ga0 * iwy + ga1 * wy) >> 8) & 0x00ff00ffu;
++			out[px] = rb | (ga << 8);
+ 		}
+ 	}
+ }
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 9a26a7b..36f4466 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -435,10 +435,17 @@ SweetHIDTouch::start(IOService *provider)
+ 	}
+ 	int native = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	fLogicalW = native ? 720 : 828;
++	fLogicalH = native ? 1600 : 1792;
++	fOffX = 0;
++	fOffY = 0;
++#else
+ 	fLogicalW = native ? 1080 : 1125;
+ 	fLogicalH = native ? 2400 : 2436;
+ 	fOffX = (fLogicalW - 1080) / 2;
+ 	fOffY = (fLogicalH - 2400) / 2;
++#endif
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+ 	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
+@@ -459,9 +466,15 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
+ 		return;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	/* Dandelion passes 0..fLogicalW-1 directly (fOffX == fOffY == 0). */
++	x = x < 0 ? 0 : (x >= fLogicalW ? fLogicalW - 1 : x);
++	y = y < 0 ? 0 : (y >= fLogicalH ? fLogicalH - 1 : y);
++#else
+ 	/* sweet_hid_touch_logical() passes logical-display pixels shifted by -fOff*, so allow the margins. */
+ 	x = x < -fOffX ? -fOffX : (x > 1079 + fOffX ? 1079 + fOffX : x);
+ 	y = y < -fOffY ? -fOffY : (y > 2399 + fOffY ? 2399 + fOffY : y);
++#endif
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];

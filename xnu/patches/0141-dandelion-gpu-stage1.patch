@@ -1,0 +1,757 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index d988052..e5c8809 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,7 @@ bsd/dev/dandelion_msdc.c		standard
+ bsd/dev/dandelion_keys.c		standard
+ bsd/dev/dandelion_wmt.c			standard
+ bsd/dev/dandelion_touch.c		standard
++bsd/dev/dandelion_gpu.c				standard
+ bsd/dev/dandelion_bt.c			standard
+ bsd/dev/dandelion_wlan.c		standard
+ bsd/dev/sweet_sample.c			standard
+diff --git a/bsd/dev/dandelion_gpu.c b/bsd/dev/dandelion_gpu.c
+new file mode 100644
+index 0000000..9038beb
+--- /dev/null
++++ b/bsd/dev/dandelion_gpu.c
+@@ -0,0 +1,717 @@
++/*
++ * Redmi 10A (dandelion: MT6765 SoC, PowerVR Rogue GE8320 BVNC 22.87.104.18)
++ * Stage 1 & Stage 2 GPU bring-up driver.
++ *
++ * DRAFT. Not run on hardware yet. Everything is gated by boot-arg dgpu=N
++ * (default 0: this file does nothing at all):
++ *
++ *   dgpu=1  map MT6765 clock/SPM/INFRA/MFG/Rogue MMIO, execute the MT6765 MFG
++ *           power-on sequence (MFGPLL -> mfg_sel -> MFG_ASYNC -> MFG + SRAM +
++ *           bus-prot -> MFG_CORE0 + SRAM -> mfg_cfg CG clear), and read/log
++ *           RGX_CR_CORE_ID, RGX_CR_CORE_ID__PBVNC / RGX_CR_CORE_REVISION,
++ *           RGX_CR_SOFT_RESET, RGX_CR_CLK_CTRL, RGX_CR_MIPS_WRAPPER_CONFIG.
++ *   dgpu=2  + wait for rootfs, load /usr/share/firmware/gpu/rgx.fw, validate
++ *           ELF32 LSB MIPS32r2/microMIPS PT_LOAD segments and the trailing
++ *           RGX_FW_INFO_HEADER / RGX_FW_LAYOUT_ENTRY table (verifying BVNC
++ *           against hardware and logging 4 KiB MIPS boot allocation layout),
++ *           and check /usr/share/firmware/gpu/rgx.sh.
++ *
++ * Other boot-args:
++ *   dgpu_fw=<dir>      firmware directory on rootfs (default /usr/share/firmware/gpu)
++ *   dgpu_freq=<khz>    initial MFGPLL frequency in kHz (default 400000; safe at boot VCORE)
++ *   dgpu_cg_clr=0|1    clear mfg_cfg@13ffe000 CG bits [3:0] after MTCMOS on (default 1)
++ *   dgpu_clk26m=1      skip MFGPLL and keep mfg_sel on clk26m (26 MHz safe fallback)
++ *
++ * Log lines all begin "DANDELION GPU:"; sysctl kern.dandelion_gpu holds the
++ * last state line for user space.
++ *
++ * SOURCES:
++ *  [DTS]  dtb_extract/live_dandelion.dts: mfg_doma@13000000, mfg_cfg@13ffe000,
++ *         gpufreq, scpsys@10001000, topckgen@10000000, apmixed@1000c000
++ *  [JK]   github.com/Iam-nishan/Jujutsu-kernel (branch V6):
++ *         drivers/clk/mediatek/clk-mt6765.c, clk-mt6765-pg.c, clk-pll.c,
++ *         drivers/gpu/mediatek/gpufreq/mt6765/mtk_gpufreq_core.{c,h},
++ *         drivers/gpu/mediatek/gpu_rgx/m1.13ED5776728/hwdefs/rogue/km/
++ *         (rgx_cr_defs_km.h, cores/rgxcore_km_22.87.104.18.h),
++ *         services/server/devices/rogue/rgxfwimageutils.c
++ */
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/sysctl.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/proc.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <libkern/libkern.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern kern_return_t thread_terminate(thread_t);
++void dandelion_gpu_init(void);
++
++#define LOG(fmt, ...) printf("DANDELION GPU: " fmt "\n", ##__VA_ARGS__)
++
++#define DGPU_LVL_PROBE          1u
++#define DGPU_LVL_FWPARSE        2u
++
++#define DGPU_FW_DIR_DEFAULT     "/usr/share/firmware/gpu"
++#define DGPU_FREQ_DEFAULT_KHZ   400000u /* SEG3_GPU_DVFS_FREQ2: safe at boot VCORE */
++#define DGPU_FW_MAX_BYTES       (2u * 1024u * 1024u)
++
++/* ---- physical addresses [DTS] --------------------------------------------------------------------------- */
++
++#define TOPCKGEN_PA             0x10000000u
++#define INFRACFG_AO_PA          0x10001000u
++#define SPM_PA                  0x10006000u
++#define APMIXED_PA              0x1000c000u
++#define MFG_DOMA_PA             0x13000000u
++#define MFG_DOMA_SIZE           0x00080000u
++#define MFG_CFG_PA              0x13ffe000u
++
++/* ---- APMIXEDSYS MFGPLL [JK clk-mt6765.c, mtk_gpufreq_core.h] -------------------------------------------- */
++
++#define MFGPLL_CON0             0x24cu  /* bit 0: PLL_EN */
++#define MFGPLL_CON1             0x250u  /* [31]: PCW_CHG, [26:24]: POSTDIV, [21:0]: DDS */
++#define MFGPLL_CON2             0x254u
++#define MFGPLL_CON3             0x258u  /* bit 0: PWR_ON, bit 1: ISO_EN */
++#define PLL_EN                  (1u << 0)
++#define PLL_PWR_ON              (1u << 0)
++#define PLL_ISO_EN              (1u << 1)
++#define PLL_SDM_PCW_CHG         (1u << 31)
++#define GPUPLL_FIN_MHZ          26u
++#define POST_DIV_SHIFT          24u
++#define POST_DIV4_POW           2u      /* /4: VCO 1500..3800 MHz -> out 375..950 MHz */
++#define POST_DIV8_POW           3u      /* /8: VCO 1500..3800 MHz -> out 187.5..475 MHz */
++
++/* ---- TOPCKGEN mfg_sel [JK clk-mt6765.c] ----------------------------------------------------------------- */
++
++#define CLK_CFG_UPDATE          0x004u  /* bit 4: mfg_sel update */
++#define CLK_CFG_1               0x050u  /* [1:0]: mfg_sel (0=clk26m, 1=mfgpll_ck), [7]: PDN */
++#define CLK_CFG_1_SET           0x054u
++#define CLK_CFG_1_CLR           0x058u
++#define MFG_SEL_MASK            0x3u
++#define MFG_SEL_CLK26M          0x0u
++#define MFG_SEL_MFGPLL          0x1u
++#define MFG_SEL_PDN             (1u << 7)
++#define MFG_SEL_UPD_BIT         (1u << 4)
++
++/* ---- SPM MTCMOS & INFRACFG_AO bus protect [JK clk-mt6765-pg.c] ------------------------------------------ */
++
++#define SPM_POWERON_CONFIG_EN   0x000u
++#define SPM_PROJECT_KEY_EN      ((0x0b16u << 16) | 1u)
++#define SPM_PWR_STATUS          0x180u
++#define SPM_PWR_STATUS_2ND      0x184u
++#define SPM_MFG_ASYNC_PWR_CON   0x334u
++#define SPM_MFG_PWR_CON         0x338u
++#define SPM_MFG_CORE0_PWR_CON   0x34cu
++
++#define PWR_RST_B               (1u << 0)
++#define PWR_ISO                 (1u << 1)
++#define PWR_ON                  (1u << 2)
++#define PWR_ON_2ND              (1u << 3)
++#define PWR_CLK_DIS             (1u << 4)
++#define SRAM_PDN                (1u << 8)
++#define SRAM_PDN_ACK_BIT0       (1u << 12)
++
++#define MFG_PWR_STA_MASK        (1u << 4)
++#define MFG_CORE0_PWR_STA_MASK  (1u << 7)
++#define MFG_ASYNC_PWR_STA_MASK  (1u << 23)
++
++#define INFRA_PROTECTEN         0x220u
++#define INFRA_PROTECTEN_STA1    0x228u
++#define INFRA_PROTECTEN_CLR     0x2a4u
++#define MFG_PROT_STEP1_MASK     (1u << 25)
++#define MFG_PROT_STEP2_MASK     ((1u << 21) | (1u << 22))
++
++/* ---- MFG_CFG @ 0x13ffe000 [JK clkdbg_mt6765.c, mt6765-clk.h] -------------------------------------------- */
++
++#define MFG_CG_CON              0x000u  /* 1 = gated; [0]=baxi [1]=bmem [2]=bg3d [3]=b26m */
++#define MFG_CG_SET              0x004u
++#define MFG_CG_CLR              0x008u
++#define MFG_CG_ALL_MASK         0x0000000fu
++
++/* ---- Rogue GE8320 registers @ 0x13000000 [JK rgx_cr_defs_km.h, rgxcore_km_22.87.104.18.h] --------------- */
++
++#define RGX_CR_CLK_CTRL                 0x0000u /* 64-bit */
++#define RGX_CR_CORE_ID                  0x0018u /* 32-bit legacy */
++#define RGX_CR_CORE_ID_PBVNC            0x0020u /* 64-bit BVNC on 22.87.104.18 (also legacy CORE_REVISION) */
++#define RGX_CR_SOFT_RESET               0x0100u /* 64-bit */
++#define RGX_CR_EVENT_STATUS             0x0130u /* 32-bit */
++#define RGX_CR_MIPS_WRAPPER_CONFIG      0x0810u /* 64-bit */
++#define RGX_CR_MIPS_EXCEPTION_STATUS    0x08d0u /* 32-bit */
++
++#define RGX_EXPECTED_BVNC_PACKED        0x0016005700680012ULL /* 22.87.104.18 */
++
++/* ---- ELF32 & RGX_FW_INFO_HEADER definitions [JK rgxfwimageutils.c] -------------------------------------- */
++
++#define ELF_MAGIC0              0x7fu
++#define ELF_MAGIC1              'E'
++#define ELF_MAGIC2              'L'
++#define ELF_MAGIC3              'F'
++#define ELFCLASS32              1u
++#define ELFDATA2LSB             1u
++#define ET_EXEC                 2u
++#define EM_MIPS                 8u
++#define PT_LOAD                 1u
++
++#define RGX_FW_BLOCK_SIZE       4096u
++#define RGX_FW_INFO_VERSION     1u
++#define RGX_FW_MAX_LAYOUT       8u
++
++struct dgpu_elf32_ehdr {
++	uint8_t  e_ident[16];
++	uint16_t e_type;
++	uint16_t e_machine;
++	uint32_t e_version;
++	uint32_t e_entry;
++	uint32_t e_phoff;
++	uint32_t e_shoff;
++	uint32_t e_flags;
++	uint16_t e_ehsize;
++	uint16_t e_phentsize;
++	uint16_t e_phnum;
++	uint16_t e_shentsize;
++	uint16_t e_shnum;
++	uint16_t e_shstrndx;
++};
++
++struct dgpu_elf32_phdr {
++	uint32_t p_type;
++	uint32_t p_offset;
++	uint32_t p_vaddr;
++	uint32_t p_paddr;
++	uint32_t p_filesz;
++	uint32_t p_memsz;
++	uint32_t p_flags;
++	uint32_t p_align;
++};
++
++struct dgpu_rgx_fw_info_hdr {
++	uint32_t info_version;
++	uint32_t header_len;
++	uint32_t layout_entry_num;
++	uint32_t layout_entry_size;
++	uint64_t bvnc;
++	uint32_t fw_page_size;
++	uint32_t flags;
++};
++
++struct dgpu_rgx_fw_layout_entry {
++	uint32_t id;
++	uint32_t type;          /* 1=FW_CODE, 2=FW_DATA, 3=COREMEM_CODE, 4=COREMEM_DATA */
++	uint32_t base_addr;
++	uint32_t max_size;
++	uint32_t alloc_size;
++	uint32_t alloc_offset;
++};
++
++/* ---- state & sysctl ------------------------------------------------------------------------------------- */
++
++static uint32_t dgpu_lvl;
++static uint32_t dgpu_freq_khz = DGPU_FREQ_DEFAULT_KHZ;
++static uint32_t dgpu_cg_clr = 1u;
++static uint32_t dgpu_clk26m;
++static char     dgpu_fw_dir[96] = DGPU_FW_DIR_DEFAULT;
++static char     dgpu_state_str[192] = "off";
++
++static vm_offset_t va_topck;
++static vm_offset_t va_infra;
++static vm_offset_t va_spm;
++static vm_offset_t va_apmixed;
++static vm_offset_t va_mfgcfg;
++static vm_offset_t va_rgx;
++
++static uint64_t hw_pbvnc;
++
++SYSCTL_STRING(_kern, OID_AUTO, dandelion_gpu, CTLFLAG_RD,
++    dgpu_state_str, sizeof(dgpu_state_str), "dandelion PowerVR GE8320 bring-up status");
++
++static void
++dgpu_set_state(const char *s)
++{
++	strlcpy(dgpu_state_str, s, sizeof(dgpu_state_str));
++}
++
++/* ---- MMIO & timing helpers ------------------------------------------------------------------------------ */
++
++static inline uint32_t
++rd32(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++wr32(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static inline uint64_t
++rd64(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint64_t *)(base + off);
++}
++
++static void
++sleep_ms(uint32_t ms)
++{
++	static int chan;
++	uint64_t deadline;
++
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++poll_bits(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want, uint32_t max_us)
++{
++	for (uint32_t i = 0; i <= max_us; i++) {
++		if ((rd32(base, off) & mask) == want) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++/* ---- Stage 1: MT6765 MFGPLL + mfg_sel + SPM MTCMOS + Rogue probe ---------------------------------------- */
++
++static uint32_t
++mfgpll_calc_dds(uint32_t freq_khz, uint32_t postdiv_pow)
++{
++	uint64_t num = ((uint64_t)(freq_khz / 100u) * (1ULL << postdiv_pow)) << 14;
++
++	return (uint32_t)(((num / GPUPLL_FIN_MHZ) + 5u) / 10u) & 0x3fffffu;
++}
++
++static uint32_t
++mfgpll_read_khz(void)
++{
++	uint32_t con1 = rd32(va_apmixed, MFGPLL_CON1);
++	uint32_t dds = con1 & 0x3fffffu;
++	uint32_t pow = (con1 >> POST_DIV_SHIFT) & 0x7u;
++	uint64_t khz = (((((uint64_t)dds * 10u + 5u) * GPUPLL_FIN_MHZ) >> 14) / (1ULL << pow)) * 100u;
++
++	return (uint32_t)khz;
++}
++
++static void
++mfg_clock_enable(void)
++{
++	if (dgpu_clk26m != 0) {
++		/* Park mfg_sel on clk26m (parent 0) and ungate. */
++		wr32(va_topck, CLK_CFG_1_CLR, MFG_SEL_PDN | MFG_SEL_MASK);
++		wr32(va_topck, CLK_CFG_UPDATE, MFG_SEL_UPD_BIT);
++		(void)poll_bits(va_topck, CLK_CFG_UPDATE, MFG_SEL_UPD_BIT, 0, 1000);
++		LOG("mfg_sel parked on clk26m (CLK_CFG_1=0x%08x)", rd32(va_topck, CLK_CFG_1));
++		return;
++	}
++
++	uint32_t target = dgpu_freq_khz;
++	if (target < 187500u || target > 900000u) {
++		LOG("clamping out-of-range dgpu_freq=%u kHz to %u kHz", target, DGPU_FREQ_DEFAULT_KHZ);
++		target = DGPU_FREQ_DEFAULT_KHZ;
++	}
++	uint32_t postdiv_pow = (target < 375000u) ? POST_DIV8_POW : POST_DIV4_POW;
++	uint32_t dds = mfgpll_calc_dds(target, postdiv_pow);
++
++	/* Ensure mfg_sel is parked on clk26m while reconfiguring MFGPLL. */
++	wr32(va_topck, CLK_CFG_1_CLR, MFG_SEL_PDN | MFG_SEL_MASK);
++	wr32(va_topck, CLK_CFG_UPDATE, MFG_SEL_UPD_BIT);
++	(void)poll_bits(va_topck, CLK_CFG_UPDATE, MFG_SEL_UPD_BIT, 0, 1000);
++
++	/* mtk_pll_prepare + mtk_pll_set_rate_regs sequence on MFGPLL (apmixed 0x24C..0x258). */
++	wr32(va_apmixed, MFGPLL_CON3, rd32(va_apmixed, MFGPLL_CON3) | PLL_PWR_ON);
++	delay(5);
++	wr32(va_apmixed, MFGPLL_CON3, rd32(va_apmixed, MFGPLL_CON3) & ~PLL_ISO_EN);
++	delay(5);
++	wr32(va_apmixed, MFGPLL_CON1, PLL_SDM_PCW_CHG | (postdiv_pow << POST_DIV_SHIFT) | dds);
++	wr32(va_apmixed, MFGPLL_CON0, rd32(va_apmixed, MFGPLL_CON0) | PLL_EN);
++	delay(50);
++
++	/* Switch mfg_sel -> mfgpll_ck (parent 1) and latch via CLK_CFG_UPDATE bit 4. */
++	wr32(va_topck, CLK_CFG_1_CLR, MFG_SEL_PDN | MFG_SEL_MASK);
++	wr32(va_topck, CLK_CFG_1_SET, MFG_SEL_MFGPLL);
++	wr32(va_topck, CLK_CFG_UPDATE, MFG_SEL_UPD_BIT);
++	(void)poll_bits(va_topck, CLK_CFG_UPDATE, MFG_SEL_UPD_BIT, 0, 1000);
++
++	LOG("MFGPLL enabled: CON0=0x%08x CON1=0x%08x CON3=0x%08x (~%u kHz) CLK_CFG_1=0x%08x",
++	    rd32(va_apmixed, MFGPLL_CON0), rd32(va_apmixed, MFGPLL_CON1),
++	    rd32(va_apmixed, MFGPLL_CON3), mfgpll_read_khz(), rd32(va_topck, CLK_CFG_1));
++}
++
++static bool
++spm_pwr_on_domain(const char *name, uint32_t con_off, uint32_t sta_mask, bool has_sram, bool mfg_bus_prot)
++{
++	/* Step A: assert PWR_ON and PWR_ON_2ND, wait for dual ACK. */
++	wr32(va_spm, con_off, rd32(va_spm, con_off) | PWR_ON);
++	wr32(va_spm, con_off, rd32(va_spm, con_off) | PWR_ON_2ND);
++	if (!poll_bits(va_spm, SPM_PWR_STATUS, sta_mask, sta_mask, 10000) ||
++	    !poll_bits(va_spm, SPM_PWR_STATUS_2ND, sta_mask, sta_mask, 10000)) {
++		LOG("%s power-on ACK timeout (STA=0x%08x STA2=0x%08x CON=0x%08x)",
++		    name, rd32(va_spm, SPM_PWR_STATUS), rd32(va_spm, SPM_PWR_STATUS_2ND),
++		    rd32(va_spm, con_off));
++		return false;
++	}
++
++	/* Step B: release clock disable, isolation, and reset. */
++	wr32(va_spm, con_off, rd32(va_spm, con_off) & ~PWR_CLK_DIS);
++	wr32(va_spm, con_off, rd32(va_spm, con_off) & ~PWR_ISO);
++	wr32(va_spm, con_off, rd32(va_spm, con_off) | PWR_RST_B);
++
++	/* Step C: power up domain SRAM if present. */
++	if (has_sram) {
++		wr32(va_spm, con_off, rd32(va_spm, con_off) & ~SRAM_PDN);
++		if (!poll_bits(va_spm, con_off, SRAM_PDN_ACK_BIT0, 0, 10000)) {
++			LOG("%s SRAM_PDN_ACK timeout (CON=0x%08x)", name, rd32(va_spm, con_off));
++			return false;
++		}
++	}
++
++	/* Step D: release INFRACFG_AO TOPAXI bus protection for SYS_MFG (step2 then step1). */
++	if (mfg_bus_prot) {
++		wr32(va_infra, INFRA_PROTECTEN_CLR, MFG_PROT_STEP2_MASK);
++		wr32(va_infra, INFRA_PROTECTEN_CLR, MFG_PROT_STEP1_MASK);
++	}
++
++	LOG("%s powered ON (CON=0x%08x STA=0x%08x)", name, rd32(va_spm, con_off),
++	    rd32(va_spm, SPM_PWR_STATUS));
++	return true;
++}
++
++static bool
++dgpu_stage1_power_and_probe(void)
++{
++	LOG("pre-power: SPM_STA=0x%08x STA2=0x%08x MFG_ASYNC=0x%08x MFG=0x%08x CORE0=0x%08x",
++	    rd32(va_spm, SPM_PWR_STATUS), rd32(va_spm, SPM_PWR_STATUS_2ND),
++	    rd32(va_spm, SPM_MFG_ASYNC_PWR_CON), rd32(va_spm, SPM_MFG_PWR_CON),
++	    rd32(va_spm, SPM_MFG_CORE0_PWR_CON));
++	LOG("pre-power: INFRA_PROT=0x%08x STA1=0x%08x TOPCK_CFG1=0x%08x MFGPLL_CON0=0x%08x",
++	    rd32(va_infra, INFRA_PROTECTEN), rd32(va_infra, INFRA_PROTECTEN_STA1),
++	    rd32(va_topck, CLK_CFG_1), rd32(va_apmixed, MFGPLL_CON0));
++
++	/* 1. Enable MFGPLL and ungate/select mfg_sel (required before SRAM PDN release). */
++	mfg_clock_enable();
++
++	/* 2. Unlock SPM register writes and power on MFG_ASYNC -> MFG -> MFG_CORE0. */
++	wr32(va_spm, SPM_POWERON_CONFIG_EN, SPM_PROJECT_KEY_EN);
++	if (!spm_pwr_on_domain("MFG_ASYNC", SPM_MFG_ASYNC_PWR_CON, MFG_ASYNC_PWR_STA_MASK, false, false)) {
++		dgpu_set_state("stage 1 failed: MFG_ASYNC timeout");
++		return false;
++	}
++	if (!spm_pwr_on_domain("MFG", SPM_MFG_PWR_CON, MFG_PWR_STA_MASK, true, true)) {
++		dgpu_set_state("stage 1 failed: MFG timeout");
++		return false;
++	}
++	if (!spm_pwr_on_domain("MFG_CORE0", SPM_MFG_CORE0_PWR_CON, MFG_CORE0_PWR_STA_MASK, true, false)) {
++		dgpu_set_state("stage 1 failed: MFG_CORE0 timeout");
++		return false;
++	}
++
++	/* 3. Inspect and optionally clear mfg_cfg@13ffe000 local clock gates. */
++	uint32_t cg_before = rd32(va_mfgcfg, MFG_CG_CON);
++	if (dgpu_cg_clr != 0 && (cg_before & MFG_CG_ALL_MASK) != 0) {
++		wr32(va_mfgcfg, MFG_CG_CLR, MFG_CG_ALL_MASK);
++	}
++	uint32_t cg_after = rd32(va_mfgcfg, MFG_CG_CON);
++	LOG("mfg_cfg@13ffe000 CG_CON: before=0x%08x after=0x%08x", cg_before, cg_after);
++
++	/* 4. Probe Rogue GE8320 control registers at 0x13000000. */
++	uint64_t clk_ctrl   = rd64(va_rgx, RGX_CR_CLK_CTRL);
++	uint32_t core_id    = rd32(va_rgx, RGX_CR_CORE_ID);
++	uint64_t pbvnc      = rd64(va_rgx, RGX_CR_CORE_ID_PBVNC);
++	uint32_t core_rev   = (uint32_t)(pbvnc & 0xffffffffu);
++	uint64_t soft_rst   = rd64(va_rgx, RGX_CR_SOFT_RESET);
++	uint32_t evt_sta    = rd32(va_rgx, RGX_CR_EVENT_STATUS);
++	uint64_t mips_cfg   = rd64(va_rgx, RGX_CR_MIPS_WRAPPER_CONFIG);
++	uint32_t mips_exc   = rd32(va_rgx, RGX_CR_MIPS_EXCEPTION_STATUS);
++
++	uint32_t b = (uint32_t)((pbvnc >> 48) & 0xffffu);
++	uint32_t v = (uint32_t)((pbvnc >> 32) & 0xffffu);
++	uint32_t n = (uint32_t)((pbvnc >> 16) & 0xffffu);
++	uint32_t c = (uint32_t)(pbvnc & 0xffffu);
++	hw_pbvnc = pbvnc;
++
++	LOG("RGX_CR_CORE_ID(0x18)=0x%08x RGX_CR_CORE_ID__PBVNC(0x20)=0x%016llx -> BVNC %u.%u.%u.%u (rev32=0x%08x)",
++	    core_id, (unsigned long long)pbvnc, b, v, n, c, core_rev);
++	LOG("RGX_CR_CLK_CTRL(0x00)=0x%016llx RGX_CR_SOFT_RESET(0x100)=0x%016llx EVENT_STATUS(0x130)=0x%08x",
++	    (unsigned long long)clk_ctrl, (unsigned long long)soft_rst, evt_sta);
++	LOG("RGX_CR_MIPS_WRAPPER_CONFIG(0x810)=0x%016llx MIPS_EXCEPTION_STATUS(0x8d0)=0x%08x",
++	    (unsigned long long)mips_cfg, mips_exc);
++
++	if (pbvnc == RGX_EXPECTED_BVNC_PACKED) {
++		char msg[128];
++		snprintf(msg, sizeof(msg), "stage 1 ok: PowerVR GE8320 BVNC %u.%u.%u.%u verified", b, v, n, c);
++		dgpu_set_state(msg);
++		LOG("HARDWARE VERIFIED: PowerVR Rogue GE8320 BVNC 22.87.104.18!");
++	} else {
++		char msg[128];
++		snprintf(msg, sizeof(msg), "stage 1 probed: PBVNC=0x%016llx (expected 0x%016llx)",
++		    (unsigned long long)pbvnc, (unsigned long long)RGX_EXPECTED_BVNC_PACKED);
++		dgpu_set_state(msg);
++		LOG("WARNING: unexpected PBVNC value (expected 22.87.104.18 = 0x%016llx)",
++		    (unsigned long long)RGX_EXPECTED_BVNC_PACKED);
++	}
++	return true;
++}
++
++/* ---- Stage 2: VFS firmware load + ELF32 MIPS & RGX_FW_INFO_HEADER parse --------------------------------- */
++
++static uint8_t *
++dgpu_read_file(const char *name, uint32_t *out_size)
++{
++	char path[160];
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	uint8_t *buf = NULL;
++	int resid = 0;
++
++	*out_size = 0;
++	snprintf(path, sizeof(path), "%s/%s", dgpu_fw_dir, name);
++	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
++		return NULL;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	if (vnode_getattr(vp, &va, ctx) != 0 || va.va_data_size == 0 || va.va_data_size > DGPU_FW_MAX_BYTES) {
++		LOG("%s: invalid size %llu", path, (unsigned long long)va.va_data_size);
++		vnode_put(vp);
++		return NULL;
++	}
++	buf = kalloc_data((vm_size_t)va.va_data_size, Z_WAITOK | Z_ZERO);
++	if (buf != NULL && (vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)va.va_data_size, 0,
++	    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) != 0 || resid != 0)) {
++		LOG("%s: vn_rdwr failed (resid=%d)", path, resid);
++		kfree_data(buf, (vm_size_t)va.va_data_size);
++		buf = NULL;
++	}
++	vnode_put(vp);
++	if (buf != NULL) {
++		*out_size = (uint32_t)va.va_data_size;
++		LOG("loaded %s (%u bytes)", path, *out_size);
++	}
++	return buf;
++}
++
++static const char *
++fw_section_type_name(uint32_t t)
++{
++	switch (t) {
++	case 1u: return "FW_CODE";
++	case 2u: return "FW_DATA";
++	case 3u: return "COREMEM_CODE";
++	case 4u: return "COREMEM_DATA";
++	default: return "UNKNOWN";
++	}
++}
++
++static const char *
++fw_section_id_name(uint32_t id)
++{
++	switch (id) {
++	case 4u: return "MIPS_CODE";
++	case 5u: return "MIPS_EXCEPTIONS_CODE";
++	case 6u: return "MIPS_BOOT_CODE";
++	case 7u: return "MIPS_PRIVATE_DATA";
++	case 8u: return "MIPS_BOOT_DATA";
++	case 9u: return "MIPS_STACK";
++	default: return "OTHER";
++	}
++}
++
++static bool
++dgpu_stage2_parse_fw(void)
++{
++	uint32_t fw_size = 0;
++	uint8_t *fw = NULL;
++
++	/* Rootfs may still be mounting right after msdc init: retry up to 15 s. */
++	for (unsigned attempt = 0; attempt < 30u; attempt++) {
++		fw = dgpu_read_file("rgx.fw", &fw_size);
++		if (fw != NULL) {
++			break;
++		}
++		sleep_ms(500);
++	}
++	if (fw == NULL) {
++		LOG("rgx.fw not found in %s", dgpu_fw_dir);
++		dgpu_set_state("stage 2 failed: rgx.fw not found");
++		return false;
++	}
++
++	if (fw_size <= RGX_FW_BLOCK_SIZE || fw_size < sizeof(struct dgpu_elf32_ehdr)) {
++		LOG("rgx.fw too small (%u bytes)", fw_size);
++		kfree_data(fw, fw_size);
++		dgpu_set_state("stage 2 failed: rgx.fw truncated");
++		return false;
++	}
++
++	/* 1. Validate ELF32 LSB MIPS32r2 / microMIPS header. */
++	struct dgpu_elf32_ehdr eh;
++	memcpy(&eh, fw, sizeof(eh));
++	if (eh.e_ident[0] != ELF_MAGIC0 || eh.e_ident[1] != ELF_MAGIC1 ||
++	    eh.e_ident[2] != ELF_MAGIC2 || eh.e_ident[3] != ELF_MAGIC3 ||
++	    eh.e_ident[4] != ELFCLASS32 || eh.e_ident[5] != ELFDATA2LSB ||
++	    eh.e_type != ET_EXEC || eh.e_machine != EM_MIPS) {
++		LOG("rgx.fw invalid ELF32 MIPS header (class=%u data=%u type=%u mach=%u)",
++		    eh.e_ident[4], eh.e_ident[5], eh.e_type, eh.e_machine);
++		kfree_data(fw, fw_size);
++		dgpu_set_state("stage 2 failed: bad ELF header");
++		return false;
++	}
++	LOG("rgx.fw ELF32 MIPS: entry=0x%08x flags=0x%08x phoff=%u phnum=%u phentsize=%u",
++	    eh.e_entry, eh.e_flags, eh.e_phoff, eh.e_phnum, eh.e_phentsize);
++
++	if (eh.e_phentsize < sizeof(struct dgpu_elf32_phdr) ||
++	    (uint64_t)eh.e_phoff + (uint64_t)eh.e_phnum * eh.e_phentsize > fw_size) {
++		LOG("rgx.fw program header table out of bounds");
++		kfree_data(fw, fw_size);
++		dgpu_set_state("stage 2 failed: bad phdr table");
++		return false;
++	}
++
++	uint32_t load_count = 0;
++	for (uint32_t i = 0; i < eh.e_phnum; i++) {
++		struct dgpu_elf32_phdr ph;
++		memcpy(&ph, fw + eh.e_phoff + i * eh.e_phentsize, sizeof(ph));
++		if (ph.p_type != PT_LOAD) {
++			continue;
++		}
++		load_count++;
++		LOG("  PT_LOAD[%u]: vaddr=0x%08x off=0x%06x filesz=0x%05x memsz=0x%05x flags=%c%c%c align=0x%x",
++		    i, ph.p_vaddr, ph.p_offset, ph.p_filesz, ph.p_memsz,
++		    (ph.p_flags & 4u) ? 'R' : '-',
++		    (ph.p_flags & 2u) ? 'W' : '-',
++		    (ph.p_flags & 1u) ? 'X' : '-',
++		    ph.p_align);
++	}
++
++	/* 2. Parse trailing RGX_FW_INFO_HEADER + RGX_FW_LAYOUT_ENTRY table at file_size - 4096. */
++	uint32_t info_off = fw_size - RGX_FW_BLOCK_SIZE;
++	struct dgpu_rgx_fw_info_hdr info;
++	memcpy(&info, fw + info_off, sizeof(info));
++
++	uint32_t fb = (uint32_t)((info.bvnc >> 48) & 0xffffu);
++	uint32_t fv = (uint32_t)((info.bvnc >> 32) & 0xffffu);
++	uint32_t fn = (uint32_t)((info.bvnc >> 16) & 0xffffu);
++	uint32_t fc = (uint32_t)(info.bvnc & 0xffffu);
++	LOG("rgx.fw INFO: ver=%u hdrLen=%u entries=%u entrySz=%u BVNC=%u.%u.%u.%u fwPageSz=%u flags=0x%x",
++	    info.info_version, info.header_len, info.layout_entry_num, info.layout_entry_size,
++	    fb, fv, fn, fc, info.fw_page_size, info.flags);
++
++	if (hw_pbvnc != 0 && info.bvnc != hw_pbvnc) {
++		LOG("WARNING: rgx.fw BVNC 0x%016llx != HW PBVNC 0x%016llx",
++		    (unsigned long long)info.bvnc, (unsigned long long)hw_pbvnc);
++	}
++	if (info.fw_page_size == 4096u) {
++		LOG("NOTE: rgx.fw expects 4 KiB MIPS FW pages (XNU PAGE_SIZE=16 KiB -> Stage 3 must emit 4x 4 KiB MIPS PTEs/page)");
++	}
++
++	uint32_t code_bytes = 0, data_bytes = 0;
++	uint32_t nent = info.layout_entry_num;
++	if (nent > RGX_FW_MAX_LAYOUT) {
++		nent = RGX_FW_MAX_LAYOUT;
++	}
++	uint32_t tab_off = info_off + info.header_len;
++	for (uint32_t i = 0; i < nent; i++) {
++		uint32_t eoff = tab_off + i * info.layout_entry_size;
++		if (eoff + sizeof(struct dgpu_rgx_fw_layout_entry) > fw_size) {
++			break;
++		}
++		struct dgpu_rgx_fw_layout_entry ent;
++		memcpy(&ent, fw + eoff, sizeof(ent));
++		LOG("  LAYOUT[%u]: id=%u(%s) type=%u(%s) base=0x%08x max=0x%x alloc=0x%x off=0x%x",
++		    i, ent.id, fw_section_id_name(ent.id), ent.type, fw_section_type_name(ent.type),
++		    ent.base_addr, ent.max_size, ent.alloc_size, ent.alloc_offset);
++		if (ent.type == 1u) {
++			code_bytes += ent.alloc_size;
++		} else if (ent.type == 2u) {
++			data_bytes += ent.alloc_size;
++		}
++	}
++	LOG("rgx.fw boot footprint: FW_CODE=%u KiB (%u x 4KiB), FW_DATA=%u KiB (%u x 4KiB), PT_LOAD=%u",
++	    code_bytes / 1024u, code_bytes / 4096u, data_bytes / 1024u, data_bytes / 4096u, load_count);
++
++	kfree_data(fw, fw_size);
++
++	/* 3. Optional check for TQ shader store rgx.sh. */
++	uint32_t sh_size = 0;
++	uint8_t *sh = dgpu_read_file("rgx.sh", &sh_size);
++	if (sh != NULL) {
++		LOG("rgx.sh present (%u bytes, TQ USC shader store)", sh_size);
++		kfree_data(sh, sh_size);
++	} else {
++		LOG("rgx.sh not found in %s (optional until Stage 4 TQ bring-up)", dgpu_fw_dir);
++	}
++
++	char msg[160];
++	snprintf(msg, sizeof(msg), "stage 2 ok: rgx.fw BVNC %u.%u.%u.%u (%u PT_LOAD, code %uK, data %uK)",
++	    fb, fv, fn, fc, load_count, code_bytes / 1024u, data_bytes / 1024u);
++	dgpu_set_state(msg);
++	return true;
++}
++
++static void
++dgpu_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	/* Let the other bring-ups reach the on-disk log first, in case this hangs the SoC. */
++	sleep_ms(15000);
++	LOG("starting power-on");
++	if (dgpu_stage1_power_and_probe() && dgpu_lvl >= DGPU_LVL_FWPARSE) {
++		(void)dgpu_stage2_parse_fw();
++	}
++	LOG("bring-up thread finished (%s)", dgpu_state_str);
++	thread_terminate(current_thread());
++}
++
++void
++dandelion_gpu_init(void)
++{
++	static bool started;
++	thread_t th;
++
++	if (started) {
++		return;
++	}
++	started = true;
++	if (!PE_parse_boot_argn("dgpu", &dgpu_lvl, sizeof(dgpu_lvl)) || dgpu_lvl == 0) {
++		return; /* default off */
++	}
++	(void)PE_parse_boot_argn("dgpu_freq", &dgpu_freq_khz, sizeof(dgpu_freq_khz));
++	(void)PE_parse_boot_argn("dgpu_cg_clr", &dgpu_cg_clr, sizeof(dgpu_cg_clr));
++	(void)PE_parse_boot_argn("dgpu_clk26m", &dgpu_clk26m, sizeof(dgpu_clk26m));
++	(void)PE_parse_boot_argn("dgpu_fw", dgpu_fw_dir, sizeof(dgpu_fw_dir));
++
++	LOG("dgpu=%u: freq=%u kHz clk26m=%u cg_clr=%u fw=%s",
++	    dgpu_lvl, dgpu_freq_khz, dgpu_clk26m, dgpu_cg_clr, dgpu_fw_dir);
++
++	va_topck   = ml_io_map(TOPCKGEN_PA, 0x1000);
++	va_infra   = ml_io_map(INFRACFG_AO_PA, 0x1000);
++	va_spm     = ml_io_map(SPM_PA, 0x1000);
++	va_apmixed = ml_io_map(APMIXED_PA, 0x1000);
++	va_mfgcfg  = ml_io_map(MFG_CFG_PA, 0x1000);
++	va_rgx     = ml_io_map(MFG_DOMA_PA, MFG_DOMA_SIZE);
++	if (!va_topck || !va_infra || !va_spm || !va_apmixed || !va_mfgcfg || !va_rgx) {
++		LOG("MMIO mapping failed");
++		dgpu_set_state("mmio map failed");
++		return;
++	}
++
++	if (kernel_thread_start(dgpu_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	} else {
++		LOG("could not start GPU bring-up thread");
++		dgpu_set_state("thread start failed");
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_DANDELION */
+diff --git a/bsd/dev/dandelion_msdc.c b/bsd/dev/dandelion_msdc.c
+index 5d31dd7..01969da 100644
+--- a/bsd/dev/dandelion_msdc.c
++++ b/bsd/dev/dandelion_msdc.c
+@@ -47,6 +47,8 @@ extern void dandelion_keys_init(void);  /* bsd/dev/dandelion_keys.c (0126) */
+ extern void dandelion_touch_init(void); /* bsd/dev/dandelion_touch.c (0130), boot-arg dtouch=1 */
+ extern void dandelion_wmt_init(void);   /* bsd/dev/dandelion_wmt.c (0127), boot-arg dwifi=, default off */
+ 
++extern void dandelion_gpu_init(void);   /* bsd/dev/dandelion_gpu.c (0141), boot-arg dgpu=, default off */
++
+ extern void fbcon_stage53_progress(const char *);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -1215,6 +1217,8 @@ msdc_log_start(void)
+ 	dandelion_wmt_init();
+ 	/* Novatek NT36525B touch (bsd/dev/dandelion_touch.c): nothing unless dtouch=1. */
+ 	dandelion_touch_init();
++	/* PowerVR GE8320 (bsd/dev/dandelion_gpu.c): nothing unless dgpu=N. */
++	dandelion_gpu_init();
+ 	if (dm.nsectors < 4 * MSDC_LOG_AREA) {
+ 		return;
+ 	}

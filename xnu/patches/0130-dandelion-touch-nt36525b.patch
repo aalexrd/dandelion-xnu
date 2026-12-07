@@ -1,0 +1,660 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 705359f..d988052 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -108,6 +108,7 @@ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/dandelion_msdc.c		standard
+ bsd/dev/dandelion_keys.c		standard
+ bsd/dev/dandelion_wmt.c			standard
++bsd/dev/dandelion_touch.c		standard
+ bsd/dev/dandelion_bt.c			standard
+ bsd/dev/dandelion_wlan.c		standard
+ bsd/dev/sweet_sample.c			standard
+diff --git a/bsd/dev/dandelion_msdc.c b/bsd/dev/dandelion_msdc.c
+index 9600927..c2453dc 100644
+--- a/bsd/dev/dandelion_msdc.c
++++ b/bsd/dev/dandelion_msdc.c
+@@ -42,6 +42,7 @@ extern void thread_deallocate(thread_t);
+ extern int hz;
+ extern void sweet_sample_start(void);  /* bsd/dev/sweet_sample.c (0054) */
+ extern void dandelion_keys_init(void);  /* bsd/dev/dandelion_keys.c (0126) */
++extern void dandelion_touch_init(void); /* bsd/dev/dandelion_touch.c (0130), boot-arg dtouch=1 */
+ extern void dandelion_wmt_init(void);   /* bsd/dev/dandelion_wmt.c (0127), boot-arg dwifi=, default off */
+ 
+ extern void fbcon_stage53_progress(const char *);
+@@ -927,6 +928,8 @@ msdc_log_start(void)
+ 	dandelion_keys_init();
+ 	/* CONNSYS / WMT (bsd/dev/dandelion_wmt.c): nothing unless dwifi=N. */
+ 	dandelion_wmt_init();
++	/* Novatek NT36525B touch (bsd/dev/dandelion_touch.c): nothing unless dtouch=1. */
++	dandelion_touch_init();
+ 	if (dm.nsectors < 4 * MSDC_LOG_AREA) {
+ 		return;
+ 	}
+diff --git a/bsd/dev/dandelion_touch.c b/bsd/dev/dandelion_touch.c
+new file mode 100644
+index 0000000..5e64de5
+--- /dev/null
++++ b/bsd/dev/dandelion_touch.c
+@@ -0,0 +1,581 @@
++/*
++ * Redmi 10A (MT6765) touch screen: Novatek NT36525B TDDI on spi@11013000,
++ * panel nt36525b_vdo_hdp_boe_helitai_drv. Ported from the stock driver
++ * (drivers/input/touchscreen/nt36xxx_spi: nt36xxx.c, nt36xxx_fw_update.c).
++ *
++ * The chip is flashless: the host downloads the firmware over SPI at every
++ * power-up. Steps: MT6765 SPI3 controller (spi-mt65xx, FIFO mode, polled) ->
++ * ENG reset + bootloader reset -> read chip id -> download ILM/DLM/info
++ * partitions to SRAM -> BOOT_RDY -> wait for reset state 0xA0 -> verify the
++ * checksums -> poll the event buffer every 8 ms and feed sweet_hid_touch_logical().
++ *
++ * Off unless boot-arg dtouch=1. dtouch_fw=<path> overrides the firmware file
++ * (default /usr/share/firmware/touch/novatek_ts_hlt_fw.bin), dtouch_log=1
++ * logs every raw finger change.
++ */
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/proc.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <libkern/libkern.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern void sweet_hid_touch_logical(int finger, int down, int lx, int ly);
++void dandelion_touch_init(void);
++
++#define LOG(fmt, ...) printf("DANDELION TOUCH: " fmt "\n", ##__VA_ARGS__)
++
++/* ---- MT6765 SPI controller (linux drivers/spi/spi-mt65xx.c) --------------------------------------------- */
++
++#define SPI3_PA         0x11013000u
++#define TOPCKGEN_PA     0x10000000u
++#define INFRA_PA        0x10001000u
++#define GPIO_PA         0x10005000u
++
++#define SPI_CFG0        0x0000u
++#define SPI_CFG1        0x0004u
++#define SPI_TX_DATA     0x0010u
++#define SPI_RX_DATA     0x0014u
++#define SPI_CMD         0x0018u
++#define SPI_STATUS0     0x001cu
++#define SPI_PAD_SEL     0x0024u
++#define SPI_CFG2        0x0028u
++
++#define CMD_ACT         (1u << 0)
++#define CMD_RST         (1u << 2)
++#define CMD_TXMSBF      (1u << 12)
++#define CMD_RXMSBF      (1u << 13)
++
++#define SPI_FIFO        32u
++
++static vm_offset_t spi, topck, infra, gpio;
++
++static inline uint32_t
++rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++}
++
++static void
++delay_ms(uint32_t ms)
++{
++	static int chan;
++	uint64_t deadline;
++
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* GPIO mode (function) of a pin: MODE regs at 0x300, 8 pins x 4 bits per 0x10. */
++static void
++gpio_mode(unsigned pin, unsigned mode)
++{
++	uint32_t off = 0x300u + (pin / 8u) * 0x10u;
++	unsigned sh = (pin % 8u) * 4u;
++	uint32_t v = rd(gpio, off);
++
++	v &= ~(0xfu << sh);
++	v |= (mode & 0xfu) << sh;
++	wr(gpio, off, v);
++}
++
++static void
++gpio_out(unsigned pin, unsigned level)
++{
++	uint32_t dir = 0x0u + (pin / 32u) * 0x10u;
++	uint32_t dout = 0x100u + (pin / 32u) * 0x10u;
++	unsigned bit = pin % 32u;
++
++	gpio_mode(pin, 0);
++	wr(gpio, dout, (rd(gpio, dout) & ~(1u << bit)) | ((level & 1u) << bit));
++	wr(gpio, dir, rd(gpio, dir) | (1u << bit));
++}
++
++static bool
++spi_hw_init(void)
++{
++	uint32_t v;
++
++	/* spi_sel mux (CLK_CFG_2 bits 25:24, gate bit 31): clk26m, ungated, then latch (CLK_CFG_UPDATE bit 11). */
++	wr(topck, 0x68u, (3u << 24) | (1u << 31));
++	wr(topck, 0x004u, 1u << 11);
++	/* ifr_spi3: infracfg_ao IFR4 clear register 0xa8, bit 10 (ungate). */
++	wr(infra, 0xa8u, 1u << 10);
++	/* GPIO21..24 = SPI3_MI, SPI3_CSB, SPI3_MO, SPI3_CLK (mode 1). */
++	for (unsigned p = 21; p <= 24; p++) {
++		gpio_mode(p, 1);
++	}
++	/* Reset line of the touch controller stays high (the display driver released it). */
++	gpio_out(174, 1);
++
++	/* Controller soft reset, then mode 0, MSB first. */
++	wr(spi, SPI_CMD, CMD_RST);
++	wr(spi, SPI_CMD, 0);
++	v = CMD_TXMSBF | CMD_RXMSBF;
++	wr(spi, SPI_CMD, v);
++	wr(spi, SPI_PAD_SEL, 0);
++	/* SCK ~4 MHz: div 6 -> sck_time 3 -> high = low = 2 (enhance_timing CFG2). */
++	wr(spi, SPI_CFG2, (2u << 0) | (2u << 16));
++	/* CS setup/hold 4 clocks, CS idle 4 clocks. */
++	wr(spi, SPI_CFG0, (3u << 0) | (3u << 16));
++	v = rd(spi, SPI_CFG1) & ~0xffu;
++	wr(spi, SPI_CFG1, v | 3u);
++	(void)rd(spi, SPI_STATUS0);
++	return true;
++}
++
++/* One full-duplex transfer of len (<= 32) bytes in FIFO mode. */
++static bool
++spi_xfer(const uint8_t *tx, uint8_t *rx, unsigned len)
++{
++	uint32_t v, w;
++	unsigned i;
++
++	v = rd(spi, SPI_CFG1);
++	v &= ~(0x3ff0000u | 0xff00u);
++	v |= (len - 1u) << 16;
++	wr(spi, SPI_CFG1, v);
++	for (i = 0; i < len; i += 4) {
++		w = 0;
++		memcpy(&w, tx + i, MIN(4u, len - i));
++		wr(spi, SPI_TX_DATA, w);
++	}
++	(void)rd(spi, SPI_STATUS0);
++	wr(spi, SPI_CMD, rd(spi, SPI_CMD) | CMD_ACT);
++	for (i = 0; i < 2000000u; i++) {
++		if (rd(spi, SPI_STATUS0) & 1u) {
++			break;
++		}
++	}
++	if (i == 2000000u) {
++		return false;
++	}
++	for (i = 0; i < len; i += 4) {
++		w = rd(spi, SPI_RX_DATA);
++		memcpy(rx + i, &w, MIN(4u, len - i));
++	}
++	return true;
++}
++
++/* ---- Novatek SPI protocol -------------------------------------------------------------------------------- */
++
++#define SWRST_N8_ADDR   0x3f0feu       /* novatek,swrst-n8-addr */
++#define SPI_RD_FAST     0x3f310u       /* novatek,spi-rd-fast-addr */
++#define ENG_RST_ADDR    0x7fff80u
++
++struct nvt_map {
++	uint32_t event_buf, boot_rdy, por_cd, r_ilm_csum;
++};
++static const struct nvt_map NT36525 = {
++	.event_buf = 0x11A00, .boot_rdy = 0x1F141, .por_cd = 0x1F61C, .r_ilm_csum = 0x1BF00,
++};
++static const struct nvt_map *mm = &NT36525;
++
++static int spi_failed;
++
++static void
++nvt_write(const uint8_t *buf, unsigned len)
++{
++	uint8_t tx[SPI_FIFO], rx[SPI_FIFO];
++
++	memcpy(tx, buf, len);
++	tx[0] |= 0x80;
++	if (!spi_xfer(tx, rx, len)) {
++		spi_failed++;
++	}
++}
++
++static void
++nvt_set_page(uint32_t addr)
++{
++	uint8_t b[3] = { 0xff, (uint8_t)(addr >> 15), (uint8_t)(addr >> 7) };
++
++	nvt_write(b, 3);
++}
++
++static void
++nvt_write_addr(uint32_t addr, uint8_t data)
++{
++	uint8_t b[2] = { (uint8_t)(addr & 0x7f), data };
++
++	nvt_set_page(addr);
++	nvt_write(b, 2);
++}
++
++/* Read n bytes starting at addr: [addr offset, dummy] out, data from rx[2]. */
++static void
++nvt_read(uint32_t addr, uint8_t *out, unsigned n)
++{
++	while (n) {
++		uint8_t tx[SPI_FIFO] = {0}, rx[SPI_FIFO] = {0};
++		unsigned chunk = MIN(n, SPI_FIFO - 2u);
++
++		chunk = MIN(chunk, 128u - (addr & 0x7fu));
++		nvt_set_page(addr);
++		tx[0] = (uint8_t)(addr & 0x7f);
++		if (!spi_xfer(tx, rx, chunk + 2u)) {
++			spi_failed++;
++		}
++		memcpy(out, rx + 2, chunk);
++		out += chunk;
++		addr += chunk;
++		n -= chunk;
++	}
++}
++
++static void
++nvt_write_block(uint32_t addr, const uint8_t *data, uint32_t n)
++{
++	while (n) {
++		uint8_t b[SPI_FIFO];
++		unsigned chunk = MIN(n, SPI_FIFO - 1u);
++
++		chunk = MIN(chunk, 128u - (addr & 0x7fu));
++		nvt_set_page(addr);
++		b[0] = (uint8_t)(addr & 0x7f);
++		memcpy(b + 1, data, chunk);
++		nvt_write(b, chunk + 1u);
++		data += chunk;
++		addr += chunk;
++		n -= chunk;
++	}
++}
++
++static void
++nvt_bootloader_reset(void)
++{
++	nvt_write_addr(SWRST_N8_ADDR, 0x69);
++	delay_ms(5);
++	nvt_write_addr(SPI_RD_FAST, 0x00);
++}
++
++static void
++nvt_eng_reset(void)
++{
++	nvt_write_addr(ENG_RST_ADDR, 0x5a);
++	delay_ms(1);
++}
++
++/* ---- firmware -------------------------------------------------------------------------------------------- */
++
++static char fw_path[128] = "/usr/share/firmware/touch/novatek_ts_hlt_fw.bin";
++
++static uint8_t *
++read_file(const char *path, uint32_t *size)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	uint8_t *data = NULL;
++	int resid = 0;
++
++	*size = 0;
++	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
++		return NULL;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	if (vnode_getattr(vp, &va, ctx) != 0 || va.va_data_size < 0x100 || va.va_data_size > 1024u * 1024u) {
++		LOG("%s: bad size", path);
++		vnode_put(vp);
++		return NULL;
++	}
++	/* 16 spare bytes: the stock driver's checksum and SRAM writes touch one byte past a partition. */
++	data = kalloc_data((vm_size_t)va.va_data_size + 16, Z_WAITOK | Z_ZERO);
++	if (data != NULL && (vn_rdwr(UIO_READ, vp, (caddr_t)data, (int)va.va_data_size, 0, UIO_SYSSPACE, 0,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) != 0 || resid != 0)) {
++		LOG("%s: read failed (resid %d)", path, resid);
++		kfree_data(data, (vm_size_t)va.va_data_size + 16);
++		data = NULL;
++	}
++	vnode_put(vp);
++	if (data != NULL) {
++		*size = (uint32_t)va.va_data_size;
++	}
++	return data;
++}
++
++struct bin_map {
++	uint32_t bin_addr, sram_addr, size, crc;
++};
++#define MAX_PART 40
++static struct bin_map bm[MAX_PART];
++static unsigned partitions;
++
++static uint32_t
++le32(const uint8_t *p)
++{
++	return p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static uint32_t
++nvt_checksum(const uint8_t *data, uint32_t len)
++{
++	uint32_t i, sum = 0;
++
++	for (i = 0; i < len + 1; i++) {
++		sum += data[i];
++	}
++	sum += len;
++	return ~sum + 1;
++}
++
++/* nvt_bin_header_parser() without hw_crc: crc computed over each partition. */
++static bool
++parse_bin(const uint8_t *fw, uint32_t fwsize)
++{
++	uint32_t end = le32(fw), pos = 0x30, list;
++	unsigned info = 0, ovly_n, ovly_info;
++	const unsigned ilm_dlm = 2;
++
++	while (pos < end) {
++		info++;
++		pos += 0x10;
++	}
++	ovly_info = (fw[0x28] & 0x10) >> 4;
++	ovly_n = ovly_info ? (fw[0x28] & 0x0f) : 0;
++	partitions = ilm_dlm + ovly_n + info;
++	LOG("bin: header %u bytes, %u info + %u overlay + 2 = %u partitions", end, info, ovly_n, partitions);
++	if (partitions > MAX_PART) {
++		return false;
++	}
++	for (list = 0; list < partitions; list++) {
++		struct bin_map *b = &bm[list];
++
++		if (list < ilm_dlm) {
++			b->bin_addr = le32(&fw[list * 12]);
++			b->sram_addr = le32(&fw[4 + list * 12]);
++			b->size = le32(&fw[8 + list * 12]);
++		} else if (list < ilm_dlm + info) {
++			pos = 0x30 + 0x10 * (list - ilm_dlm);
++			b->sram_addr = le32(&fw[pos]);
++			b->size = le32(&fw[pos + 4]);
++			b->bin_addr = le32(&fw[pos + 8]);
++		} else {
++			pos = bm[1].bin_addr + 0x10 * (list - ilm_dlm - info);
++			if (pos + 16 > fwsize) {
++				return false;
++			}
++			b->sram_addr = le32(&fw[pos]);
++			b->size = le32(&fw[pos + 4]);
++			b->bin_addr = le32(&fw[pos + 8]);
++		}
++		if ((uint64_t)b->bin_addr + b->size > fwsize) {
++			LOG("partition %u: 0x%x+0x%x beyond the file", list, b->bin_addr, b->size);
++			return false;
++		}
++		b->crc = b->size ? nvt_checksum(&fw[b->bin_addr], b->size) : 0;
++		LOG("  [%u] bin 0x%x sram 0x%x size 0x%x crc 0x%08x", list, b->bin_addr, b->sram_addr, b->size, b->crc);
++	}
++	return true;
++}
++
++static bool
++nvt_download(const uint8_t *fw, uint32_t fwsize)
++{
++	uint8_t st[8];
++	int retry;
++
++	if (!parse_bin(fw, fwsize)) {
++		return false;
++	}
++	for (int attempt = 0; attempt < 3; attempt++) {
++		nvt_eng_reset();
++		nvt_bootloader_reset();
++		nvt_write_addr(mm->event_buf | 0x60, 0x00);	/* clear fw reset status */
++		for (unsigned i = 0; i < partitions; i++) {
++			if (bm[i].size) {
++				/* the stock driver writes size + 1 bytes */
++				nvt_write_block(bm[i].sram_addr, fw + bm[i].bin_addr, bm[i].size + 1);
++			}
++		}
++		/* boot ready */
++		nvt_write_addr(mm->boot_rdy, 1);
++		delay_ms(5);
++		nvt_write_addr(mm->boot_rdy, 0);
++		nvt_write_addr(mm->por_cd, 0xa0);
++		for (retry = 0; retry <= 10; retry++) {
++			memset(st, 0, sizeof(st));
++			nvt_read(mm->event_buf | 0x60, st, 5);
++			if (st[0] >= 0xa0 && st[0] <= 0xaf) {
++				break;
++			}
++			delay_ms(10);
++		}
++		LOG("attempt %d: reset state 0x%02x (%d polls), spi errors %d", attempt, st[0], retry, spi_failed);
++		if (retry > 10) {
++			continue;
++		}
++		uint8_t cs[MAX_PART * 4];
++		bool ok = true;
++		nvt_read(mm->r_ilm_csum, cs, partitions * 4);
++		for (unsigned i = 0; i < partitions; i++) {
++			if (bm[i].size && le32(&cs[i * 4]) != bm[i].crc) {
++				LOG("  checksum [%u] bin 0x%08x fw 0x%08x", i, bm[i].crc, le32(&cs[i * 4]));
++				ok = false;
++			}
++		}
++		if (ok) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* ---- touch events ---------------------------------------------------------------------------------------- */
++
++#define PANEL_W         720
++#define PANEL_H         1600
++#define SCALE_TOP       20   /* SweetFramebuffer: 1125x2436 shown at 16/25 from row 20 */
++
++static int touch_log;
++
++static void
++touch_poll_loop(void)
++{
++	uint8_t d[62];
++	bool down[10] = {false};
++	int last_x[10] = {0}, last_y[10] = {0};
++	unsigned bad = 0;
++
++	for (;;) {
++		bool seen[10] = {false};
++
++		nvt_read(mm->event_buf, d, sizeof(d));
++		for (int i = 0; i < 10; i++) {
++			const uint8_t *p = &d[6 * i];
++			unsigned id = p[0] >> 3, status = p[0] & 7;
++
++			if (id == 0 || id > 10 || (status != 1 && status != 2)) {
++				continue;
++			}
++			int x = (p[1] << 4) + (p[3] >> 4);
++			int y = (p[2] << 4) + (p[3] & 0xf);
++			int f = (int)id - 1;
++			seen[f] = true;
++			if (x >= PANEL_W + 64 || y >= PANEL_H + 64) {
++				bad++;
++				continue;
++			}
++			if (x != last_x[f] || y != last_y[f] || !down[f]) {
++				int lx = x * 25 / 16;
++				int ly = (y - SCALE_TOP) * 25 / 16;
++
++				if (touch_log) {
++					LOG("finger %d %s raw %d,%d -> %d,%d", f, down[f] ? "move" : "down", x, y, lx, ly);
++				}
++				sweet_hid_touch_logical(f, 1, lx, ly < 0 ? 0 : ly);
++				last_x[f] = x;
++				last_y[f] = y;
++				down[f] = true;
++			}
++		}
++		for (int f = 0; f < 10; f++) {
++			if (down[f] && !seen[f]) {
++				if (touch_log) {
++					LOG("finger %d up", f);
++				}
++				sweet_hid_touch_logical(f, 0, last_x[f] * 25 / 16, (last_y[f] - SCALE_TOP) * 25 / 16);
++				down[f] = false;
++			}
++		}
++		delay_ms(8);
++	}
++}
++
++static void
++touch_thread(__unused void *arg, __unused wait_result_t wr_)
++{
++	uint8_t id[8] = {0};
++	uint8_t *fw = NULL;
++	uint32_t fwsize = 0;
++	int tries = 0;
++
++	spi = ml_io_map(SPI3_PA, 0x1000);
++	topck = ml_io_map(TOPCKGEN_PA, 0x1000);
++	infra = ml_io_map(INFRA_PA, 0x1000);
++	gpio = ml_io_map(GPIO_PA, 0x1000);
++	if (!spi || !topck || !infra || !gpio) {
++		LOG("MMIO mapping failed");
++		thread_terminate_self();
++	}
++	spi_hw_init();
++	LOG("SPI3 up: cfg0 0x%08x cfg1 0x%08x cfg2 0x%08x cmd 0x%08x", rd(spi, SPI_CFG0), rd(spi, SPI_CFG1),
++	    rd(spi, SPI_CFG2), rd(spi, SPI_CMD));
++
++	/* Chip identification (works without firmware). */
++	delay_ms(10);
++	nvt_eng_reset();
++	delay_ms(10);
++	for (int r = 0; r < 5; r++) {
++		nvt_bootloader_reset();
++		nvt_read(0x1f64e, id, 7);
++		LOG("chip id bytes %02x %02x %02x %02x %02x %02x %02x (want .. .. .. 25 65 03 for NT36525B), spi errors %d",
++		    id[0], id[1], id[2], id[3], id[4], id[5], id[6], spi_failed);
++		if (id[3] == 0x25 && id[4] == 0x65 && id[5] == 0x03) {
++			break;
++		}
++		delay_ms(10);
++	}
++
++	/* The root file system mounts later than this thread starts: wait for the firmware file. */
++	while (fw == NULL && tries++ < 600) {
++		fw = read_file(fw_path, &fwsize);
++		if (fw == NULL) {
++			delay_ms(1000);
++		}
++	}
++	if (fw == NULL) {
++		LOG("%s not found, giving up", fw_path);
++		thread_terminate_self();
++	}
++	LOG("firmware %s: %u bytes", fw_path, fwsize);
++	if (!nvt_download(fw, fwsize)) {
++		LOG("firmware download FAILED");
++		kfree_data(fw, fwsize + 16);
++		thread_terminate_self();
++	}
++	kfree_data(fw, fwsize + 16);
++	{
++		uint8_t info[8] = {0};
++		nvt_read(mm->event_buf | 0x78, info, 6);
++		LOG("firmware running: fw_ver 0x%02x info %02x %02x %02x %02x, polling touch", info[0], info[1], info[2],
++		    info[3], info[4]);
++	}
++	touch_poll_loop();
++}
++
++void
++dandelion_touch_init(void)
++{
++	int enabled = 0;
++	thread_t thread;
++
++	(void)PE_parse_boot_argn("dtouch", &enabled, sizeof(enabled));
++	if (!enabled) {
++		return;
++	}
++	(void)PE_parse_boot_argn("dtouch_log", &touch_log, sizeof(touch_log));
++	(void)PE_parse_boot_argn("dtouch_fw", fw_path, sizeof(fw_path));
++	if (kernel_thread_start(touch_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_DANDELION */
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 27bc49d..9a26a7b 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -361,6 +361,7 @@ class SweetHIDTouch : public IOHIDEventService {
+ public:
+ 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void touch(int finger, bool down, int x, int y);
++	void touchLogical(int finger, bool down, int lx, int ly) { touch(finger, down, lx - fOffX, ly - fOffY); }
+ protected:
+ 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Digitizer; }
+ 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Dig_TouchScreen; }
+@@ -458,8 +459,9 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
+ 		return;
+ 	}
+-	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
+-	y = y < 0 ? 0 : (y > 2399 ? 2399 : y);
++	/* sweet_hid_touch_logical() passes logical-display pixels shifted by -fOff*, so allow the margins. */
++	x = x < -fOffX ? -fOffX : (x > 1079 + fOffX ? 1079 + fOffX : x);
++	y = y < -fOffY ? -fOffY : (y > 2399 + fOffY ? 2399 + fOffY : y);
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+@@ -552,6 +554,15 @@ sweet_hid_key(int key, int down)
+ 	}
+ }
+ 
++/* x,y in the presented 1125x2436 display (dandelion's scaled panel; bsd/dev/dandelion_touch.c). */
++extern "C" void
++sweet_hid_touch_logical(int finger, int down, int lx, int ly)
++{
++	if (gSweetTouch) {
++		gSweetTouch->touchLogical(finger, down != 0, lx, ly);
++	}
++}
++
+ extern "C" void
+ sweet_hid_touch(int finger, int down, int x, int y)
+ {

@@ -1,0 +1,29 @@
+diff --git a/dandelion_ddk/port/env/os_sys.c b/dandelion_ddk/port/env/os_sys.c
+index 9c9a017..c51dedb 100644
+--- a/dandelion_ddk/port/env/os_sys.c
++++ b/dandelion_ddk/port/env/os_sys.c
+@@ -76,10 +76,23 @@ void dgpu_log_errors(void)
+ 	}
+ }
+ 
++/*
++ * The budget refills: with one for the whole boot, only the first GPU fault was
++ * ever reported. The races here can only let a few extra lines through.
++ */
+ static int log_allowed(void)
+ {
+ 	static int used;
+-	int n = __atomic_add_fetch(&used, 1, __ATOMIC_RELAXED);
++	static IMG_UINT64 since;
++	IMG_UINT64 now = OSClockns64();
++	int n;
++
++	if (now - since > 5000000000ULL)
++	{
++		since = now;
++		__atomic_store_n(&used, 0, __ATOMIC_RELAXED);
++	}
++	n = __atomic_add_fetch(&used, 1, __ATOMIC_RELAXED);
+ 
+ 	if (n == DGPU_LOG_BUDGET)
+ 	{

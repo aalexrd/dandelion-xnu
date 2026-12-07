@@ -1,0 +1,34 @@
+diff --git a/bsd/dev/dandelion_gpu.c b/bsd/dev/dandelion_gpu.c
+index 8eee1ae..aa14dc4 100644
+--- a/bsd/dev/dandelion_gpu.c
++++ b/bsd/dev/dandelion_gpu.c
+@@ -679,7 +679,7 @@ dgpu_stage2_parse_fw(void)
+ 		    (unsigned long long)info.bvnc, (unsigned long long)hw_pbvnc);
+ 	}
+ 	if (info.fw_page_size == 4096u) {
+-		LOG("NOTE: rgx.fw expects 4 KiB MIPS FW pages (XNU PAGE_SIZE=16 KiB -> Stage 3 must emit 4x 4 KiB MIPS PTEs/page)");
++		LOG("NOTE: rgx.fw expects 4 KiB MIPS FW pages (XNU PAGE_SIZE=4 KiB here)");
+ 	}
+ 
+ 	uint32_t code_bytes = 0, data_bytes = 0;
+diff --git a/dandelion_ddk/port/env/os_handle.c b/dandelion_ddk/port/env/os_handle.c
+index ab51fc0..9353390 100644
+--- a/dandelion_ddk/port/env/os_handle.c
++++ b/dandelion_ddk/port/env/os_handle.c
+@@ -97,10 +97,15 @@ static PVRSRV_ERROR SetHandleData(HANDLE_IMPL_BASE *b, IMG_HANDLE h, void *pvDat
+ {
+ 	void **s = slot(b, h);
+ 
+-	if (s == NULL || pvData == NULL)
++	if (s == NULL)
+ 	{
+ 		return PVRSRV_ERROR_HANDLE_INDEX_OUT_OF_RANGE;
+ 	}
++	/*
++	 * NULL is valid: PVRSRVFreeHandleBase clears each handle this way, as
++	 * idr_replace allows. Refusing it left every connection with handles in
++	 * the deferred cleanup list for good. An empty slot is a free one here.
++	 */
+ 	*s = pvData;
+ 	return PVRSRV_OK;
+ }

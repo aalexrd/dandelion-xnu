@@ -169,6 +169,7 @@ jobs:
                   '0137-dandelion-touch-read14-and-diag.patch',
                   '0138-dandelion-touch-irq0-and-poll.patch',
                   '0139-dandelion-msdc-dma-reads.patch',
+                  '0140-dandelion-msdc-dma-writes.patch',
               ])
           failures = []
           for name in required:

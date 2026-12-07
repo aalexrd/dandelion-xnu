@@ -93,3 +93,4 @@ Cactus (paused): Stage 26: fix actual XNU early page-table allocation for frameb
 - **Touch PASS (user report, image `xnu-ios-0138-touch-wifi3`):** touch works on hardware. Same boot ran `dwifi=3`; its `WMT` log has not been read yet.
 - **CONNSYS Wi-Fi/BT Stage 3 PASS (`dwifi=3`, photo of `0137-show-wmt`):** AP DMA TX + BTIF up, GEN_HCR read answered as expected, `STATE: level 3: WMT answers over BTIF`.
 - **MSDC0 DMA reads written (patch 0139, UNTESTED):** basic-mode DMA via static bounce buffer for multi-sector reads, boot self-test compares 128 KiB PIO vs DMA and prints both times; `msdcdma=0` disables.
+- **MSDC0 DMA writes written (patch 0140, UNTESTED):** CMD25 DMA for multi-sector writes; boot self-test writes a pattern 4352 sectors before the partition end, reads it back by PIO, restores the old contents; `msdcdmaw=0` disables.

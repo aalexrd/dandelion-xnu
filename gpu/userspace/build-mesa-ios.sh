@@ -19,6 +19,13 @@ fetch() {	# dir url ref
 	git -C "$1" checkout -q FETCH_HEAD
 }
 fetch "$W/img-pvr" https://github.com/JimVulkan/img-pvr "$IMG_PVR_SHA"
+# Meson forces the beta extensions on for Darwin, but the fork does not ship their
+# header: take the one matching its vulkan_core.h (VK_HEADER_VERSION 363).
+beta=$W/img-pvr/include/vulkan/vulkan_beta.h
+if [ ! -f "$beta" ]; then
+	curl -fsSL -o "$beta" https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/v1.4.363/include/vulkan/vulkan_beta.h
+	echo "bb43577a445c357c3f0c03572b3dd3ebd9fca39914c0092f7d77e942af05d3fc  $beta" | shasum -a 256 -c -
+fi
 # headers only: Mesa does not use libdrm on Darwin, the shim provides the calls
 fetch "$W/libdrm" https://gitlab.freedesktop.org/mesa/drm.git refs/tags/libdrm-2.4.133
 

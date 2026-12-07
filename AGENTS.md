@@ -110,3 +110,12 @@ Cactus (paused): Stage 26: fix actual XNU early page-table allocation for frameb
 - **Wi-Fi scan PASS (0142, `0144-bt-wifi`):** 41 channels in 2154 ms, 10 networks / 15 frames with SSID, channel, RSSI, security. All on 2.4 GHz channels; 5 GHz reception unverified. No MAC in chip (local one used). Next: join/WPA2.
 - BT root image verified: `libdandelionbt.dylib` present; BlueTool never started, bluetoothd exits status 1 in a loop. Patch 0145 (local, unpushed) logs its user stack at exit.
 - **GPU stage 2 PASS (`dgpu=2`):** rgx.fw (114600 B, MIPS ELF, 5 PT_LOAD, BVNC 22.87.104.18 matches) and rgx.sh (309200 B) loaded. Stage 3 needs 4 KiB MIPS FW page tables (XNU pages are 16 KiB): code 96 KiB, data 16 KiB.
+
+## GPU acceleration plan (user: real acceleration required, UI nearly unusable without it)
+- Driver source: official MiCode `Xiaomi_Kernel_OpenSource` branch `dandelion-q-oss`, `drivers/misc/mediatek/gpu/gpu_rgx/m1.11ED5425693` -- exactly the 1.11.5425693 img-pvr (github.com/JimVulkan/img-pvr, GE8320 22.87.104.18) was tested with. Our current rgx.fw is from 1.13; need the matching 1.11 firmware.
+- Compositor route: QuartzCore falls back to its OpenGL ES renderer without Metal. Mesa Zink over img-pvr + EAGL shim (Yousef13710/IOS-for-Merlinx `userland/src/eagl.c`, `docs/metal.md`, `docs/metal-x6826b-plan.md`) would avoid translating Apple shaders. Untested: Zink on img-pvr, blur quality, Mesa on iOS here.
+
+## Wi-Fi in the UI (patch 0146, UNTESTED on hardware)
+- Port of IOS-for-Merlinx (MIT): `dandelion_wlan.c` = their `redwood_mtkwifi.c` with our DMA/EMI/firmware access (join WPA2/open, keys, data); `redwood_{net,sta,apple80211,wpa}.c`, `RedwoodWLAN.cpp` (IO80211Controller/IONetworkInterface stand-ins). Uses stock wifid/configd.
+- Boot-args: `dwifi=6 dwlan=3` (`dwlan=2 dwscan=1` still does the log-only scan). Optional `backup/firmware/wifi-network` (ssid, newline, passphrase) -> root patch step 7 -> joined at boot without Settings.
+- Open risk: wifid saves passwords in the keychain; if securityd/keybag do not work here, joining from Settings may fail while the file route works.

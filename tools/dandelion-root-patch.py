@@ -87,6 +87,16 @@ def main() -> int:
     os.chmod(dst, 0o755)
     print("bt library:", dst)
 
+    # 7. Optional: a network to join at boot without Settings (patch 0146,
+    # dwlan=3). Two lines, name then passphrase; private, never committed.
+    given = os.path.join(FW_SRC, "wifi-network")
+    if os.path.exists(given):
+        dst = os.path.join(connsys_dir, "wifi-network")
+        shutil.copyfile(given, dst)
+        os.chown(dst, 0, 0)
+        os.chmod(dst, 0o600)
+        print("wifi network:", dst)
+
     return 0
 
 

@@ -1,0 +1,62 @@
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 5f4cc6b..0faee30 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -255,7 +255,7 @@ private:
+ 	static unsigned estimatePercent(unsigned mv);
+ #if defined(ARM64_BOARD_CONFIG_DANDELION)
+ 	unsigned fMode, fTicks, fSamples, fFailures, fFilteredMv;
+-	unsigned fLoggedPercent;
++	unsigned fLoggedPercent, fShownPercent;
+ 	int fCable, fLoggedState;
+ 	bool fChecked;
+ 	void dandelionTick(void);
+@@ -553,13 +553,38 @@ SweetBattery::dandelionSample(bool external)
+ 	bool current = fMode >= 2 && db_fg_current(&fg, &ma);
+ 
+ 	unsigned rest = mv;
++	if (!current) {
++		/*
++		 * No current reading, so correct by what was measured on this phone: the
++		 * terminal voltage is about 120 mV higher with the charger in than out.
++		 * The charging part fades near full, where the charge current tapers.
++		 */
++		if (external) {
++			unsigned lift = mv <= 4250 ? 90u : (mv >= 4350 ? 0u : 90u * (4350 - mv) / 100u);
++			rest = mv - lift;
++		} else {
++			rest = mv + 30;
++		}
++	}
+ 	if (current) {
+ 		int corrected = (int)mv - ma * DB_CELL_MOHM / 1000;
+ 		rest = corrected < 2800 ? 2800u : (unsigned)corrected;
+ 	}
+ 	/* Smooth over about four samples so load steps do not show. */
+ 	fFilteredMv = fFilteredMv ? (fFilteredMv * 3 + rest + 2) / 4 : rest;
+-	unsigned percent = db_percent(fFilteredMv);
++	unsigned estimate = db_percent(fFilteredMv);
++	/*
++	 * What iOS is shown moves one percent a sample at most, and only the way
++	 * the cable says it can: up while plugged in, down while on battery.
++	 */
++	if (fShownPercent == 0) {
++		fShownPercent = estimate;
++	} else if (external && estimate > fShownPercent) {
++		fShownPercent++;
++	} else if (!external && estimate < fShownPercent) {
++		fShownPercent--;
++	}
++	unsigned percent = fShownPercent;
+ 
+ 	bool full, charging;
+ 	if (current) {
+@@ -654,7 +679,7 @@ SweetBattery::start(IOService *provider)
+ 	unsigned mode = 1;
+ 	(void)PE_parse_boot_argn("dbatt", &mode, sizeof(mode));
+ 	fMode = mode;
+-	fTicks = fSamples = fFailures = fFilteredMv = fLoggedPercent = 0;
++	fTicks = fSamples = fFailures = fFilteredMv = fLoggedPercent = fShownPercent = 0;
+ 	fCable = fLoggedState = -1;
+ 	fChecked = false;
+ 	if (fMode) {

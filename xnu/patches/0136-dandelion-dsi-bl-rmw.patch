@@ -1,0 +1,108 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index f5d7f91..5b00f54 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -70,42 +70,27 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ #define DSI_VM_CMD_CON          0x130u
+ #define DSI_VM_CMD_DATA0        0x134u
+ 
+-static void
+-dandelion_dsi_vm_dcs(vm_offset_t dsi, uint8_t dcs_cmd, int has_arg, uint8_t arg)
+-{
+-	uint32_t con = *(volatile uint32_t *)(dsi + DSI_VM_CMD_CON);
+-	uint8_t pkt_id = has_arg ? 0x15u : 0x05u;
+-
+-	con = (con & 0xfcu) | 0x01u; /* VM_CMD_EN=1, LONG_PKT=0 */
+-	con |= ((uint32_t)pkt_id << 8) | ((uint32_t)dcs_cmd << 16) | ((uint32_t)arg << 24);
+-	*(volatile uint32_t *)(dsi + DSI_VM_CMD_CON) = con;
+-	*(volatile uint32_t *)(dsi + DSI_START) = 0;
+-	*(volatile uint32_t *)(dsi + DSI_START) = (1u << 16); /* VM_CMD_START */
+-	for (unsigned i = 0; i < 100000u; i++) {
+-		if (*(volatile uint32_t *)(dsi + DSI_INTSTA) & 0x20u) {
+-			*(volatile uint32_t *)(dsi + DSI_INTSTA) =
+-			    *(volatile uint32_t *)(dsi + DSI_INTSTA) & ~0x20u;
+-			break;
+-		}
+-	}
+-}
+-
+ static void
+ dandelion_dsi_vm_dcs2(vm_offset_t dsi, uint8_t dcs_cmd, uint8_t a0, uint8_t a1)
+ {
+ 	uint32_t con = *(volatile uint32_t *)(dsi + DSI_VM_CMD_CON);
++	uint32_t st = *(volatile uint32_t *)(dsi + DSI_START);
+ 
+ 	con = (con & 0xfcu) | 0x03u; /* VM_CMD_EN=1, LONG_PKT=1 */
++	if ((con & 0x3cu) == 0) {
++		con |= 0x20u; /* TS_VFP_EN */
++	}
+ 	con |= (0x39u << 8) | (3u << 16); /* DCS_LONG_PACKET_ID, len=3 */
+ 	*(volatile uint32_t *)(dsi + DSI_VM_CMD_CON) = con;
+ 	*(volatile uint32_t *)(dsi + DSI_VM_CMD_DATA0) =
+ 	    (uint32_t)dcs_cmd | ((uint32_t)a0 << 8) | ((uint32_t)a1 << 16);
+-	*(volatile uint32_t *)(dsi + DSI_START) = 0;
+-	*(volatile uint32_t *)(dsi + DSI_START) = (1u << 16);
++	/* Read-modify-write VM_CMD_START (bit 16) without clearing DSI_START (bit 0)! */
++	*(volatile uint32_t *)(dsi + DSI_START) = st & ~(1u << 16);
++	*(volatile uint32_t *)(dsi + DSI_START) = st | (1u << 16);
+ 	for (unsigned i = 0; i < 100000u; i++) {
+-		if (*(volatile uint32_t *)(dsi + DSI_INTSTA) & 0x20u) {
+-			*(volatile uint32_t *)(dsi + DSI_INTSTA) =
+-			    *(volatile uint32_t *)(dsi + DSI_INTSTA) & ~0x20u;
++		uint32_t ista = *(volatile uint32_t *)(dsi + DSI_INTSTA);
++		if (ista & 0x20u) {
++			*(volatile uint32_t *)(dsi + DSI_INTSTA) = ista & ~0x20u;
+ 			break;
+ 		}
+ 	}
+@@ -114,8 +99,7 @@ dandelion_dsi_vm_dcs2(vm_offset_t dsi, uint8_t dcs_cmd, uint8_t a0, uint8_t a1)
+ static void
+ dandelion_set_backlight(bool on)
+ {
+-	static vm_offset_t gpio, pwm, dsi;
+-	static uint32_t pwm_saved = 1;
++	static vm_offset_t gpio, dsi;
+ 	static int disabled = -1;
+ 
+ 	if (disabled < 0) {
+@@ -133,15 +117,6 @@ dandelion_set_backlight(bool on)
+ 			*(volatile uint32_t *)(gpio + DANDELION_BL_DIR_SET) = DANDELION_BL_BIT;
+ 		}
+ 	}
+-	if (pwm == 0) {
+-		pwm = ml_io_map(DANDELION_DISP_PWM_PA, 0x1000);
+-		if (pwm != 0) {
+-			uint32_t v = *(volatile uint32_t *)(pwm + DANDELION_DISP_PWM_EN);
+-			if (v != 0) {
+-				pwm_saved = v;
+-			}
+-		}
+-	}
+ 	if (dsi == 0) {
+ 		dsi = ml_io_map(DANDELION_DSI0_PA, 0x1000);
+ 	}
+@@ -149,24 +124,16 @@ dandelion_set_backlight(bool on)
+ 		if (gpio != 0) {
+ 			*(volatile uint32_t *)(gpio + DANDELION_BL_DOUT_SET) = DANDELION_BL_BIT;
+ 		}
+-		if (pwm != 0) {
+-			*(volatile uint32_t *)(pwm + DANDELION_DISP_PWM_EN) = pwm_saved;
+-		}
+ 		if (dsi != 0) {
+-			dandelion_dsi_vm_dcs(dsi, 0x51, 1, 0xb8);
+ 			dandelion_dsi_vm_dcs2(dsi, 0x51, 0x05, 0xc2);
+ 		}
+ 	} else {
+ 		if (dsi != 0) {
+-			dandelion_dsi_vm_dcs(dsi, 0x51, 1, 0x00);
+ 			dandelion_dsi_vm_dcs2(dsi, 0x51, 0x00, 0x00);
+ 		}
+ 		if (gpio != 0) {
+ 			*(volatile uint32_t *)(gpio + DANDELION_BL_DOUT_CLR) = DANDELION_BL_BIT;
+ 		}
+-		if (pwm != 0) {
+-			*(volatile uint32_t *)(pwm + DANDELION_DISP_PWM_EN) = 0;
+-		}
+ 	}
+ 	IOLog("DANDELION BL: %s (dsi=%p)\n", on ? "on" : "off", (void *)dsi);
+ }

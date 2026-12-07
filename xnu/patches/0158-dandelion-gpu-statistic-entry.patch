@@ -1,0 +1,19 @@
+diff --git a/dandelion_ddk/port/env/os_sys.c b/dandelion_ddk/port/env/os_sys.c
+index 6380b46..81c31c0 100644
+--- a/dandelion_ddk/port/env/os_sys.c
++++ b/dandelion_ddk/port/env/os_sys.c
+@@ -104,7 +104,13 @@ PVRSRV_ERROR OSDebugSignalPID(IMG_UINT32 ui32PID) { return PVRSRV_ERROR_NOT_SUPP
+ void *OSCreateStatisticEntry(IMG_CHAR *pszName, void *pvFolder, OS_STATS_PRINT_FUNC *pfnStatsPrint,
+ 		void *pvData)
+ {
+-	return NULL;
++	/*
++	 * No debugfs here, but NULL means failure: CacheOpInit2 then tears the
++	 * whole cache framework down, and the first CacheOpFence faults.
++	 */
++	static char gcNoStatistics;
++
++	return &gcNoStatistics;
+ }
+ void OSRemoveStatisticEntry(void **ppvEntry) {}
+ 

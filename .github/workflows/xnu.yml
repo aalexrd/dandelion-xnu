@@ -155,6 +155,7 @@ jobs:
                   '0123-dandelion-sampler-empty-accelerator.patch',
                   '0124-dandelion-msdc-multiblock-reads.patch',
                   '0125-dandelion-smp-idle-no-setway-flush.patch',
+                  '0126-dandelion-keys-and-panel-scaling.patch',
               ])
           failures = []
           for name in required:

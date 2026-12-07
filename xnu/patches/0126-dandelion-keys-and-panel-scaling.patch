@@ -1,0 +1,359 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 94ed2ae..220827f 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -106,6 +106,7 @@ bsd/dev/random/randomdev.c		standard
+ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/dandelion_msdc.c		standard
++bsd/dev/dandelion_keys.c		standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/dandelion_keys.c b/bsd/dev/dandelion_keys.c
+new file mode 100644
+index 0000000..5008939
+--- /dev/null
++++ b/bsd/dev/dandelion_keys.c
+@@ -0,0 +1,188 @@
++/*
++ * Redmi 10A (MT6765 + MT6357) hardware keys, polled every 20 ms and fed
++ * to the HID button service (iokit/Kernel/arm/hid/SweetHID.cpp,
++ * sweet_hid_key: 0 power, 1 volume up, 2 volume down).
++ *
++ *   power        MT6357 PWRKEY  (TOPSTATUS bit 1, low = pressed)
++ *   volume up    MT6357 HOMEKEY (TOPSTATUS bit 3, low = pressed); the stock
++ *                tree maps the PMIC "home" key to KEY_VOLUMEUP (0x73)
++ *   volume down  keypad kp@10010000 KP_MEM1 bit 1 (low = pressed),
++ *                hw map {0x73, 0x72}; bit 0 is also taken as volume up
++ *
++ * PMIC registers are read through the PMIC wrapper's WACS2 channel, which
++ * LK initialises ("WACS2 ok") and nothing else in this kernel uses. All
++ * access is read-only: the only writes are the WACS2 read command and its
++ * valid-clear. Boot-args: dkeys=0 disables, dkeys_top=<reg> overrides the
++ * TOPSTATUS address, dkeys_log=1 logs every raw change.
++ */
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern void sweet_hid_key(int key, int down);
++void dandelion_keys_init(void);
++
++#define PWRAP_PA                0x1000d000u
++#define PWRAP_WACS2_CMD         0xc20u
++#define PWRAP_WACS2_RDATA       0xc24u
++#define PWRAP_WACS2_VLDCLR      0xc28u
++#define WACS_FSM(x)             (((x) >> 16) & 7u)
++#define WACS_FSM_IDLE           0u
++#define WACS_FSM_WFVLDCLR       6u
++
++#define MT6357_HWCID            0x0008u
++#define MT6357_TOPSTATUS        0x0028u
++#define TOP_PWRKEY              (1u << 1)
++#define TOP_HOMEKEY             (1u << 3)
++
++#define KP_PA                   0x10010000u
++#define KP_MEM1                 0x0004u
++
++static vm_offset_t pwrap, kp;
++static uint32_t top_reg = MT6357_TOPSTATUS;
++static int keys_log;
++static bool keys_started;
++static int keys_chan;
++
++static inline uint32_t
++rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++}
++
++/* One 16-bit PMIC register read through WACS2 (mtk-pmic-wrap pwrap_read16). */
++static bool
++pmic_read(uint32_t adr, uint16_t *out)
++{
++	uint32_t v = 0;
++	int i;
++
++	for (i = 0; i < 10000; i++) {
++		v = rd(pwrap, PWRAP_WACS2_RDATA);
++		if (WACS_FSM(v) == WACS_FSM_IDLE) {
++			break;
++		}
++		if (WACS_FSM(v) == WACS_FSM_WFVLDCLR) {
++			/* A previous read was left pending: clear it. */
++			wr(pwrap, PWRAP_WACS2_VLDCLR, 1);
++		}
++	}
++	if (i == 10000) {
++		return false;
++	}
++	wr(pwrap, PWRAP_WACS2_CMD, (adr >> 1) << 16);
++	for (i = 0; i < 10000; i++) {
++		v = rd(pwrap, PWRAP_WACS2_RDATA);
++		if (WACS_FSM(v) == WACS_FSM_WFVLDCLR) {
++			break;
++		}
++	}
++	if (i == 10000) {
++		return false;
++	}
++	*out = (uint16_t)(v & 0xffffu);
++	wr(pwrap, PWRAP_WACS2_VLDCLR, 1);
++	return true;
++}
++
++static void
++keys_wait(void)
++{
++	uint64_t deadline;
++
++	clock_interval_to_deadline(20, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&keys_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++keys_thread(__unused void *arg, __unused wait_result_t wr_)
++{
++	int state[3] = {0, 0, 0}, last[3] = {0, 0, 0};
++	uint16_t prev_top = 0xffff;
++	uint32_t prev_mem = 0xffffffffu;
++	unsigned errors = 0;
++
++	for (;;) {
++		uint16_t top = 0xffff;
++		bool pok = pmic_read(top_reg, &top);
++		uint32_t mem = rd(kp, KP_MEM1) & 0xffffu;
++		int now[3];
++
++		if (!pok && (errors++ % 250u) == 0) {
++			printf("DANDELION KEYS: PMIC read failed (rdata 0x%x)\n",
++			    rd(pwrap, PWRAP_WACS2_RDATA));
++		}
++		if (keys_log && ((pok && top != prev_top) || mem != prev_mem)) {
++			printf("DANDELION KEYS: top 0x%04x kp_mem1 0x%04x\n", top, mem);
++		}
++		if (pok) {
++			prev_top = top;
++		}
++		prev_mem = mem;
++		now[0] = pok ? !(top & TOP_PWRKEY) : state[0];
++		now[1] = (pok && !(top & TOP_HOMEKEY)) || !(mem & 1u);
++		now[2] = !(mem & 2u);
++		for (int k = 0; k < 3; k++) {
++			/* Two equal samples in a row (20 ms debounce). */
++			if (now[k] == last[k] && now[k] != state[k]) {
++				state[k] = now[k];
++				printf("DANDELION KEYS: %s %s (top 0x%04x kp 0x%04x)\n",
++				    k == 0 ? "power" : k == 1 ? "volume-up" : "volume-down",
++				    state[k] ? "down" : "up", top, mem);
++				sweet_hid_key(k, state[k]);
++			}
++			last[k] = now[k];
++		}
++		keys_wait();
++	}
++}
++
++void
++dandelion_keys_init(void)
++{
++	int enabled = 1;
++	uint16_t hwcid = 0, top = 0;
++	thread_t thread;
++
++	if (keys_started) {
++		return;
++	}
++	keys_started = true;
++	(void)PE_parse_boot_argn("dkeys", &enabled, sizeof(enabled));
++	(void)PE_parse_boot_argn("dkeys_top", &top_reg, sizeof(top_reg));
++	(void)PE_parse_boot_argn("dkeys_log", &keys_log, sizeof(keys_log));
++	if (!enabled) {
++		printf("DANDELION KEYS: disabled (dkeys=0)\n");
++		return;
++	}
++	pwrap = ml_io_map(PWRAP_PA, 0x1000);
++	kp = ml_io_map(KP_PA, 0x1000);
++	if (!pwrap || !kp) {
++		printf("DANDELION KEYS: MMIO mapping failed\n");
++		return;
++	}
++	bool hok = pmic_read(MT6357_HWCID, &hwcid);
++	bool tok = pmic_read(top_reg, &top);
++	printf("DANDELION KEYS: pmic hwcid %s 0x%04x, topstatus[0x%x] %s 0x%04x, kp_mem1 0x%04x\n",
++	    hok ? "ok" : "FAIL", hwcid, top_reg, tok ? "ok" : "FAIL", top,
++	    rd(kp, KP_MEM1) & 0xffffu);
++	if (kernel_thread_start(keys_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_DANDELION */
+diff --git a/bsd/dev/dandelion_msdc.c b/bsd/dev/dandelion_msdc.c
+index 8d02931..9f6af61 100644
+--- a/bsd/dev/dandelion_msdc.c
++++ b/bsd/dev/dandelion_msdc.c
+@@ -41,6 +41,7 @@ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ extern int hz;
+ extern void sweet_sample_start(void);  /* bsd/dev/sweet_sample.c (0054) */
++extern void dandelion_keys_init(void);  /* bsd/dev/dandelion_keys.c (0126) */
+ 
+ extern void fbcon_stage53_progress(const char *);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+@@ -921,6 +922,8 @@ msdc_log_start(void)
+ 	 * dandelion does not run.
+ 	 */
+ 	sweet_sample_start();
++	/* Power / volume keys (bsd/dev/dandelion_keys.c). */
++	dandelion_keys_init();
+ 	if (dm.nsectors < 4 * MSDC_LOG_AREA) {
+ 		return;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 6ab0987..bf3c922 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -104,6 +104,9 @@ public:
+ 	uint32_t      fWidth, fHeight, fRowBytes;
+ 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
+ 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
++	uint32_t      fScaleStep;               /* 16.16 logical px per panel px, 0 = crop */
++	uint32_t      fScaleTop;                /* panel rows above the scaled image */
++	bool          fScaleCleared;
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
+ 	IOMemoryMap  *fMap;
+ 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
+@@ -122,6 +125,8 @@ public:
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
++	void presentScaled(SweetSurface *s, uintptr_t src, int32_t sx, int32_t sy,
++	    int32_t dx, int32_t dy, int32_t w, int32_t h);
+ };
+ 
+ #if defined(ARM64_BOARD_CONFIG_DANDELION)
+@@ -191,6 +196,28 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++	fScaleStep = 0;
++	fScaleTop = 0;
++	fScaleCleared = false;
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	/*
++	 * The 720x1600 panel is much smaller than the presented 1125x2436
++	 * iPhone X display, so cropping the centre (sweet's 1080x2400 path)
++	 * hides most of the UI. Scale it down uniformly instead: 1125 -> 720 is
++	 * 16/25, so the image is 720x1559, centred vertically. sweetfb_scale=0
++	 * goes back to the centred crop.
++	 */
++	uint32_t scaleOn = 1;
++	(void)PE_parse_boot_argn("sweetfb_scale", &scaleOn, sizeof(scaleOn));
++	if (scaleOn && fLogicalW > fWidth) {
++		uint32_t usedH = (uint32_t)(((uint64_t)fLogicalH * fWidth) / fLogicalW);
++		fScaleStep = (uint32_t)(((uint64_t)fLogicalW << 16) / fWidth);
++		fScaleTop = usedH < fHeight ? (fHeight - usedH) / 2 : 0;
++		fOffX = fOffY = 0;
++		IOLog("SWEET FB: scaling %ux%u -> %ux%u at row %u (step 0x%x)\n",
++		    fLogicalW, fLogicalH, fWidth, usedH, fScaleTop, fScaleStep);
++	}
++#endif
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+@@ -387,6 +414,14 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (dx < 0 || dy < 0) {
+ 			dx = dy = 0;
+ 		}
++		if (fScaleStep != 0) {
++			if (src != 0 && bpe == 4 && s->elementWidth == 1 && s->elementHeight == 1 &&
++			    s->memory != NULL) {
++				presentScaled(s, src, sx, sy, dx, dy, w, h);
++			}
++			s->release();
++			continue;
++		}
+ 		/* Logical (presented) display coordinates -> panel coordinates. */
+ 		dx -= fOffX;
+ 		dy -= fOffY;
+@@ -429,6 +464,64 @@ AppleCLCD::present(const uint8_t *rec)
+ 	}
+ }
+ 
++/*
++ * Nearest-neighbour downscale of the logical rectangle (dx,dy,w,h), taken
++ * from (sx,sy) of the surface, onto the panel (fScaleStep, fScaleTop).
++ */
++void
++AppleCLCD::presentScaled(SweetSurface *s, uintptr_t src, int32_t sx, int32_t sy,
++    int32_t dx, int32_t dy, int32_t w, int32_t h)
++{
++	uint64_t len = s->memory->getLength();
++	uint64_t step = fScaleStep;
++
++	if (!fScaleCleared) {
++		fScaleCleared = true;
++		for (uint32_t y = 0; y < fHeight; y++) {
++			bzero((void *)(fPixels + (uint64_t)y * fRowBytes), (size_t)fWidth * 4);
++		}
++	}
++	if (w > (int32_t)s->width - sx) {
++		w = (int32_t)s->width - sx;
++	}
++	if (h > (int32_t)s->height - sy) {
++		h = (int32_t)s->height - sy;
++	}
++	if (w <= 0 || h <= 0) {
++		return;
++	}
++	/* Panel rectangle covered by the logical one. */
++	uint32_t px0 = (uint32_t)(((uint64_t)dx << 16) / step);
++	uint32_t px1 = (uint32_t)(((uint64_t)(dx + w) << 16) / step);
++	uint32_t py0 = (uint32_t)(((uint64_t)dy << 16) / step) + fScaleTop;
++	uint32_t py1 = (uint32_t)(((uint64_t)(dy + h) << 16) / step) + fScaleTop;
++	if (px1 > fWidth) {
++		px1 = fWidth;
++	}
++	if (py1 > fHeight) {
++		py1 = fHeight;
++	}
++	for (uint32_t py = py0; py < py1; py++) {
++		int32_t ly = (int32_t)((((uint64_t)(py - fScaleTop)) * step) >> 16);
++		if (ly < dy || ly >= dy + h) {
++			continue;
++		}
++		uint64_t row = (uint64_t)s->offset + (uint64_t)(sy + ly - dy) * s->bytesPerRow;
++		uint32_t *out = (uint32_t *)(fPixels + (uint64_t)py * fRowBytes);
++		for (uint32_t px = px0; px < px1; px++) {
++			int32_t lx = (int32_t)(((uint64_t)px * step) >> 16);
++			if (lx < dx || lx >= dx + w) {
++				continue;
++			}
++			uint64_t off = row + (uint64_t)(sx + lx - dx) * 4;
++			if (off + 4 > len) {
++				break;
++			}
++			out[px] = *(const uint32_t *)(src + off);
++		}
++	}
++}
++
+ bool
+ IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ {

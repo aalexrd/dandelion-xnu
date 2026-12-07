@@ -36,7 +36,7 @@ new file mode 100644
 index 0000000..5e64de5
 --- /dev/null
 +++ b/bsd/dev/dandelion_touch.c
-@@ -0,0 +1,581 @@
+@@ -0,0 +1,585 @@
 +/*
 + * Redmi 10A (MT6765) touch screen: Novatek NT36525B TDDI on spi@11013000,
 + * panel nt36525b_vdo_hdp_boe_helitai_drv. Ported from the stock driver
@@ -69,6 +69,7 @@ index 0000000..5e64de5
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 +extern void thread_deallocate(thread_t);
++extern kern_return_t thread_terminate(thread_t);
 +extern void sweet_hid_touch_logical(int finger, int down, int lx, int ly);
 +void dandelion_touch_init(void);
 +
@@ -553,7 +554,8 @@ index 0000000..5e64de5
 +	gpio = ml_io_map(GPIO_PA, 0x1000);
 +	if (!spi || !topck || !infra || !gpio) {
 +		LOG("MMIO mapping failed");
-+		thread_terminate_self();
++		thread_terminate(current_thread());
++		return;
 +	}
 +	spi_hw_init();
 +	LOG("SPI3 up: cfg0 0x%08x cfg1 0x%08x cfg2 0x%08x cmd 0x%08x", rd(spi, SPI_CFG0), rd(spi, SPI_CFG1),
@@ -583,13 +585,15 @@ index 0000000..5e64de5
 +	}
 +	if (fw == NULL) {
 +		LOG("%s not found, giving up", fw_path);
-+		thread_terminate_self();
++		thread_terminate(current_thread());
++		return;
 +	}
 +	LOG("firmware %s: %u bytes", fw_path, fwsize);
 +	if (!nvt_download(fw, fwsize)) {
 +		LOG("firmware download FAILED");
 +		kfree_data(fw, fwsize + 16);
-+		thread_terminate_self();
++		thread_terminate(current_thread());
++		return;
 +	}
 +	kfree_data(fw, fwsize + 16);
 +	{

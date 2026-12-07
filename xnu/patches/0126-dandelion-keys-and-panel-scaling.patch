@@ -12,10 +12,10 @@ index 94ed2ae..220827f 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/dandelion_keys.c b/bsd/dev/dandelion_keys.c
 new file mode 100644
-index 0000000..cd53de6
+index 0000000..69a8f44
 --- /dev/null
 +++ b/bsd/dev/dandelion_keys.c
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,191 @@
 +/*
 + * Redmi 10A (MT6765 + MT6357) hardware keys, polled every 20 ms and fed
 + * to the HID button service (iokit/Kernel/arm/hid/SweetHID.cpp,
@@ -159,7 +159,10 @@ index 0000000..cd53de6
 +			/* Two equal samples in a row (20 ms debounce). */
 +			if (now[k] == last[k] && now[k] != state[k]) {
 +				state[k] = now[k];
-+				printf("DANDELION KEYS: %s %s (top 0x%04x kp 0x%04x)\n",
++				uint64_t ns;
++				absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++				printf("DANDELION KEYS: %llu ms %s %s (top 0x%04x kp 0x%04x)\n",
++				    ns / NSEC_PER_MSEC,
 +				    k == 0 ? "power" : k == 1 ? "volume-up" : "volume-down",
 +				    state[k] ? "down" : "up", top, mem);
 +				sweet_hid_key(k, state[k]);

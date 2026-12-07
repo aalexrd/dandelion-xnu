@@ -1,0 +1,372 @@
+/*
+ * Development agent for the bring-up phone: a LaunchDaemon (root) that asks a
+ * server on the developer's PC for a test job over TCP, runs it and streams the
+ * output back. It executes whatever the server sends, so every job must carry
+ * HMAC-SHA256(key, nonce || job) made with the key installed next to it, with a
+ * fresh nonce per connection. Development images only.
+ *
+ *   /usr/local/dandelion/agent       this program
+ *   /usr/local/dandelion/agent-key   shared secret
+ *   /usr/local/dandelion/agent-conf  "host port" lines, tried in turn
+ *
+ * server -> "NONE\n" or "JOB <id>\n" {"ARG <text>\n" | "FILE <name> <size>\n" bytes}
+ *           "END <hex hmac>\n"
+ * The built-in argv[0] "klog" sends the kernel message buffer.
+ */
+#include <CommonCrypto/CommonHMAC.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef HOME_DIR	/* overridden for host testing */
+#define HOME_DIR	"/usr/local/dandelion"
+#define JOB_DIR		"/private/var/tmp/dandelion-job"
+#endif
+#define MAX_JOB		(64u << 20)
+#define MAX_ARGS	32
+#define MAX_FILES	32
+#define POLL_SECONDS	5
+
+static char key[256];
+static size_t key_len;
+
+struct reader {
+	int fd;
+	CCHmacContext mac;
+};
+
+static int read_all(int fd, void *buf, size_t n)
+{
+	char *p = buf;
+
+	while (n) {
+		ssize_t r = read(fd, p, n);
+
+		if (r <= 0) {
+			if (r < 0 && errno == EINTR)
+				continue;
+			return -1;
+		}
+		p += r;
+		n -= (size_t)r;
+	}
+	return 0;
+}
+
+static void write_all(int fd, const void *buf, size_t n)
+{
+	const char *p = buf;
+
+	while (n) {
+		ssize_t r = write(fd, p, n);
+
+		if (r <= 0) {
+			if (r < 0 && errno == EINTR)
+				continue;
+			return;
+		}
+		p += r;
+		n -= (size_t)r;
+	}
+}
+
+static int read_line(int fd, char *line, size_t size)
+{
+	size_t n = 0;
+
+	while (n + 1 < size) {
+		if (read_all(fd, line + n, 1) != 0)
+			return -1;
+		if (line[n] == '\n') {
+			line[n] = 0;
+			return 0;
+		}
+		n++;
+	}
+	return -1;
+}
+
+static void hex(const unsigned char *in, size_t n, char *out)
+{
+	for (size_t i = 0; i < n; i++)
+		sprintf(out + 2 * i, "%02x", in[i]);
+}
+
+static int safe_name(const char *s)
+{
+	return s[0] && s[0] != '.' && strchr(s, '/') == NULL && strlen(s) < 128;
+}
+
+static void clear_job_dir(void)
+{
+	/* jobs are flat directories */
+	char path[512];
+	struct dirent_name { char name[128]; } names[MAX_FILES];
+	FILE *list = fopen(JOB_DIR "/.files", "r");
+	int n = 0;
+
+	if (list) {
+		while (n < MAX_FILES && fgets(names[n].name, sizeof(names[n].name), list)) {
+			names[n].name[strcspn(names[n].name, "\n")] = 0;
+			n++;
+		}
+		fclose(list);
+	}
+	for (int i = 0; i < n; i++) {
+		snprintf(path, sizeof(path), JOB_DIR "/%s", names[i].name);
+		unlink(path);
+	}
+	unlink(JOB_DIR "/.files");
+	mkdir(JOB_DIR, 0700);
+}
+
+static void send_klog(int sock)
+{
+	size_t len = 0;
+	char *buf;
+
+	if (sysctlbyname("kern.msgbuf", NULL, &len, NULL, 0) != 0 ||
+	    (buf = malloc(len)) == NULL) {
+		dprintf(sock, "kern.msgbuf: %s\n", strerror(errno));
+		return;
+	}
+	if (sysctlbyname("kern.msgbuf", buf, &len, NULL, 0) != 0)
+		dprintf(sock, "kern.msgbuf: %s\n", strerror(errno));
+	else
+		for (size_t i = 0; i < len; i++)	/* the ring holds NULs */
+			if (buf[i])
+				write_all(sock, buf + i, 1);
+	free(buf);
+}
+
+/* run argv in the job directory, forwarding its output as it arrives */
+static void run(int sock, char **argv)
+{
+	char *env[] = {
+		"PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1",
+		"PATH=" JOB_DIR ":/usr/bin:/bin:/usr/sbin:/sbin",
+		"HOME=" JOB_DIR, "TMPDIR=" JOB_DIR, "MESA_VK_ABORT_ON_DEVICE_LOSS=0", NULL
+	};
+	posix_spawn_file_actions_t fa;
+	int out[2], status = 0, rc, timeout = 180;
+	time_t start = time(NULL);
+	char buf[4096];
+	pid_t pid;
+
+	if (pipe(out) != 0)
+		return;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_adddup2(&fa, out[1], 1);
+	posix_spawn_file_actions_adddup2(&fa, out[1], 2);
+	posix_spawn_file_actions_addclose(&fa, out[0]);
+	posix_spawn_file_actions_addclose(&fa, sock);
+	if (chdir(JOB_DIR) != 0)
+		return;
+	rc = posix_spawn(&pid, argv[0], &fa, NULL, argv, env);
+	posix_spawn_file_actions_destroy(&fa);
+	close(out[1]);
+	if (rc != 0) {
+		dprintf(sock, "spawn %s: %s\n", argv[0], strerror(rc));
+		close(out[0]);
+		return;
+	}
+	for (;;) {
+		struct pollfd p = { out[0], POLLIN, 0 };
+
+		if (poll(&p, 1, 1000) > 0) {
+			ssize_t n = read(out[0], buf, sizeof(buf));
+
+			if (n <= 0)
+				break;
+			write_all(sock, buf, (size_t)n);
+		}
+		if (time(NULL) - start > timeout) {
+			dprintf(sock, "\n[timeout after %d s, killing]\n", timeout);
+			kill(pid, SIGKILL);
+			break;
+		}
+	}
+	close(out[0]);
+	/* a process stuck in the kernel must not hang the agent */
+	for (int i = 0; i < 50; i++) {
+		if (waitpid(pid, &status, WNOHANG) == pid) {
+			if (WIFSIGNALED(status))
+				dprintf(sock, "\n[killed by signal %d]\n", WTERMSIG(status));
+			else
+				dprintf(sock, "\n[exit %d]\n", WEXITSTATUS(status));
+			return;
+		}
+		usleep(100000);
+	}
+	dprintf(sock, "\n[process %d does not exit]\n", pid);
+}
+
+/* receive one job, verify it, then run it */
+static void serve(int sock, const char *nonce)
+{
+	static char args[MAX_ARGS][512];
+	char *argv[MAX_ARGS + 1], line[600], id[128] = "", want[65], path[512];
+	unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+	struct { char name[128]; char *data; size_t size; } files[MAX_FILES];
+	int nargs = 0, nfiles = 0, verified = 0, diff = 0;
+	size_t total = 0;
+	CCHmacContext mac;
+
+	CCHmacInit(&mac, kCCHmacAlgSHA256, key, key_len);
+	CCHmacUpdate(&mac, nonce, strlen(nonce));
+	if (read_line(sock, line, sizeof(line)) != 0 || strncmp(line, "JOB ", 4) != 0)
+		return;
+	strlcpy(id, line + 4, sizeof(id));
+	for (;;) {
+		size_t len = strlen(line);
+
+		if (strncmp(line, "END ", 4) == 0)
+			break;
+		CCHmacUpdate(&mac, line, len);
+		CCHmacUpdate(&mac, "\n", 1);
+		if (strncmp(line, "ARG ", 4) == 0 && nargs < MAX_ARGS) {
+			strlcpy(args[nargs], line + 4, sizeof(args[0]));
+			argv[nargs] = args[nargs];
+			nargs++;
+		} else if (strncmp(line, "FILE ", 5) == 0 && nfiles < MAX_FILES) {
+			unsigned long size;
+
+			if (sscanf(line + 5, "%127s %lu", files[nfiles].name, &size) != 2 ||
+			    !safe_name(files[nfiles].name) || size > MAX_JOB - total ||
+			    (files[nfiles].data = malloc(size ? size : 1)) == NULL)
+				goto out;
+			files[nfiles].size = size;
+			total += size;
+			nfiles++;
+			if (read_all(sock, files[nfiles - 1].data, size) != 0)
+				goto out;
+			CCHmacUpdate(&mac, files[nfiles - 1].data, size);
+		} else if (strncmp(line, "JOB ", 4) != 0) {
+			goto out;
+		}
+		if (read_line(sock, line, sizeof(line)) != 0)
+			goto out;
+	}
+	CCHmacFinal(&mac, digest);
+	hex(digest, sizeof(digest), want);
+	if (strlen(line + 4) != 64)
+		goto out;
+	for (int i = 0; i < 64; i++)
+		diff |= line[4 + i] ^ want[i];
+	verified = diff == 0;
+	if (!verified || nargs == 0) {
+		dprintf(sock, "[job refused: bad signature or no command]\n");
+		goto out;
+	}
+
+	argv[nargs] = NULL;
+	dprintf(sock, "[running %s]\n", id);
+	printf("DANDELION AGENT: running %s\n", id);
+	if (strcmp(argv[0], "klog") == 0) {
+		send_klog(sock);
+		goto out;
+	}
+	clear_job_dir();
+	FILE *list = fopen(JOB_DIR "/.files", "w");
+	for (int i = 0; i < nfiles; i++) {
+		snprintf(path, sizeof(path), JOB_DIR "/%s", files[i].name);
+		unlink(path);	/* a new inode: old code signatures stay cached */
+		int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0755);
+
+		if (fd < 0) {
+			dprintf(sock, "%s: %s\n", path, strerror(errno));
+			continue;
+		}
+		write_all(fd, files[i].data, files[i].size);
+		close(fd);
+		if (list)
+			fprintf(list, "%s\n", files[i].name);
+	}
+	if (list)
+		fclose(list);
+	run(sock, argv);
+out:
+	for (int i = 0; i < nfiles; i++)
+		free(files[i].data);
+}
+
+static int dial(const char *host, const char *port)
+{
+	struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *res, *a;
+	struct timeval tv = { 30, 0 };
+	int sock = -1;
+
+	if (getaddrinfo(host, port, &hints, &res) != 0)
+		return -1;
+	for (a = res; a; a = a->ai_next) {
+		int on = 1;
+
+		sock = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+		if (sock < 0)
+			continue;
+		setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+		setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+		int cto = 5;
+		setsockopt(sock, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &cto, sizeof(cto));
+		if (connect(sock, a->ai_addr, a->ai_addrlen) == 0)
+			break;
+		close(sock);
+		sock = -1;
+	}
+	freeaddrinfo(res);
+	return sock;
+}
+
+int main(void)
+{
+	struct timeval boot = { 0 };
+	size_t len = sizeof(boot);
+	FILE *f = fopen(HOME_DIR "/agent-key", "r");
+
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	signal(SIGPIPE, SIG_IGN);
+	if (f == NULL || (key_len = fread(key, 1, sizeof(key), f)) < 32) {
+		printf("DANDELION AGENT: no key, exiting\n");
+		return 0;
+	}
+	fclose(f);
+	sysctlbyname("kern.boottime", &boot, &len, NULL, 0);
+	printf("DANDELION AGENT: started\n");
+
+	for (;;) {
+		char host[256], port[16], line[300];
+		unsigned char raw[16];
+		char nonce[33];
+		int sock = -1;
+
+		f = fopen(HOME_DIR "/agent-conf", "r");
+		while (f && sock < 0 && fgets(line, sizeof(line), f))
+			if (sscanf(line, "%255s %15s", host, port) == 2)
+				sock = dial(host, port);
+		if (f)
+			fclose(f);
+		if (sock >= 0) {
+			arc4random_buf(raw, sizeof(raw));
+			hex(raw, sizeof(raw), nonce);
+			dprintf(sock, "DAGENT1 %s %ld\n", nonce, (long)boot.tv_sec);
+			serve(sock, nonce);
+			close(sock);
+		}
+		sleep(POLL_SECONDS);
+	}
+}

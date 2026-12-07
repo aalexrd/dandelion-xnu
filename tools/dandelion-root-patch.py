@@ -98,6 +98,42 @@ def main() -> int:
         os.chmod(dst, 0o600)
         print("wifi network:", dst)
 
+    # 8. Optional, development only: the Wi-Fi test agent (tools/agent). It runs
+    # as root whatever the PC holding agent-key sends, so it is installed only
+    # when that key exists, and removed again when it does not.
+    agent_dir = os.path.join(root, "usr/local/dandelion")
+    launchd = os.path.join(root, "System/Library/xpc/launchd.plist")
+    job_key = "/System/Library/LaunchDaemons/com.dandelion.agent.plist"
+    wanted = os.path.exists(os.path.join(FW_SRC, "agent-key"))
+    with open(launchd, "rb") as f:
+        plist = plistlib.load(f)
+    if wanted:
+        os.makedirs(agent_dir, exist_ok=True)
+        os.chown(agent_dir, 0, 0)
+        os.chmod(agent_dir, 0o755)
+        for src, name, mode in (("dandelion-agent", "agent", 0o755),
+                                ("agent-key", "agent-key", 0o600),
+                                ("agent-conf", "agent-conf", 0o600)):
+            dst = os.path.join(agent_dir, name)
+            shutil.copyfile(os.path.join(FW_SRC, src), dst)
+            os.chown(dst, 0, 0)
+            os.chmod(dst, mode)
+        plist["LaunchDaemons"][job_key] = {
+            "Label": "com.dandelion.agent",
+            "ProgramArguments": ["/usr/local/dandelion/agent"],
+            "RunAtLoad": True,
+            "KeepAlive": True,
+            "UserName": "root",
+            "StandardOutPath": "/dev/console",
+            "StandardErrorPath": "/dev/console",
+        }
+    else:
+        plist["LaunchDaemons"].pop(job_key, None)
+        shutil.rmtree(agent_dir, ignore_errors=True)
+    with open(launchd, "wb") as f:   # keeps the file's owner and mode
+        plistlib.dump(plist, f, fmt=plistlib.FMT_BINARY)
+    print("test agent:", "installed" if wanted else "absent")
+
     return 0
 
 

@@ -1,0 +1,102 @@
+diff --git a/bsd/dev/dandelion_msdc.c b/bsd/dev/dandelion_msdc.c
+index 01969da..1a81b0f 100644
+--- a/bsd/dev/dandelion_msdc.c
++++ b/bsd/dev/dandelion_msdc.c
+@@ -1235,10 +1235,20 @@ msdc_log_start(void)
+ }
+ 
+ /* rd=msdcroot0 side: find the partition and publish the BSD devices. */
++static void
++msdc_boot_time(const char *what)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	printf("DANDELION BOOT: [%llu ms] %s\n", ns / 1000000ULL, what);
++}
++
+ static int
+ dandelion_msdc_init(void)
+ {
+ 	char want[64] = "userdata";
++	msdc_boot_time("eMMC init");
+ 	int error = msdc_map();
+ 
+ 	if (error) {
+@@ -1291,7 +1301,9 @@ dandelion_msdc_init(void)
+ 	dm.ready = true;
+ 	printf("DANDELION MSDC: \"%s\": first sector 0x%llx, %llu MiB, %s\n",
+ 	    want, dm.first, dm.nsectors >> 11, dm.writable ? "READ-WRITE" : "read-only");
++	msdc_boot_time("eMMC ready; starting log, keys, Wi-Fi, touch, GPU");
+ 	msdc_log_start();
++	msdc_boot_time("root device ready");
+ 	return 0;
+ }
+ 
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index c3cfc7e..4eb6753 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -651,6 +651,38 @@ do_reboot:
+ 	return true;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++static void
++dandelion_boot_time(const char *what)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	IOLog("DANDELION BOOT: [%llu ms] %s\n", ns / 1000000ULL, what);
++}
++
++/* the services still busy: the class and name of each, a few at most */
++static void
++dandelion_boot_busy(void)
++{
++	IORegistryIterator *iter = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
++	IORegistryEntry *entry;
++	unsigned said = 0;
++
++	dandelion_boot_time("root search: still busy after 5 s:");
++	while (iter != NULL && said < 16 && (entry = iter->getNextObject()) != NULL) {
++		IOService *busy = OSDynamicCast(IOService, entry);
++
++		if (busy != NULL && busy->getBusyState() != 0) {
++			said++;
++			IOLog("DANDELION BOOT: busy %u: %s (%s)\n", (unsigned)busy->getBusyState(), busy->getName(),
++			    busy->getMetaClass()->getClassName());
++		}
++	}
++	OSSafeReleaseNULL(iter);
++}
++#endif
++
+ kern_return_t
+ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+     dev_t * root, u_int32_t * oflags )
+@@ -683,11 +715,23 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	assert(matching);
+ 	matching->setObject(gIOResourceMatchedKey, gIOBSDKey);
+ 
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	/* Slow-boot diagnosis: how long the wait takes, and who is still busy after 5 s. */
++	dandelion_boot_time("root search: waiting for IOBSD matching");
++	service = IOService::waitForMatchingService(matching, 5ULL * kSecondScale);
++	if (service == NULL) {
++		dandelion_boot_busy();
++		service = IOService::waitForMatchingService(matching, 25ULL * kSecondScale);
++	}
++	dandelion_boot_time(service != NULL ? "root search: IOBSD matched" : "root search: gave up waiting");
++	OSSafeReleaseNULL(service);
++#else
+ 	if ((service = IOService::waitForMatchingService(matching, 30ULL * kSecondScale))) {
+ 		OSSafeReleaseNULL(service);
+ 	} else {
+ 		IOLog("!BSD\n");
+ 	}
++#endif
+ 	matching->release();
+ 	matching = NULL;
+ 

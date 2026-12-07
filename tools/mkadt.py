@@ -96,7 +96,7 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False):
+def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False, wlan=False):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py).
     cactus=True: Redmi 6A (MT6765, 2GB, 720x1440) instead of sweet.
     dandelion=True: Redmi 10A (MT6765, 3GB, 720x1600) instead of sweet."""
@@ -228,6 +228,12 @@ def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False):
         # otherwise crashes trying to set the PMU boot stage (customer builds
         # ignore the -wdt_no_pmu boot-arg).
         node('wdt', [ph(), ('no-pmu', u32(1))]),
+    ] + ([
+        # --wlan: launchd loads wifid only when the tree has a "wlan" (or
+        # "marconi-wifi") node (_LimitLoadToDeviceTree). Only for kernels with
+        # en0 and its IOKit stand-ins (dandelion, patch 0152, dwlan=3).
+        node('wlan', [ph(), ('device_type', cstr('wlan'))]),
+    ] if wlan else []) + [
         # Main display: IOMobileFramebuffer.framework counts /arm-io children
         # with this device_type and reads the canvas size from the node
         # (the presented iPhone X size, see SweetFramebuffer.cpp);
@@ -299,7 +305,8 @@ def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False):
 
 if __name__ == '__main__':
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv,
-                 cactus='--cactus' in sys.argv, dandelion='--dandelion' in sys.argv)
+                 cactus='--cactus' in sys.argv, dandelion='--dandelion' in sys.argv,
+                 wlan='--wlan' in sys.argv)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

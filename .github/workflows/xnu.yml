@@ -171,6 +171,7 @@ jobs:
                   '0139-dandelion-msdc-dma-reads.patch',
                   '0140-dandelion-msdc-dma-writes.patch',
                   '0141-dandelion-gpu-stage1.patch',
+                  '0142-dandelion-wlan-scan.patch',
               ])
           failures = []
           for name in required:

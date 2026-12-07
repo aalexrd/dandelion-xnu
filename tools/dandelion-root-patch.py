@@ -68,6 +68,18 @@ def main() -> int:
         os.chmod(dst, 0o644)
         print("connsys fw:", dst)
 
+    # 5. PowerVR GE8320 firmware and shader store (dgpu=2).
+    gpu_dir = os.path.join(root, "usr/share/firmware/gpu")
+    os.makedirs(gpu_dir, exist_ok=True)
+    os.chown(gpu_dir, 0, 0)
+    os.chmod(gpu_dir, 0o755)
+    for name in ("rgx.fw", "rgx.sh"):
+        dst = os.path.join(gpu_dir, name)
+        shutil.copyfile(os.path.join(FW_SRC, name), dst)
+        os.chown(dst, 0, 0)
+        os.chmod(dst, 0o644)
+        print("gpu fw:", dst)
+
     return 0
 
 

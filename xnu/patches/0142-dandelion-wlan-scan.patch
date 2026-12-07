@@ -1,0 +1,320 @@
+diff --git a/bsd/dev/dandelion_wlan.c b/bsd/dev/dandelion_wlan.c
+index 62ae965..5234ce1 100644
+--- a/bsd/dev/dandelion_wlan.c
++++ b/bsd/dev/dandelion_wlan.c
+@@ -10,6 +10,10 @@
+  *   dwlan=3  + an "en0" BSD interface (IFNET_SUBFAMILY_WIFI, link down, frames dropped and counted): the
+  *            place the data path and the Apple80211 layer attach to.  NOT the data path itself.
+  *
++ * With dwlan=2 or higher, boot-arg dwscan=1 then talks to the running firmware: what it is
++ * (CMD_ID_GET_NIC_CAPABILITY_V2), the basic configuration, and one active scan of every channel; each
++ * network heard is logged.  Ported from [MX] wf_step14 / wf_step15.
++ *
+  * What is NOT here (the plan, REPORT.md section "Wi-Fi"): the running firmware's command/event channel
+  * (TX ring 15 with a 64-byte WIFI_CMD header, events on RX ring 1 behind a 16-byte RXD), NIC capability,
+  * scan (CMD_ID_SCAN_REQ_V2), join (BSS_INFO / STA_REC / CH_PRIVILEGE, auth/assoc frames, WPA2 4-way with
+@@ -54,6 +58,7 @@
+ #include "dandelion_wmt.h"
+ 
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++extern void IOSleep(unsigned milliseconds);
+ 
+ #define LOG(fmt, ...) printf("DANDELION WMT: wlan: " fmt "\n", ##__VA_ARGS__)
+ 
+@@ -552,6 +557,285 @@ wf_firmware(void)
+ 	return status == 0 && (sync & SW_READY_BITS) == SW_READY_BITS;
+ }
+ 
++/* ---- the running firmware: commands, events, scan ([MX] wf_cmd, wf_pump, wf_step14, wf_step15) ------------ */
++
++#define CMD_ID_BASIC_CONFIG             0x02
++#define CMD_ID_SCAN_REQ_V2              0x03
++#define CMD_ID_BSS_ACTIVATE_CTRL        0x11
++#define CMD_ID_GET_NIC_CAPABILITY_V2    0x8a
++#define EVENT_ID_SCAN_DONE              0x0d
++#define EVENT_ID_NIC_CAPABILITY_V2      0xec
++#define WIFI_EVENT_SIZE                 12u     /* struct WIFI_EVENT, behind the 16-byte RX descriptor */
++#define RX_PKT_TYPE_RX_DATA             2u
++#define WF_BSS_MOST                     48u
++
++struct wf_bss {
++	uint8_t bssid[6];
++	uint8_t ssid[32];
++	uint8_t ssid_length;
++	uint8_t channel;
++	bool    privacy, rsn;
++	int     rssi;
++};
++
++static struct wf_bss wf_heard[WF_BSS_MOST];
++static unsigned wf_heard_count, wf_frames, wf_other_events;
++static uint8_t wf_frame_buf[WF_SLOT_SIZE];
++/* locally administered placeholder until the firmware reports one */
++static uint8_t wf_address[ETHER_ADDR_LEN] = { 0x02, 0x00, 0x00, 0x65, 0x76, 0x01 };
++
++/* asicFillCmdTxdInfo: 32-byte TXD, command header up to 64, body; TX ring 15.  Returns the sequence number. */
++static uint8_t
++wf_cmd(uint8_t cid, bool set, const uint8_t *body, uint32_t body_length)
++{
++	static uint8_t frame[WF_SLOT_SIZE];
++	const uint32_t length = 64u + body_length;
++
++	if (length > sizeof(frame)) {
++		wf_tx_ok = false;
++		return 0;
++	}
++	bzero(frame, 64);
++	frame[0] = (uint8_t)(length & 0xffu);
++	frame[1] = (uint8_t)((length >> 8) & 0xffu);
++	frame[3] = 0x80;
++	frame[5] = 0xa0;
++	frame[7] = 2;
++	frame[32] = (uint8_t)((length - 32u) & 0xffu);
++	frame[33] = (uint8_t)(((length - 32u) >> 8) & 0xffu);
++	frame[36] = cid;
++	frame[37] = 0xa0;
++	frame[38] = set ? 1 : 0;
++	frame[39] = ++wf_seq;
++	frame[42] = 3;                          /* S2D_INDEX_CMD_H2N_H2C */
++	if (body_length != 0) {
++		memcpy(frame + 64, body, body_length);
++	}
++	wf_tx_ok = wf_tx(WF_TX_CMD, frame, length);
++	return wf_seq;
++}
++
++/* a beacon or probe response (802.11 header at frame[0]) */
++static void
++wf_rx_beacon(const uint8_t *frame, uint32_t length, int rssi, unsigned channel)
++{
++	struct wf_bss *bss = NULL;
++
++	if (length < 36u) {
++		return;
++	}
++	for (unsigned i = 0; i < wf_heard_count; i++) {
++		if (memcmp(wf_heard[i].bssid, frame + 16, 6) == 0) {
++			bss = &wf_heard[i];
++		}
++	}
++	if (bss == NULL) {
++		if (wf_heard_count >= WF_BSS_MOST) {
++			return;
++		}
++		bss = &wf_heard[wf_heard_count++];
++		bzero(bss, sizeof(*bss));
++		memcpy(bss->bssid, frame + 16, 6);
++		bss->rssi = rssi;
++	}
++	if (rssi > bss->rssi) {
++		bss->rssi = rssi;
++	}
++	bss->privacy = (frame[34] & 0x10) != 0;
++	for (uint32_t at = 36u; at + 2u <= length && at + 2u + frame[at + 1u] <= length; at += 2u + frame[at + 1u]) {
++		const uint8_t id = frame[at], n = frame[at + 1u];
++
++		if (id == 0 && n > 0 && n <= 32u) {
++			memcpy(bss->ssid, frame + at + 2u, n);
++			bss->ssid_length = n;
++		} else if (id == 3 && n == 1) {
++			channel = frame[at + 2u];
++		} else if (id == 48) {
++			bss->rsn = true;
++		}
++	}
++	bss->channel = (uint8_t)channel;
++}
++
++/*
++ * A received frame (nic_rxd_v1_fill_rfb): 16-byte RX descriptor, the groups it announces (4: 16 bytes,
++ * 1: 16, 2: 8, 3: 24, the RX vector), 2 bytes of padding if flagged, then 802.11.  Only beacons and probe
++ * responses are of interest while scanning.
++ */
++static void
++wf_rx_frame(const uint8_t *f, uint32_t got)
++{
++	uint32_t count, type, groups, at = 16u, rx_vector = 0;
++	int rssi = -100;
++
++	wf_frames++;
++	if (got < 16u) {
++		return;
++	}
++	count = (uint32_t)(f[0] | f[1] << 8);
++	type = (uint32_t)(f[2] | f[3] << 8);
++	if (count > got || (((type >> 13) & 7u) != RX_PKT_TYPE_RX_DATA && (type & 0xe00fu) != 0xe001u) ||
++	    (f[6] & 0x80)) {                    /* header translated: not a management frame */
++		return;
++	}
++	groups = (type >> 9) & 0xfu;
++	at += (groups & 8u) ? 16u : 0;
++	at += (groups & 1u) ? 16u : 0;
++	at += (groups & 2u) ? 8u : 0;
++	if (groups & 4u) {
++		rx_vector = at;
++		at += 24u;
++	}
++	at += (f[6] & 0x40) ? 2u : 0;
++	if (count < at + 24u) {
++		return;
++	}
++	if (rx_vector != 0) {
++		rssi = (int)(f[rx_vector + 12u] / 2u) - 110;
++	}
++	if ((f[at] & 0xfc) == 0x80 || (f[at] & 0xfc) == 0x50) {
++		wf_rx_beacon(f + at, count - at, rssi, f[5] > 241 ? (unsigned)f[5] - 241u : (unsigned)f[5]);
++	}
++}
++
++/*
++ * Drain both RX rings, waiting up to wait_ms for event `eid` (and sequence `seq` unless 0) on RX 1.  Its body
++ * is copied to `body` and its length returned; -1 on timeout.
++ */
++static int
++wf_wait(uint8_t eid, uint8_t seq, uint8_t *body, uint32_t room, unsigned wait_ms)
++{
++	const uint32_t began = dandelion_wmt_ms();
++	int got, found = -1;
++
++	do {
++		for (unsigned i = 0; i < WF_SLOTS && (got = wf_rx(WF_RX_DATA, wf_frame_buf, sizeof(wf_frame_buf), 0)) >= 0; i++) {
++			wf_rx_frame(wf_frame_buf, (uint32_t)got);
++		}
++		for (unsigned i = 0; i < WF_SLOTS && found < 0 &&
++		    (got = wf_rx(WF_RX_EVENT, wf_frame_buf, sizeof(wf_frame_buf), 0)) >= 0; i++) {
++			const uint8_t *e = wf_frame_buf + INIT_RXD_SIZE;
++			const uint32_t type = (uint32_t)(wf_frame_buf[2] | wf_frame_buf[3] << 8);
++
++			if ((uint32_t)got >= 16u && (type & 0xe00fu) != 0xe000u) {
++				wf_rx_frame(wf_frame_buf, (uint32_t)got);       /* frames come on RX 1 too */
++			} else if ((uint32_t)got >= INIT_RXD_SIZE + WIFI_EVENT_SIZE && e[4] == eid && (seq == 0 || e[5] == seq)) {
++				uint32_t n = (uint32_t)got - INIT_RXD_SIZE - WIFI_EVENT_SIZE;
++
++				n = n < room ? n : room;
++				memcpy(body, e + WIFI_EVENT_SIZE, n);
++				found = (int)n;
++			} else if ((uint32_t)got >= INIT_RXD_SIZE + WIFI_EVENT_SIZE && wf_other_events++ < 8u) {
++				LOG("other event %#x (sequence %u, %d bytes)", e[4], e[5], got);
++			}
++		}
++		if (found >= 0) {
++			break;
++		}
++		IOSleep(1);
++	} while (dandelion_wmt_ms() - began < wait_ms);
++	return found;
++}
++
++static bool
++wf_capability(void)
++{
++	static uint8_t answer[1024];
++	uint8_t basic[12], seq;
++	uint32_t elements, at = 4u;
++	int got;
++
++	wf_wr(WPDMA_GLO_CFG, wf_rd(WPDMA_GLO_CFG) & ~GLO_BYPASS_DMASHDL_TX3);   /* firmware download is over */
++	seq = wf_cmd(CMD_ID_GET_NIC_CAPABILITY_V2, false, NULL, 0);
++	got = wf_tx_ok ? wf_wait(EVENT_ID_NIC_CAPABILITY_V2, seq, answer, sizeof(answer), 1000) : -1;
++	if (got < 4) {
++		LOG("NIC_CAPABILITY_V2 %s (TX15 cidx/didx %u/%u, RX1 %u/%u, %u frames)",
++		    wf_tx_ok ? "NOT ANSWERED" : "NOT TAKEN BY THE DMA", wf_rd(WPDMA_TX_RING + 0xf8u),
++		    wf_rd(WPDMA_TX_RING + 0xfcu), wf_rd(WPDMA_RX_RING + 0x18u), wf_rd(WPDMA_RX_RING + 0x1cu), wf_frames);
++		return false;
++	}
++	elements = (uint32_t)(answer[0] | answer[1] << 8);
++	LOG("firmware answers: %u capability elements, %d bytes", elements, got);
++	for (uint32_t i = 0; i < elements && at + 8u <= (uint32_t)got; i++) {
++		uint32_t tag, length;
++		const uint8_t *b = answer + at + 8u;
++
++		memcpy(&tag, answer + at, 4);
++		memcpy(&length, answer + at + 4u, 4);
++		if (length > (uint32_t)got - at - 8u) {
++			break;
++		}
++		if (tag == 0x6 && length >= 24u) {              /* TAG_CAP_SW_VERSION */
++			LOG("firmware %u.%u build %u %.4s %.14s", b[1], b[0], b[2] | b[3] << 8, (const char *)b + 4,
++			    (const char *)b + 8);
++		} else if (tag == 0x7 && length >= 6u) {        /* TAG_CAP_MAC_ADDR */
++			if ((b[0] | b[1] | b[2] | b[3] | b[4] | b[5]) != 0 && !(b[0] & 1)) {
++				memcpy(wf_address, b, 6);
++				LOG("MAC address from the firmware (%02x:%02x:%02x:..)", b[0], b[1], b[2]);
++			} else {
++				LOG("no MAC address in the chip: using a local one");
++			}
++		} else if (tag == 0x8 && length >= 4u) {        /* TAG_CAP_PHY_CAP */
++			LOG("PHY: HT %u VHT %u 5 GHz %u", b[0], b[1], b[2]);
++		}
++		at += 8u + length;
++	}
++	bzero(basic, sizeof(basic));
++	(void)wf_cmd(CMD_ID_BASIC_CONFIG, true, basic, sizeof(basic));
++	return wf_tx_ok;
++}
++
++static void
++wf_bss_active(bool on)
++{
++	uint8_t activate[12];
++
++	bzero(activate, sizeof(activate));      /* BSS 0, NETWORK_TYPE_AIS, own address slot 0 */
++	activate[1] = on ? 1 : 0;
++	memcpy(activate + 4, wf_address, 6);
++	activate[10] = 1;                       /* the WTBL entry of its broadcasts */
++	(void)wf_cmd(CMD_ID_BSS_ACTIVATE_CTRL, true, activate, sizeof(activate));
++}
++
++/* one active scan of every channel (CMD_SCAN_REQ_V2, 1188 bytes), then the list of what was heard */
++static void
++wf_scan(void)
++{
++	static uint8_t scan[1188], done[64];
++	const uint32_t began = dandelion_wmt_ms();
++	int got;
++
++	wf_heard_count = 0;
++	wf_bss_active(true);
++	if (!wf_tx_ok) {
++		LOG("scan: BSS activation not taken");
++		return;
++	}
++	bzero(scan, sizeof(scan));
++	scan[0] = 1;                            /* sequence */
++	scan[2] = 1;                            /* active */
++	scan[3] = 1;                            /* SCAN_REQ_SSID_WILDCARD */
++	scan[6] = 0x02;                         /* ENUM_SCN_DBDC_SCAN_DIS */
++	scan[7] = 1;                            /* version 1 */
++	(void)wf_cmd(CMD_ID_SCAN_REQ_V2, true, scan, sizeof(scan));
++	got = wf_tx_ok ? wf_wait(EVENT_ID_SCAN_DONE, 0, done, sizeof(done), 10000) : -1;
++	wf_bss_active(false);
++	LOG("scan %s in %u ms (%u channels): %u networks heard, %u frames",
++	    got >= 0 ? "done" : "NOT DONE", dandelion_wmt_ms() - began, got >= 5 ? done[4] : 0, wf_heard_count, wf_frames);
++	for (unsigned i = 0; i < wf_heard_count; i++) {
++		const struct wf_bss *b = &wf_heard[i];
++		char name[33];
++		unsigned n;
++
++		for (n = 0; n < b->ssid_length && n < 32u; n++) {
++			name[n] = (b->ssid[n] >= 0x20 && b->ssid[n] < 0x7f) ? (char)b->ssid[n] : '?';
++		}
++		name[n] = 0;
++		LOG("net %u: \"%s\" channel %u %d dBm %s", i + 1u, name, b->channel, b->rssi,
++		    b->rsn ? "WPA2/3" : b->privacy ? "WEP/WPA" : "open");
++	}
++}
++
+ /* ---- en0 skeleton (the ifnet half of ios-topaz 0900 redwood_net.c, without the data path) ------------------ */
+ 
+ static ifnet_t wf_ifp;
+@@ -648,6 +932,10 @@ dandelion_wlan_start(void)
+ 		LOG("stopped at the firmware");
+ 		return;
+ 	}
++	uint32_t scan = 0;
++	if (PE_parse_boot_argn("dwscan", &scan, sizeof(scan)) && scan != 0 && wf_capability()) {
++		wf_scan();
++	}
+ 	if (lvl < 3u) {
+ 		return;
+ 	}

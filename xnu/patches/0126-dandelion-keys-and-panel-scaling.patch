@@ -12,7 +12,7 @@ index 94ed2ae..220827f 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/dandelion_keys.c b/bsd/dev/dandelion_keys.c
 new file mode 100644
-index 0000000..5008939
+index 0000000..cd53de6
 --- /dev/null
 +++ b/bsd/dev/dandelion_keys.c
 @@ -0,0 +1,188 @@
@@ -57,7 +57,7 @@ index 0000000..5008939
 +#define WACS_FSM_WFVLDCLR       6u
 +
 +#define MT6357_HWCID            0x0008u
-+#define MT6357_TOPSTATUS        0x0028u
++#define MT6357_TOPSTATUS        0x0024u  /* linux include/linux/mfd/mt6357/registers.h */
 +#define TOP_PWRKEY              (1u << 1)
 +#define TOP_HOMEKEY             (1u << 3)
 +

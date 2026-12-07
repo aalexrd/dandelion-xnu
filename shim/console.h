@@ -9,6 +9,8 @@
 #define GREEN	0xff00ff00U
 
 extern volatile uint32_t *con_fb;
+/* nonzero: leave the screen as the bootloader left it (QUIET=1 builds) */
+extern int con_quiet;
 
 void con_clear(uint32_t bg);
 void con_skip(void);

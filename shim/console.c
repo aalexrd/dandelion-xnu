@@ -18,6 +18,8 @@ static int row;
 
 static void scroll_up(void)
 {
+	if (con_quiet)
+		return;
 #if defined(BOARD_CACTUS)
 	/* With MMU off on Cortex-A53, scrolling a 4.6 MB uncached framebuffer
 	 * takes ~0.5 s per line without pinging the watchdog. Wrap instead. */
@@ -41,8 +43,15 @@ static void scroll_up(void)
 #endif
 }
 
+int con_quiet;
+
 void con_clear(uint32_t bg)
 {
+	if (con_quiet) {
+		con_bg = bg;
+		row = 0;
+		return;
+	}
 	for (int y = 0; y < FB_H; y++) {
 		volatile uint32_t *line = con_fb + y * (FB_STRIDE / 4);
 		for (int x = 0; x < FB_W; x++)
@@ -54,6 +63,8 @@ void con_clear(uint32_t bg)
 
 static void put_char(int col, char ch, uint32_t fg)
 {
+	if (con_quiet)
+		return;
 	if (ch < 0x20 || ch > 0x7e)
 		ch = '?';
 	const unsigned char *g = font8x16[ch - 0x20];

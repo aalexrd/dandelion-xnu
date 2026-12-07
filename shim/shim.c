@@ -207,6 +207,7 @@ void exc_handler(uint64_t slot, uint64_t *regs)
 	dbg_mark("fault addr", far, spsr, regs[30]);
 	mark("exception");
 
+	con_quiet = 0;	/* a fault is always shown */
 	con_clear(BLUE);
 	switch (slot & 3) {
 	case 0: con_str("PANIC", "SYNC"); break;
@@ -517,6 +518,9 @@ void shim_main(uint64_t dtb)
 		__asm__ volatile("wfe");
 #endif
 
+#if defined(SHIM_QUIET) && SHIM_QUIET
+	con_quiet = 1;
+#endif
 	con_clear(RED);
 	print_cpu(dtb);
 
@@ -543,6 +547,11 @@ void shim_main(uint64_t dtb)
 	stage15_mark(S15_ERROR, (uintptr_t)why, dtb, 0);
 	stage15_end(1);
 #endif
+#endif
+#if defined(SHIM_QUIET) && SHIM_QUIET
+	/* the loader returned, so it failed: show that */
+	con_quiet = 0;
+	con_clear(RED);
 #endif
 	con_str("LOADER", why);
 	con_skip();

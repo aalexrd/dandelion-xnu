@@ -1,0 +1,205 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 727d402..e026aab 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -436,6 +436,11 @@ static int cactus_init_readstr(user_addr_t src, char *dst, size_t limit, size_t
+ }
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++/* bsd/kern/sweet_amfi.c */
++extern const char *dandelion_exec_insert(const char *name, size_t len, vfs_context_t ctx);
++#endif
++
+ /*
+  * exec_add_user_string
+  *
+@@ -5863,6 +5868,26 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_envc++;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	if (imgp->ip_ndp != NULL) {
++		const char *insert = dandelion_exec_insert(imgp->ip_ndp->ni_cnd.cn_nameptr,
++		    (size_t)imgp->ip_ndp->ni_cnd.cn_namelen, imgp->ip_vfs_context);
++
++		if (insert != NULL) {
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(insert), UIO_SYSSPACE, TRUE);
++			if (error) {
++				goto bad;
++			}
++			if (imgp->ip_argspace < new_ptr_size) {
++				error = E2BIG;
++				goto bad;
++			}
++			imgp->ip_argspace -= new_ptr_size;
++			imgp->ip_envc++;
++		}
++	}
++#endif
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index fde499c..88d7e2c 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1485,6 +1485,16 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	}
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	/* Bluetooth bring-up: their own logs are not visible, so say how they end. */
++	if (strcmp(p->p_comm, "bluetoothd") == 0 || strcmp(p->p_comm, "BlueTool") == 0) {
++		printf("DANDELION BT: %s[%d] exits: status %d signal %d, reason namespace %u code 0x%llx\n",
++		    p->p_comm, proc_getpid(p), (rv >> 8) & 0xff, rv & 0x7f,
++		    exit_reason != NULL ? exit_reason->osr_namespace : 0,
++		    exit_reason != NULL ? (unsigned long long)exit_reason->osr_code : 0ULL);
++	}
++#endif
++
+ 	/*
+ 	 * If a thread in this task has already
+ 	 * called exit(), then halt any others
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index cb67b4d..dacd0f1 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -27,6 +27,8 @@
+ #include <kern/startup.h>
+ #include <libkern/amfi/amfi.h>
+ #include <mach/kern_return.h>
++#include <pexpert/pexpert.h>
++#include <sys/errno.h>
+ #include <sys/codesign.h>
+ #include <sys/mount.h>
+ #include <sys/priv.h>
+@@ -305,7 +307,73 @@ sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 	}
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++/*
++ * Bluetooth (boot-arg dbt=1): iOS's BlueTool loads firmware for a Broadcom chip
++ * this phone does not have. Our library, inserted into it, answers bluetoothd in
++ * its place (tools/ios/dandelionbt.c). launchd will not pass DYLD_ variables
++ * from a job, so exec adds the variable, and dyld is told by the "AMFI" policy
++ * that this one process may honour it. Nothing else changes.
++ */
++#define DANDELION_BT_LIB        "/usr/lib/libdandelionbt.dylib"
++
++static bool
++dandelion_bt_on(void)
++{
++	uint32_t on = 0;
++
++	return PE_parse_boot_argn("dbt", &on, sizeof(on)) && on != 0;
++}
++
++/* The environment string exec should add for this program, or NULL. */
++const char *dandelion_exec_insert(const char *name, size_t len, vfs_context_t ctx);
++
++const char *
++dandelion_exec_insert(const char *name, size_t len, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++
++	if (len != 8 || strncmp(name, "BlueTool", 8) != 0 || !dandelion_bt_on()) {
++		return NULL;
++	}
++	/* dyld kills a process whose inserted library is missing. */
++	if (vnode_lookup(DANDELION_BT_LIB, 0, &vp, ctx) != 0) {
++		printf("DANDELION BT: %s not on the root, BlueTool left alone\n", DANDELION_BT_LIB);
++		return NULL;
++	}
++	vnode_put(vp);
++	printf("DANDELION BT: starting BlueTool with %s\n", DANDELION_BT_LIB);
++	return "DYLD_INSERT_LIBRARIES=" DANDELION_BT_LIB;
++}
++
++/* dyld's "check dyld policy" request (libamfi amfi_check_dyld_policy_self). */
++static int
++dandelion_amfi_syscall(__unused struct proc *p, int call, user_addr_t arg)
++{
++	struct {
++		uint64_t input_flags;
++		user_addr_t output_flags;
++	} args;
++	uint64_t flags = 0xff;          /* @paths, DYLD_ variables, insertion, interposing */
++	char name[32] = "";
++	int error;
++
++	proc_selfname(name, sizeof(name));
++	if (call != 0x5a || strcmp(name, "BlueTool") != 0 || !dandelion_bt_on()) {
++		return ENOPOLICY;       /* what user space got before there was a handler */
++	}
++	error = copyin(arg, &args, sizeof(args));
++	if (error == 0) {
++		error = copyout(&flags, args.output_flags, sizeof(flags));
++	}
++	return error;
++}
++#endif /* ARM64_BOARD_CONFIG_DANDELION */
++
+ static const struct mac_policy_ops sweet_amfi_mac_ops = {
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	.mpo_policy_syscall = dandelion_amfi_syscall,
++#endif
+ 	.mpo_vnode_check_signature = sweet_amfi_vnode_check_signature,
+ };
+ 
+@@ -360,7 +428,11 @@ static struct mac_policy_conf sweet_sandbox_mac_conf = {
+ static mac_policy_handle_t sweet_sandbox_mac_handle;
+ 
+ static struct mac_policy_conf sweet_amfi_mac_conf = {
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	.mpc_name = "AMFI",             /* the name dyld's __mac_syscall asks for */
++#else
+ 	.mpc_name = "SWEET AMFI",
++#endif
+ 	.mpc_fullname = "SWEET built-in Mobile File Integrity",
+ 	.mpc_ops = &sweet_amfi_mac_ops,
+ };
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 5b00f54..cae65ac 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -40,6 +40,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
++#include <libkern/c++/OSData.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
+@@ -337,6 +338,29 @@ AppleCLCD::start(IOService *provider)
+ 		}
+ 	}
+ 	OSSafeReleaseNULL(accel);
++
++	/*
++	 * bluetoothd (boot-arg dbt=1) quits with "No bluetooth on this device" unless a
++	 * service named "bluetooth" gives it an address (FindLocalMacAddress). The
++	 * address is the one mkadt.py puts in /chosen mac-address-bluetooth0.
++	 */
++	uint32_t btOn = 0;
++	if (PE_parse_boot_argn("dbt", &btOn, sizeof(btOn)) && btOn != 0) {
++		static const uint8_t mac[6] = { 0x02, 0xd4, 0xe1, 0xa5, 0x00, 0x02 };
++		IOService *bt = OSTypeAlloc(IOService);
++		OSData *address = OSData::withBytes(mac, sizeof(mac));
++
++		if (bt != NULL && address != NULL && bt->init()) {
++			bt->setName("bluetooth");
++			bt->setProperty("local-mac-address", address);
++			if (bt->attach(this)) {
++				bt->registerService();
++				IOLog("DANDELION BT: \"bluetooth\" service published with an address\n");
++			}
++		}
++		OSSafeReleaseNULL(address);
++		OSSafeReleaseNULL(bt);
++	}
+ #endif
+ 	return true;
+ }

@@ -80,6 +80,13 @@ def main() -> int:
         os.chmod(dst, 0o644)
         print("gpu fw:", dst)
 
+    # 6. Library the kernel inserts into BlueTool with dbt=1 (patch 0143).
+    dst = os.path.join(root, "usr/lib/libdandelionbt.dylib")
+    shutil.copyfile(os.path.join(FW_SRC, "libdandelionbt.dylib"), dst)
+    os.chown(dst, 0, 0)
+    os.chmod(dst, 0o755)
+    print("bt library:", dst)
+
     return 0
 
 

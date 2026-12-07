@@ -20,6 +20,7 @@ on:
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
+      - "tools/ios/**"
 
 concurrency:
   group: xnu-${{ github.ref }}
@@ -109,6 +110,14 @@ jobs:
           xcodebuild -version
           xcrun --find iig
 
+      - name: Dandelion iOS library
+        run: |
+          mkdir -p out
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -dynamiclib -fblocks -O2 -Wall -Werror \
+            -install_name /usr/lib/libdandelionbt.dylib -o out/libdandelionbt.dylib tools/ios/dandelionbt.c
+          codesign -f -s - out/libdandelionbt.dylib
+          codesign -dvv out/libdandelionbt.dylib
+
       - name: Build
         working-directory: dxb
         env:
@@ -172,6 +181,7 @@ jobs:
                   '0140-dandelion-msdc-dma-writes.patch',
                   '0141-dandelion-gpu-stage1.patch',
                   '0142-dandelion-wlan-scan.patch',
+                  '0143-dandelion-bluetool-insert.patch',
               ])
           failures = []
           for name in required:

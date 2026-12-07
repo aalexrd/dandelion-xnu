@@ -96,7 +96,7 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False, wlan=False):
+def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False, wlan=False, xr=False, scale=None):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py).
     cactus=True: Redmi 6A (MT6765, 2GB, 720x1440) instead of sweet.
     dandelion=True: Redmi 10A (MT6765, 3GB, 720x1600) instead of sweet."""
@@ -147,7 +147,7 @@ def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False, w
         # from /chosen, the pixel size from IOMobileFramebuffer. Scale 0 makes
         # SpringBoard's FBSDisplayMode "infxinf@0x" invalid. 1080x2400 @3x =
         # 360x800 points (like iPhone X class devices).
-        ('display-scale', u32(2 if mtk else 3)),
+        ('display-scale', u32(scale if scale else (2 if (mtk or xr) else 3))),
         # XNU derives IOPlatformUUID (gethostuuid) from these on arm; without
         # them CFPreferences cannot use kCFPreferencesCurrentHost (no ByHost
         # files), so e.g. DataMigration never records LastSystemVersion and
@@ -242,8 +242,8 @@ def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False, w
             ph(),
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(1125)),
-            ('canvas-height', u32(2436)),
+            ('canvas-width', u32(828 if xr else 1125)),
+            ('canvas-height', u32(1792 if xr else 2436)),
         ])])
 
     fbcon = node('sweet-fbcon', [
@@ -290,6 +290,18 @@ def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False, w
     # stay blank (ios-sunstone tools/mkadt.py).
     if dandelion and product_props:
         product_props = [(k, cstr('sRGB') if k == 'artwork-display-gamut' else v) for k, v in product_props]
+    # --xr: describe the screen as an iPhone XR (828x1792 @2x) over the iPhone X
+    # userland (the XR's own iOS is arm64e). Only the screen and name keys of the
+    # real N841AP tree are taken; needs a kernel with boot-arg dxr=1.
+    if xr and product_props:
+        xr_props = dict(d22ap_product(os.path.join(os.path.dirname(D22AP_ADT), 'n841ap.adt')) or [])
+        if not xr_props:
+            raise SystemExit('--xr needs research/ipsw-x/n841ap.adt')
+        take = ('artwork-device-subtype', 'artwork-scale-factor', 'compatible-device-fallback',
+                'display-corner-radius', 'large-format-phone', 'product-description', 'product-name')
+        drop = ('oled-display', 'supports-burnin-mitigation')
+        product_props = [(k, v) for k, v in product_props if k not in take and k not in drop]
+        product_props += [(k, xr_props[k]) for k in take if k in xr_props]
     product = [node('product', [ph()] + product_props)] if product_props else []
 
     # Identity of the iPhone X whose userland runs here: compatible[0] is
@@ -299,7 +311,7 @@ def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False, w
     return node('device-tree', [
         ph(),
         ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,sweet') + soc + cstr('AppleARM')),
-        ('model', cstr('iPhone10,3')),
+        ('model', cstr('iPhone11,8' if xr else 'iPhone10,3')),
         ('target-type', cstr('D22')),
         ('target-sub-type', cstr('D22AP')),
         ('manufacturer', cstr('Apple Inc.')),
@@ -311,7 +323,8 @@ def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False, w
 if __name__ == '__main__':
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv,
                  cactus='--cactus' in sys.argv, dandelion='--dandelion' in sys.argv,
-                 wlan='--wlan' in sys.argv)
+                 wlan='--wlan' in sys.argv, xr='--xr' in sys.argv,
+                 scale=next((int(a[8:]) for a in sys.argv if a.startswith('--scale=')), None))
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

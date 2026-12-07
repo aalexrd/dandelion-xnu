@@ -7,5 +7,8 @@ int fdt_check(uintptr_t fdt, uint32_t *total_out);
 /* Read a u32/u64 (cell-size agnostic) property of /chosen. Returns 0 if absent. */
 int fdt_chosen_u64(uintptr_t fdt, const char *prop, uint64_t *out);
 
+/* A /chosen property's raw value (not copied). Returns 0 if absent. */
+int fdt_chosen_prop(uintptr_t fdt, const char *prop, const char **val, uint32_t *len);
+
 /* Print /chosen, /memory and /reserved-memory entries to the framebuffer. */
 void fdt_dump(uintptr_t fdt);

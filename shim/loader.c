@@ -127,6 +127,52 @@ extern void xnu_enter_el1(uintptr_t entry_pa, uintptr_t boot_args_pa)
 typedef void (*xnu_entry_t)(uint64_t boot_args_pa);
 #endif
 
+/* LK's panel name; written into the ADT's /chosen/firmware-version below. */
+static char g_lcm[96];
+
+/* Put "LCM <name>" into the padded /chosen/firmware-version value of the ADT
+ * copy, so XNU prints it ("iBoot version: ..."). The ADT property layout is
+ * a 32-byte name, a u32 length, then the value. */
+static void adt_put_lcm(uintptr_t adt, uint64_t size)
+{
+	static const char key[] = "firmware-version";
+	if (!g_lcm[0])
+		return;
+	for (uint64_t o = 0; o + 36 < size; o += 4) {
+		const char *n = (const char *)(adt + o);
+		uint32_t i = 0;
+		while (i < sizeof(key) && n[i] == key[i])
+			i++;
+		if (i != sizeof(key))
+			continue;
+		uint32_t len = rd32(adt + o + 32) & 0x7fffffffu;
+		if (len < 24 || o + 36 + len > size)
+			return;
+		char *v = (char *)(adt + o + 36);
+		/* XNU prints only ~13 characters of it: show the part after
+		 * "_vdo_hdp_" (the panel vendor, which picks the touch firmware),
+		 * then the whole name. */
+		const char *pre = "LCM ";
+		uint32_t w = 0, k = 0;
+		while (*pre && w < len - 1)
+			v[w++] = *pre++;
+		for (uint32_t j = 0; g_lcm[j]; j++) {
+			if (g_lcm[j] == 'h' && g_lcm[j + 1] == 'd' && g_lcm[j + 2] == 'p' && g_lcm[j + 3] == '_') {
+				k = j + 4;
+				break;
+			}
+		}
+		for (uint32_t j = k; g_lcm[j] && w < len - 1; j++)
+			v[w++] = g_lcm[j];
+		if (w < len - 1)
+			v[w++] = ' ';
+		for (uint32_t j = 0; g_lcm[j] && w < len - 1; j++)
+			v[w++] = g_lcm[j];
+		v[w] = 0;
+		return;
+	}
+}
+
 const char *loader_boot(uintptr_t dtb)
 {
 	uint32_t fdt_size;
@@ -283,6 +329,45 @@ const char *loader_boot(uintptr_t dtb)
 	con_hex2("SEGS", "n=", p->nsegs, "ver=", p->version);
 	con_hex2("ADT", "off=", (uint32_t)p->adt_off, "sz=", (uint32_t)p->adt_size);
 	con_str("CMD", p->cmdline);
+	{
+		/*
+		 * The panel LK detected (and so the touch IC). /chosen's
+		 * atag,videolfb-lcmname is only the template value, so search the
+		 * whole FDT LK passes (bootargs etc.) for a "*_vdo_hdp*" name.
+		 */
+		static const char pat[] = "_vdo_hdp";
+		const char *b = (const char *)dtb;
+		uint32_t n = 0;
+		for (uint32_t o = 0; o + sizeof(pat) < fdt_size && !n; o++) {
+			uint32_t i = 0;
+			while (i < sizeof(pat) - 1 && b[o + i] == pat[i])
+				i++;
+			if (i != sizeof(pat) - 1)
+				continue;
+			uint32_t st = o;
+			while (st > 0 && o - st < 40) {
+				char c = b[st - 1];
+				if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+					break;
+				st--;
+			}
+			while (st + n < fdt_size && n < sizeof(g_lcm) - 1) {
+				char c = b[st + n];
+				if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+					break;
+				g_lcm[n] = c;
+				n++;
+			}
+			g_lcm[n] = 0;
+		}
+		con_str("LCM", n ? g_lcm : "no *_vdo_hdp* in FDT");
+		if (!n) {
+			const char *nf = "none-in-fdt";
+			for (n = 0; nf[n]; n++)
+				g_lcm[n] = nf[n];
+			g_lcm[n] = 0;
+		}
+	}
 
 	/* mkadt.py emits Apple's ADT node layout: two LE counts followed by
 	 * 32-byte property name and LE property length.  The root begins with
@@ -409,6 +494,7 @@ const char *loader_boot(uintptr_t dtb)
 	}
 	dbg_stage("loader adt");
 	copy_bytes(adt_pa, rd_start + p->adt_off, p->adt_size);
+	adt_put_lcm(adt_pa, p->adt_size);
 
 	zero_bytes(ba_pa, PAGE_16K);
 	volatile struct boot_args *ba = (volatile struct boot_args *)ba_pa;

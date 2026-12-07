@@ -132,7 +132,9 @@ def build(seed=None, qemu=False, highmem=False, cactus=False, dandelion=False):
         ('dram-size', u64(mem_size)),
         ('random-seed', seed),
         ('debug-enabled', u32(1)),
-        ('firmware-version', cstr(fw_ver)),
+        # Padded to 96 bytes: the dandelion shim writes LK's panel name
+        # ("LCM <name>") into this value, which XNU prints as iBoot version.
+        ('firmware-version', cstr(fw_ver).ljust(96, b'\0') if dandelion else cstr(fw_ver)),
         ('system-firmware-version', cstr(fw_ver)),
         # iBoot's SHA-384 of the boot manifest; /sbin/mount -P 1 exits unless
         # it exists (bind mounts /private/preboot/<hex>/usr/standalone/firmware,

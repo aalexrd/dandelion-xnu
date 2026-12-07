@@ -12,10 +12,10 @@ index 94ed2ae..220827f 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/dandelion_keys.c b/bsd/dev/dandelion_keys.c
 new file mode 100644
-index 0000000..69a8f44
+index 0000000..72509e0
 --- /dev/null
 +++ b/bsd/dev/dandelion_keys.c
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,220 @@
 +/*
 + * Redmi 10A (MT6765 + MT6357) hardware keys, polled every 20 ms and fed
 + * to the HID button service (iokit/Kernel/arm/hid/SweetHID.cpp,
@@ -63,6 +63,7 @@ index 0000000..69a8f44
 +
 +#define KP_PA                   0x10010000u
 +#define KP_MEM1                 0x0004u
++#define PWR_LONG_MS             400u   /* power press held this long is a long press */
 +
 +static vm_offset_t pwrap, kp;
 +static uint32_t top_reg = MT6357_TOPSTATUS;
@@ -134,6 +135,8 @@ index 0000000..69a8f44
 +	uint16_t prev_top = 0xffff;
 +	uint32_t prev_mem = 0xffffffffu;
 +	unsigned errors = 0;
++	uint64_t pwr_down_at = 0;
++	bool pwr_sent = false;
 +
 +	for (;;) {
 +		uint16_t top = 0xffff;
@@ -165,9 +168,35 @@ index 0000000..69a8f44
 +				    ns / NSEC_PER_MSEC,
 +				    k == 0 ? "power" : k == 1 ? "volume-up" : "volume-down",
 +				    state[k] ? "down" : "up", top, mem);
-+				sweet_hid_key(k, state[k]);
++				if (k != 0) {
++					sweet_hid_key(k, state[k]);
++				} else if (state[k]) {
++					/* Power: hold the press back (see below). */
++					pwr_down_at = mach_absolute_time();
++					pwr_sent = false;
++				} else {
++					/*
++					 * Short click: send press and release together, so a
++					 * busy backboardd cannot see a late release as a long
++					 * press (Siri). A long press was already sent.
++					 */
++					if (!pwr_sent) {
++						sweet_hid_key(0, 1);
++					}
++					sweet_hid_key(0, 0);
++					pwr_sent = false;
++				}
 +			}
 +			last[k] = now[k];
++		}
++		if (state[0] && !pwr_sent) {
++			uint64_t held;
++			absolutetime_to_nanoseconds(mach_absolute_time() - pwr_down_at, &held);
++			if (held >= PWR_LONG_MS * NSEC_PER_MSEC) {
++				/* A real long press (Siri, power off): send it now. */
++				sweet_hid_key(0, 1);
++				pwr_sent = true;
++			}
 +		}
 +		keys_wait();
 +	}

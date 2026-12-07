@@ -120,6 +120,60 @@ int fdt_chosen_u64(uintptr_t fdt, const char *prop, uint64_t *out)
 	return 0;
 }
 
+/* Return a /chosen property's value and length, or 0 if absent. */
+int fdt_chosen_prop(uintptr_t fdt, const char *prop, const char **val_out, uint32_t *len_out)
+{
+	uint32_t total;
+
+	if (!fdt_check(fdt, &total))
+		return 0;
+
+	uintptr_t p = fdt + be32(fdt + 8);
+	uintptr_t strings = fdt + be32(fdt + 12);
+	uintptr_t end = fdt + total;
+	int depth = 0, in_chosen = 0;
+
+	while (p + 4 <= end) {
+		uint32_t tok = be32(p);
+		p += 4;
+		switch (tok) {
+		case FDT_BEGIN_NODE: {
+			const char *name = (const char *)p;
+			depth++;
+			in_chosen = depth == 2 && streq(name, "chosen");
+			p = align4(skip_str(p, end));
+			break;
+		}
+		case FDT_END_NODE:
+			if (in_chosen)
+				return 0;
+			if (depth)
+				depth--;
+			break;
+		case FDT_PROP: {
+			if (p + 8 > end)
+				return 0;
+			uint32_t len = be32(p), nameoff = be32(p + 4);
+			uintptr_t val = p + 8;
+			if (val + len > end || strings + nameoff >= end)
+				return 0;
+			if (in_chosen && streq((const char *)(strings + nameoff), prop)) {
+				*val_out = (const char *)val;
+				*len_out = len;
+				return 1;
+			}
+			p = align4(val + len);
+			break;
+		}
+		case FDT_NOP:
+			break;
+		default:
+			return 0;
+		}
+	}
+	return 0;
+}
+
 static void dump_string(const char *s, uint32_t len)
 {
 	char tmp[33];

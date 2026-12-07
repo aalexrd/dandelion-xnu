@@ -87,17 +87,18 @@ This fork (`aalexrd/dandelion-xnu`) now targets **dandelion**; the cactus guidan
 | Touch, power/volume keys, backlight off/on | PASS | `dtouch=1` |
 | Brightness slider | PASS | 0144 (auto-brightness: no light sensor driver) |
 | CONNSYS Wi-Fi/BT bring-up, Wi-Fi scan | PASS | `dwifi=6 dwlan=2 dwscan=1` |
-| Wi-Fi in Settings (join, data) | toggle greyed on 0151; fix 0152 UNTESTED | `dwifi=6 dwlan=3` |
-| Bluetooth userland | FAILS: bluetoothd exits status 1 in a loop, BlueTool never starts; 0145 logs its stack (not yet read) | `dbt=1` |
+| Wi-Fi in Settings (scan, join, data), Safari | PASS (hotspot, password without digits) | 0152 + `dandelion-wlan.adt`, `dwifi=6 dwlan=3` |
+| Bluetooth in Settings | lists nearby devices; pairing untested | `dbt=1` (0152 kernel) |
+| Keyboard `123` key | FAILS: iOS resets the keyboard instead of switching; touch input verified clean | |
 | GPU power-on, BVNC, 1.13 firmware parse | PASS | `dgpu=1`, `dgpu=2` |
 | GPU DDK 1.11 services (firmware boot, self-test, user client) | compiled, UNTESTED; needs userdata reflash for the firmware | 0150-0151, `dgpu=3..6` |
 | GPU on screen (display buffers, Mesa/Zink, EAGL layer) | NOT written | |
 
 **Next, in order:**
-1. Test 0152 Wi-Fi (`xnu-ios-0152-bt-wifi`), read `apple80211` / `net:` / `wifi` logs. Fallback join without Settings: `backup/firmware/wifi-network`.
-2. Read bluetoothd's exit stack (`msdclogfind=BT`), then fix. Merlinx's HCI quirks (their `docs/merlinx-bringup-notes.md` section 4: opcodes 0x0c5b, 0x200b, 0x200c) are the likely follow-up.
+1. Keyboard `123` / shifted first layout. Daily image: `xnu-ios-0154-srgb-daily`.
+2. Slow start: read `DANDELION BOOT:` lines (`msdclogfind=BOOT`).
 3. GPU: userdata reflash, `dgpu=3`, then 4, 5, 6; then Mesa and the OpenGL ES layer.
-4. Later: PosterBoard wallpaper crash, interrupt touch, battery, audio, USB, faster eMMC bus mode, cellular.
+4. Later: Bluetooth pairing, PosterBoard wallpaper crash, interrupt touch, battery, audio, USB, faster eMMC bus mode, cellular.
 
 **How to test:** build images from a CI kernel with `tools/mkpayload.py` + `shim/build.sh`; base cmdline `debug=0x14e serial=3 -v keepsyms=1 rd=msdcroot0 msdcroot=userdata msdcwrite=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1 wdt=-1`, plus `cpus=8 sweetfb_noconsole=1 dtouch=1`. Test stages are boot-args, so a new test often needs no new kernel. Log viewer: `msdclog=0 msdclogshow=180 msdclogfind=WORD` (a word, never only digits). Read logs BEFORE reflashing userdata. Root image: `tools/dandelion-update-root.sh [--flash]`.
 
@@ -161,3 +162,7 @@ Cactus (paused): Stage 26: fix actual XNU early page-table allocation for frameb
 - **0152-sample boot (user):** Wi-Fi page opens and lists networks; Bluetooth lists nearby devices (earlier freeze not reproduced, cause unknown). Keyboard `123` key does nothing, other keys work. Hypothesis: one empty touch read = finger up, so the plane switches twice. **0154** (untested) debounces the release (40 ms) and logs `dropout ignored`.
 - **Wi-Fi JOIN + DATA work (user, 2026-12-07, wlannode ADT):** joined an iPhone hotspot from Settings (password without digits); shown as a hotspot; Safari loads and shows favourite icons. Bluetooth lists nearby devices.
 - Safari pages render blank: ADT `/product artwork-display-gamut` was `P3`; mkadt now emits `sRGB` for dandelion (fix from ios-sunstone). In `0154-srgb-touchlog`, untested. If still blank: MobileGestalt may cache the old value; then read CRASH / WebContent logs.
+- Keyboard detail (photos, Safari address bar, old image): first shown shifted right about one key (p, l, delete, go cut off). Tapping `123` realigns it but the plane does not switch (the Q position still types q). So the touch arrives; iOS fails to change keyplane. Retest on `0154-srgb-touchlog` (a P3 -> sRGB link is possible, unproven).
+- `0154-srgb-touchlog` (user): Spanish keyboard behaves the same (so not the English layout): opens shifted, `123` realigns, no number plane; Shift then `123` also drops the shift, i.e. the tap resets the keyboard to its default plane. Reading touch log.
+- **Safari renders pages: PASS** (sRGB gamut ADT fix, `0154-srgb-touchlog`).
+- Touch log of the `123` taps: clean single down/up at logical (65,2267), no moves or dropouts; Shift at (98,2146). The 0154 debounce was not the fix; the fault is in iOS.

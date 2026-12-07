@@ -163,6 +163,7 @@ jobs:
                   '0131-dandelion-lcd-backlight.patch',
                   '0132-dandelion-828x1792-bilinear.patch',
                   '0133-dandelion-nt36672a-and-backlight.patch',
+                  '0134-dandelion-touch-spi-timeout-and-dsi-bl.patch',
               ])
           failures = []
           for name in required:

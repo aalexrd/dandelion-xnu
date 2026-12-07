@@ -1,0 +1,196 @@
+diff --git a/bsd/dev/dandelion_touch.c b/bsd/dev/dandelion_touch.c
+index 633a48d..f3d011c 100644
+--- a/bsd/dev/dandelion_touch.c
++++ b/bsd/dev/dandelion_touch.c
+@@ -160,12 +160,18 @@ spi_xfer(const uint8_t *tx, uint8_t *rx, unsigned len)
+ 	}
+ 	(void)rd(spi, SPI_STATUS0);
+ 	wr(spi, SPI_CMD, rd(spi, SPI_CMD) | CMD_ACT);
+-	for (i = 0; i < 2000000u; i++) {
++	for (i = 0; i < 200000u; i++) {
+ 		if (rd(spi, SPI_STATUS0) & 1u) {
+ 			break;
+ 		}
+ 	}
+-	if (i == 2000000u) {
++	if (i == 200000u) {
++		static int tlog;
++		if (tlog < 5) {
++			tlog++;
++			LOG("spi timeout len=%u st0=0x%x st1=0x%x cmd=0x%x cfg1=0x%x",
++			    len, rd(spi, SPI_STATUS0), rd(spi, 0x20u), rd(spi, SPI_CMD), rd(spi, SPI_CFG1));
++		}
+ 		return false;
+ 	}
+ 	for (i = 0; i < len; i += 4) {
+@@ -253,22 +259,28 @@ nvt_read(uint32_t addr, uint8_t *out, unsigned n)
+ 	}
+ }
+ 
+-static void
++static bool
+ nvt_write_block(uint32_t addr, const uint8_t *data, uint32_t n)
+ {
++	int err0 = spi_failed;
++
+ 	while (n) {
+ 		uint8_t b[SPI_FIFO];
+-		unsigned chunk = MIN(n, SPI_FIFO - 1u);
++		unsigned chunk = MIN(n, 15u);
+ 
+ 		chunk = MIN(chunk, 128u - (addr & 0x7fu));
+ 		nvt_set_page(addr);
+ 		b[0] = (uint8_t)(addr & 0x7f);
+ 		memcpy(b + 1, data, chunk);
+ 		nvt_write(b, chunk + 1u);
++		if (spi_failed != err0) {
++			return false;
++		}
+ 		data += chunk;
+ 		addr += chunk;
+ 		n -= chunk;
+ 	}
++	return true;
+ }
+ 
+ static void
+@@ -441,16 +453,26 @@ nvt_download(const uint8_t *fw, uint32_t fwsize)
+ 		return false;
+ 	}
+ 	for (int attempt = 0; attempt < 3; attempt++) {
++		bool w_ok = true;
+ 		if (!mm->hw_crc) {
+ 			nvt_eng_reset();
+ 		}
+ 		nvt_bootloader_reset();
++		LOG("attempt %d: writing %u partitions...", attempt, partitions);
+ 		for (unsigned i = 0; i < partitions; i++) {
+ 			if (bm[i].size) {
+ 				/* the stock driver writes size + 1 bytes */
+-				nvt_write_block(bm[i].sram_addr, fw + bm[i].bin_addr, bm[i].size + 1);
++				if (!nvt_write_block(bm[i].sram_addr, fw + bm[i].bin_addr, bm[i].size + 1)) {
++					LOG("attempt %d: write failed at part %u", attempt, i);
++					w_ok = false;
++					break;
++				}
+ 			}
+ 		}
++		if (!w_ok) {
++			continue;
++		}
++		LOG("attempt %d: write done, spi_failed=%d", attempt, spi_failed);
+ 		if (mm->hw_crc) {
+ 			uint8_t en = 0;
+ 
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 7c3f5fd..0fdb54b 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -55,6 +55,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ #define DANDELION_GPIO_PA       0x10005000u
+ #define DANDELION_DISP_PWM_PA   0x1100e000u
++#define DANDELION_DSI0_PA       0x14014000u
+ /* lcd_bl_out (GPIO154): pinmux 0x9a00, bank 4 bit 26, mode reg 0x430 bits [11:8] */
+ #define DANDELION_BL_DIR_SET    0x044u
+ #define DANDELION_BL_DOUT_SET   0x144u
+@@ -64,10 +65,56 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ #define DANDELION_BL_MODE_MASK  (0xfu << 8)
+ #define DANDELION_DISP_PWM_EN   0x000u
+ 
++#define DSI_START               0x000u
++#define DSI_INTSTA              0x00cu
++#define DSI_VM_CMD_CON          0x130u
++#define DSI_VM_CMD_DATA0        0x134u
++
++static void
++dandelion_dsi_vm_dcs(vm_offset_t dsi, uint8_t dcs_cmd, int has_arg, uint8_t arg)
++{
++	uint32_t con = *(volatile uint32_t *)(dsi + DSI_VM_CMD_CON);
++	uint8_t pkt_id = has_arg ? 0x15u : 0x05u;
++
++	con = (con & 0xfcu) | 0x01u; /* VM_CMD_EN=1, LONG_PKT=0 */
++	con |= ((uint32_t)pkt_id << 8) | ((uint32_t)dcs_cmd << 16) | ((uint32_t)arg << 24);
++	*(volatile uint32_t *)(dsi + DSI_VM_CMD_CON) = con;
++	*(volatile uint32_t *)(dsi + DSI_START) = 0;
++	*(volatile uint32_t *)(dsi + DSI_START) = (1u << 16); /* VM_CMD_START */
++	for (unsigned i = 0; i < 100000u; i++) {
++		if (*(volatile uint32_t *)(dsi + DSI_INTSTA) & 0x20u) {
++			*(volatile uint32_t *)(dsi + DSI_INTSTA) =
++			    *(volatile uint32_t *)(dsi + DSI_INTSTA) & ~0x20u;
++			break;
++		}
++	}
++}
++
++static void
++dandelion_dsi_vm_dcs2(vm_offset_t dsi, uint8_t dcs_cmd, uint8_t a0, uint8_t a1)
++{
++	uint32_t con = *(volatile uint32_t *)(dsi + DSI_VM_CMD_CON);
++
++	con = (con & 0xfcu) | 0x03u; /* VM_CMD_EN=1, LONG_PKT=1 */
++	con |= (0x39u << 8) | (3u << 16); /* DCS_LONG_PACKET_ID, len=3 */
++	*(volatile uint32_t *)(dsi + DSI_VM_CMD_CON) = con;
++	*(volatile uint32_t *)(dsi + DSI_VM_CMD_DATA0) =
++	    (uint32_t)dcs_cmd | ((uint32_t)a0 << 8) | ((uint32_t)a1 << 16);
++	*(volatile uint32_t *)(dsi + DSI_START) = 0;
++	*(volatile uint32_t *)(dsi + DSI_START) = (1u << 16);
++	for (unsigned i = 0; i < 100000u; i++) {
++		if (*(volatile uint32_t *)(dsi + DSI_INTSTA) & 0x20u) {
++			*(volatile uint32_t *)(dsi + DSI_INTSTA) =
++			    *(volatile uint32_t *)(dsi + DSI_INTSTA) & ~0x20u;
++			break;
++		}
++	}
++}
++
+ static void
+ dandelion_set_backlight(bool on)
+ {
+-	static vm_offset_t gpio, pwm;
++	static vm_offset_t gpio, pwm, dsi;
+ 	static uint32_t pwm_saved = 1;
+ 	static int disabled = -1;
+ 
+@@ -95,14 +142,35 @@ dandelion_set_backlight(bool on)
+ 			}
+ 		}
+ 	}
+-	if (gpio != 0) {
+-		*(volatile uint32_t *)(gpio + (on ? DANDELION_BL_DOUT_SET : DANDELION_BL_DOUT_CLR)) =
+-		    DANDELION_BL_BIT;
++	if (dsi == 0) {
++		dsi = ml_io_map(DANDELION_DSI0_PA, 0x1000);
+ 	}
+-	if (pwm != 0) {
+-		*(volatile uint32_t *)(pwm + DANDELION_DISP_PWM_EN) = on ? pwm_saved : 0;
++	if (on) {
++		if (gpio != 0) {
++			*(volatile uint32_t *)(gpio + DANDELION_BL_DOUT_SET) = DANDELION_BL_BIT;
++		}
++		if (pwm != 0) {
++			*(volatile uint32_t *)(pwm + DANDELION_DISP_PWM_EN) = pwm_saved;
++		}
++		if (dsi != 0) {
++			dandelion_dsi_vm_dcs(dsi, 0x29, 0, 0);
++			dandelion_dsi_vm_dcs(dsi, 0x51, 1, 0xb8);
++			dandelion_dsi_vm_dcs2(dsi, 0x51, 0x05, 0xc2);
++		}
++	} else {
++		if (dsi != 0) {
++			dandelion_dsi_vm_dcs(dsi, 0x51, 1, 0x00);
++			dandelion_dsi_vm_dcs2(dsi, 0x51, 0x00, 0x00);
++			dandelion_dsi_vm_dcs(dsi, 0x28, 0, 0);
++		}
++		if (gpio != 0) {
++			*(volatile uint32_t *)(gpio + DANDELION_BL_DOUT_CLR) = DANDELION_BL_BIT;
++		}
++		if (pwm != 0) {
++			*(volatile uint32_t *)(pwm + DANDELION_DISP_PWM_EN) = 0;
++		}
+ 	}
+-	IOLog("DANDELION BL: %s\n", on ? "on" : "off");
++	IOLog("DANDELION BL: %s (dsi=%p)\n", on ? "on" : "off", (void *)dsi);
+ }
+ #endif
+ 

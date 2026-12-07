@@ -1,0 +1,71 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index bf3c922..7485239 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -51,6 +51,44 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #include <kern/clock.h>
+ #include <sys/proc.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++#define DANDELION_GPIO_PA       0x10005000u
++/* lcd_bl_out (GPIO154): pinmux 0x9a00, bank 4 bit 26, mode reg 0x430 bits [11:8] */
++#define DANDELION_BL_DIR_SET    0x044u
++#define DANDELION_BL_DOUT_SET   0x144u
++#define DANDELION_BL_DOUT_CLR   0x148u
++#define DANDELION_BL_MODE_CLR   0x438u
++#define DANDELION_BL_BIT        (1u << 26)
++#define DANDELION_BL_MODE_MASK  (0xfu << 8)
++
++static void
++dandelion_set_backlight(bool on)
++{
++	static vm_offset_t gpio;
++	static int disabled = -1;
++
++	if (disabled < 0) {
++		int v = 1;
++		(void)PE_parse_boot_argn("dandelion_bl", &v, sizeof(v));
++		disabled = (v == 0) ? 1 : 0;
++	}
++	if (disabled) {
++		return;
++	}
++	if (gpio == 0) {
++		gpio = ml_io_map(DANDELION_GPIO_PA, 0x1000);
++		if (gpio == 0) {
++			return;
++		}
++		*(volatile uint32_t *)(gpio + DANDELION_BL_MODE_CLR) = DANDELION_BL_MODE_MASK;
++		*(volatile uint32_t *)(gpio + DANDELION_BL_DIR_SET) = DANDELION_BL_BIT;
++	}
++	*(volatile uint32_t *)(gpio + (on ? DANDELION_BL_DOUT_SET : DANDELION_BL_DOUT_CLR)) =
++	    DANDELION_BL_BIT;
++}
++#endif
++
+ enum {
+ 	kSweetFBGetLayerDefaultSurface  = 3,
+ 	kSweetFBSwapBegin               = 4,
+@@ -656,13 +694,20 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	case kSweetFBRequestPowerChange:
+ 		if (args->scalarInputCount >= 1) {
+ 			bool off = args->scalarInput[0] == 0;
++			bool changed;
+ 			IOLockLock(fFB->fLock);
+-			if (off != fFB->fPowerOff) {
++			changed = (off != fFB->fPowerOff);
++			if (changed) {
+ 				fFB->fPowerOff = off;
+ 				fFB->fFadeStep = 0;
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
+ 			}
+ 			IOLockUnlock(fFB->fLock);
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++			if (changed) {
++				dandelion_set_backlight(!off);
++			}
++#endif
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+ 		}
+ 		break;

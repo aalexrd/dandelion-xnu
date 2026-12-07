@@ -1,0 +1,89 @@
+diff --git a/bsd/dev/dandelion_gpu.c b/bsd/dev/dandelion_gpu.c
+index 052caf3..8eee1ae 100644
+--- a/bsd/dev/dandelion_gpu.c
++++ b/bsd/dev/dandelion_gpu.c
+@@ -228,6 +228,7 @@ struct dgpu_rgx_fw_layout_entry {
+ static uint32_t dgpu_lvl;
+ static uint32_t dgpu_freq_khz = DGPU_FREQ_DEFAULT_KHZ;
+ static uint32_t dgpu_cg_clr = 1u;
++static uint32_t dgpu_apm = 1u;   /* the stock driver's MTK_USE_HW_APM settings */
+ static uint32_t dgpu_clk26m;
+ static char     dgpu_fw_dir[96] = DGPU_FW_DIR_DEFAULT;
+ static char     dgpu_state_str[192] = "off";
+@@ -437,6 +438,25 @@ dgpu_stage1_power_and_probe(void)
+ 	uint32_t cg_after = rd32(va_mfgcfg, MFG_CG_CON);
+ 	LOG("mfg_cfg@13ffe000 CG_CON: before=0x%08x after=0x%08x", cg_before, cg_after);
+ 
++	/*
++	 * MediaTek hardware power management, written at every GPU power-on by the
++	 * stock driver (MTKInitHWAPM, rgx_mtk/mt6765/mtk_mfgsys.c). dgpu_apm=0 skips.
++	 */
++	if (dgpu_apm != 0) {
++		static const uint32_t apm[] = {
++			0x01a80000u, 0x00080010u, 0x00100008u, 0x00b800c8u, 0x00b000c0u,
++			0x00c000c8u, 0x00b000b8u, 0x00d000d0u, 0x00d000d0u, 0x00d00000u
++		};
++		for (unsigned i = 0; i < sizeof(apm) / sizeof(apm[0]); i++) {
++			wr32(va_mfgcfg, 0x504u + 4u * i, apm[i]);
++		}
++		wr32(va_mfgcfg, 0x24u, 0x9004001bu);
++		wr32(va_mfgcfg, 0x24u, 0x8004001bu);
++		__asm__ volatile ("dsb sy" ::: "memory");
++		LOG("HW APM set: +0x504=0x%08x +0x528=0x%08x +0x24=0x%08x", rd32(va_mfgcfg, 0x504u),
++		    rd32(va_mfgcfg, 0x528u), rd32(va_mfgcfg, 0x24u));
++	}
++
+ 	/* 4. Probe Rogue GE8320 control registers at 0x13000000. */
+ 	uint64_t clk_ctrl   = rd64(va_rgx, RGX_CR_CLK_CTRL);
+ 	uint32_t core_id    = rd32(va_rgx, RGX_CR_CORE_ID);
+@@ -739,6 +759,7 @@ dandelion_gpu_init(void)
+ 	}
+ 	(void)PE_parse_boot_argn("dgpu_freq", &dgpu_freq_khz, sizeof(dgpu_freq_khz));
+ 	(void)PE_parse_boot_argn("dgpu_cg_clr", &dgpu_cg_clr, sizeof(dgpu_cg_clr));
++	(void)PE_parse_boot_argn("dgpu_apm", &dgpu_apm, sizeof(dgpu_apm));
+ 	(void)PE_parse_boot_argn("dgpu_clk26m", &dgpu_clk26m, sizeof(dgpu_clk26m));
+ 	(void)PE_parse_boot_argn("dgpu_fw", dgpu_fw_dir, sizeof(dgpu_fw_dir));
+ 
+diff --git a/dandelion_ddk/port/env/dgpu_api.h b/dandelion_ddk/port/env/dgpu_api.h
+index 3e8101b..7c92bbc 100644
+--- a/dandelion_ddk/port/env/dgpu_api.h
++++ b/dandelion_ddk/port/env/dgpu_api.h
+@@ -14,6 +14,7 @@ struct dgpu_params {
+ 	unsigned int regs_size;
+ 	unsigned int irq;
+ 	unsigned int core_clock_hz;
++	unsigned int rd_power_island;	/* firmware powers the raster/dust island itself */
+ 	const char *fw_dir;
+ };
+ 
+diff --git a/dandelion_ddk/port/env/os_sys.c b/dandelion_ddk/port/env/os_sys.c
+index 5d19419..9c9a017 100644
+--- a/dandelion_ddk/port/env/os_sys.c
++++ b/dandelion_ddk/port/env/os_sys.c
+@@ -219,7 +219,8 @@ PVRSRV_ERROR SysDevInit(void *pvOSDevice, PVRSRV_DEVICE_CONFIG **ppsDevConfig)
+ 
+ 	gsTiming.ui32CoreClockSpeed = dgpu_params.core_clock_hz;
+ 	gsTiming.bEnableActivePM = IMG_FALSE;	/* power stays on */
+-	gsTiming.bEnableRDPowIsland = IMG_FALSE;
++	/* as the stock driver with MTK_USE_HW_APM */
++	gsTiming.bEnableRDPowIsland = dgpu_params.rd_power_island ? IMG_TRUE : IMG_FALSE;
+ 	gsRGXData.psRGXTimingInfo = &gsTiming;
+ 
+ 	gsDevConfig.pvOSDevice = pvOSDevice;
+diff --git a/iokit/Kernel/dandelion_pvr.cpp b/iokit/Kernel/dandelion_pvr.cpp
+index 3628bd1..2ee251d 100644
+--- a/iokit/Kernel/dandelion_pvr.cpp
++++ b/iokit/Kernel/dandelion_pvr.cpp
+@@ -656,6 +656,12 @@ dandelion_pvr_bringup(uint32_t level, uint64_t regs_phys, uint32_t regs_size,
+ 	params.regs_size = regs_size;
+ 	params.irq = 0x103 + 32;
+ 	params.core_clock_hz = core_hz;
++	{
++		uint32_t apm = 1;
++
++		(void)PE_parse_boot_argn("dgpu_apm", &apm, sizeof(apm));
++		params.rd_power_island = apm != 0;
++	}
+ 	params.fw_dir = fw_dir;
+ 
+ 	/* each stage is announced and flushed first, in case the next step hangs */

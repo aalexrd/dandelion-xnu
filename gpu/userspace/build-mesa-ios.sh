@@ -26,6 +26,10 @@ if [ ! -f "$beta" ]; then
 	curl -fsSL -o "$beta" https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/v1.4.363/include/vulkan/vulkan_beta.h
 	echo "bb43577a445c357c3f0c03572b3dd3ebd9fca39914c0092f7d77e942af05d3fc  $beta" | shasum -a 256 -c -
 fi
+# The common Vulkan image object only keeps the DRM format modifier on Linux and
+# BSD; the PowerVR driver reads it everywhere. (Outside src/imagination.)
+sed -i.orig 's/^#if DETECT_OS_LINUX || DETECT_OS_BSD$/#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE/' \
+	"$W/img-pvr/src/vulkan/runtime/vk_image.h" "$W/img-pvr/src/vulkan/runtime/vk_image.c"
 # headers only: Mesa does not use libdrm on Darwin, the shim provides the calls
 fetch "$W/libdrm" https://gitlab.freedesktop.org/mesa/drm.git refs/tags/libdrm-2.4.133
 

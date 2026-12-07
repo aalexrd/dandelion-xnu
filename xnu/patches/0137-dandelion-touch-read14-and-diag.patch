@@ -1,0 +1,63 @@
+diff --git a/bsd/dev/dandelion_touch.c b/bsd/dev/dandelion_touch.c
+index 909adcf..6be7a9d 100644
+--- a/bsd/dev/dandelion_touch.c
++++ b/bsd/dev/dandelion_touch.c
+@@ -247,7 +247,7 @@ nvt_read(uint32_t addr, uint8_t *out, unsigned n)
+ {
+ 	while (n) {
+ 		uint8_t tx[SPI_FIFO] = {0}, rx[SPI_FIFO] = {0};
+-		unsigned chunk = MIN(n, SPI_FIFO - 2u);
++		unsigned chunk = MIN(n, 14u);
+ 
+ 		chunk = MIN(chunk, 128u - (addr & 0x7fu));
+ 		nvt_set_page(addr);
+@@ -538,16 +538,45 @@ static int touch_log;
+ static void
+ touch_poll_loop(void)
+ {
+-	uint8_t d[62];
++	uint8_t d[14];
++	uint8_t last_raw[6] = {0};
+ 	bool down[10] = {false};
+ 	int last_x[10] = {0}, last_y[10] = {0};
+-	unsigned bad = 0;
++	unsigned bad = 0, raw_logs = 0, ticks = 0;
++
++	/* Wait briefly for RESET_STATE_NORMAL_RUN (0xA3) and log full FW info. */
++	{
++		uint8_t fi[12] = {0}, rs[2] = {0};
++		for (int w = 0; w < 30; w++) {
++			nvt_read(mm->event_buf | 0x60, rs, 1);
++			if (rs[0] == 0xa3) {
++				break;
++			}
++			delay_ms(20);
++		}
++		nvt_read(mm->event_buf | 0x78, fi, sizeof(fi));
++		LOG("post-init: rs=0x%02x abs=%ux%u btn=%u irq0=%u",
++		    rs[0], ((unsigned)fi[4] << 8) | fi[5], ((unsigned)fi[6] << 8) | fi[7],
++		    fi[10], rd(gpio, 0x200u) & 1u);
++	}
+ 
+ 	for (;;) {
+ 		bool seen[10] = {false};
+ 
+-		nvt_read(mm->event_buf, d, sizeof(d));
+-		for (int i = 0; i < 10; i++) {
++		nvt_read(mm->event_buf, d, 12);
++		if (touch_log && raw_logs < 25 &&
++		    (memcmp(d, last_raw, 6) != 0 || (ticks > 0 && ticks <= 2500 && (ticks % 625) == 0))) {
++			uint8_t rs = 0;
++			nvt_read(mm->event_buf | 0x60, &rs, 1);
++			LOG("raw t=%u irq0=%u rs=0x%02x bad=%u d=%02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x",
++			    ticks, rd(gpio, 0x200u) & 1u, rs, bad,
++			    d[0], d[1], d[2], d[3], d[4], d[5],
++			    d[6], d[7], d[8], d[9], d[10], d[11]);
++			memcpy(last_raw, d, 6);
++			raw_logs++;
++		}
++		ticks++;
++		for (int i = 0; i < 2; i++) {
+ 			const uint8_t *p = &d[6 * i];
+ 			unsigned id = p[0] >> 3, status = p[0] & 7;
+ 

@@ -78,7 +78,30 @@ This fork (`aalexrd/dandelion-xnu`) now targets **dandelion**; the cactus guidan
 
 ## Current next task
 
-**Dandelion:** boot `cpus=8 sweetfb_noconsole=1 sweetfb_hz=30` (MAX_CPU_CLUSTERS 2); find why SpringBoard never replaces the Apple logo (needs a log that survives the console mute), drop bluetoothd/fairplayd.H2 jobs, touch (HackiOS mtk). NEXT KERNEL BUILD MUST ALSO INCLUDE (user request 2026-12-06): eMMC speed-up: multi-block CMD18 reads (+CMD12) like HackiOS `bsd/dev/redwood_emmc.c` (mtk branch), then DMA; boot to the Apple logo takes ~3 min with single-sector polled CMD17.
+**Dandelion status record (2026-12-07).** Details are in the dated entries below.
+
+| Feature | State | Patch / boot-args |
+|---|---|---|
+| iOS 16.7.16 to home screen, 8 cores, eMMC root | PASS | `cpus=8 rd=msdcroot0` |
+| eMMC DMA read/write | PASS | 0139-0140 |
+| Touch, power/volume keys, backlight off/on | PASS | `dtouch=1` |
+| Brightness slider | PASS | 0144 (auto-brightness: no light sensor driver) |
+| CONNSYS Wi-Fi/BT bring-up, Wi-Fi scan | PASS | `dwifi=6 dwlan=2 dwscan=1` |
+| Wi-Fi in Settings (join, data) | toggle greyed on 0151; fix 0152 UNTESTED | `dwifi=6 dwlan=3` |
+| Bluetooth userland | FAILS: bluetoothd exits status 1 in a loop, BlueTool never starts; 0145 logs its stack (not yet read) | `dbt=1` |
+| GPU power-on, BVNC, 1.13 firmware parse | PASS | `dgpu=1`, `dgpu=2` |
+| GPU DDK 1.11 services (firmware boot, self-test, user client) | compiled, UNTESTED; needs userdata reflash for the firmware | 0150-0151, `dgpu=3..6` |
+| GPU on screen (display buffers, Mesa/Zink, EAGL layer) | NOT written | |
+
+**Next, in order:**
+1. Test 0152 Wi-Fi (`xnu-ios-0152-bt-wifi`), read `apple80211` / `net:` / `wifi` logs. Fallback join without Settings: `backup/firmware/wifi-network`.
+2. Read bluetoothd's exit stack (`msdclogfind=BT`), then fix. Merlinx's HCI quirks (their `docs/merlinx-bringup-notes.md` section 4: opcodes 0x0c5b, 0x200b, 0x200c) are the likely follow-up.
+3. GPU: userdata reflash, `dgpu=3`, then 4, 5, 6; then Mesa and the OpenGL ES layer.
+4. Later: PosterBoard wallpaper crash, interrupt touch, battery, audio, USB, faster eMMC bus mode, cellular.
+
+**How to test:** build images from a CI kernel with `tools/mkpayload.py` + `shim/build.sh`; base cmdline `debug=0x14e serial=3 -v keepsyms=1 rd=msdcroot0 msdcroot=userdata msdcwrite=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1 wdt=-1`, plus `cpus=8 sweetfb_noconsole=1 dtouch=1`. Test stages are boot-args, so a new test often needs no new kernel. Log viewer: `msdclog=0 msdclogshow=180 msdclogfind=WORD` (a word, never only digits). Read logs BEFORE reflashing userdata. Root image: `tools/dandelion-update-root.sh [--flash]`.
+
+**Lessons:** a push that touches CI paths cancels the running build; bundle fixes. Before porting a subsystem from another XNU port, diff its whole file list and its patch (the IOKit stand-ins and keystore cases were missed once). Reference ports: Yousef13710/IOS-for-Merlinx (MT6768: Wi-Fi, BT, Metal notes), turgayasuk-sketch/ios-topaz (patch 0900), xxcfreedom-creator/ios-sunstone (backlight, GPU).
 
 Cactus (paused): Stage 26: fix actual XNU early page-table allocation for framebuffer `io_map()` using the observed Stage 25 VA/PA range; rebuild the XNU payload and diagnostic shim, retain COM25 first-exception telemetry, test that the previous `pmap_map_bd` panic is passed, then independently validate visible scanout.
 

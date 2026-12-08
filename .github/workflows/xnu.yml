@@ -207,6 +207,8 @@ jobs:
                   '0170-dandelion-perf-diagnostics.patch',
                   '0171-dandelion-ddrphy-clock.patch',
                   '0172-dandelion-surface-pmr.patch',
+                  '0173-dandelion-usb-fast-rx.patch',
+                  '0174-dandelion-usb-highspeed.patch',
               ])
           failures = []
           for name in required:

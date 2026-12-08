@@ -82,10 +82,17 @@ def talk(srv, conn, where):
         wfile.write(b'NONE\n')
         wfile.flush()
         return
-    wfile.write(encode(name, path, srv.key, nonce))
-    wfile.flush()
+    payload = encode(name, path, srv.key, nonce)
+    print(f'{time.strftime("%H:%M:%S")} sending {name} ({len(payload)} bytes) over {where}', flush=True)
+    t0 = time.monotonic()
+    try:
+        wfile.write(payload)
+        wfile.flush()
+    except OSError as e:
+        print(f'{time.strftime("%H:%M:%S")} send error {name} over {where}: {e}', flush=True)
+        raise
     log = os.path.join(srv.spool, 'results', name + '.log')
-    print(f'{time.strftime("%H:%M:%S")} sent {name} over {where}', flush=True)
+    print(f'{time.strftime("%H:%M:%S")} sent {name} over {where} in {time.monotonic() - t0:.2f}s', flush=True)
     with open(log, 'wb') as out:
         try:
             while chunk := conn.recv(65536):

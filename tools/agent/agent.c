@@ -242,24 +242,30 @@ static int receive_file(int sock, const char *name, size_t size, CCHmacContext *
 {
 	static char chunk[64 * 1024];
 	char path[512];
+	int fd = -1;
+	int sink = strcmp(name, "_sink") == 0;
 
-	snprintf(path, sizeof(path), JOB_DIR "/%s", name);
-	unlink(path);	/* a new inode: old code signatures stay cached */
-	int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
-
-	if (fd < 0) {
-		dprintf(sock, "%s: %s\n", path, strerror(errno));
-		return -1;
+	if (!sink) {
+		snprintf(path, sizeof(path), JOB_DIR "/%s", name);
+		unlink(path);	/* a new inode: old code signatures stay cached */
+		fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+		if (fd < 0) {
+			dprintf(sock, "%s: %s\n", path, strerror(errno));
+			return -1;
+		}
 	}
 	while (size) {
 		size_t n = size < sizeof(chunk) ? size : sizeof(chunk);
 
-		if (read_all(sock, chunk, n) != 0 || write(fd, chunk, n) != (ssize_t)n)
+		if (read_all(sock, chunk, n) != 0)
+			break;
+		if (fd >= 0 && write(fd, chunk, n) != (ssize_t)n)
 			break;
 		CCHmacUpdate(mac, chunk, n);
 		size -= n;
 	}
-	close(fd);
+	if (fd >= 0)
+		close(fd);
 	return size ? -1 : 0;
 }
 
@@ -272,6 +278,7 @@ static void serve(int sock, const char *nonce)
 	char files[MAX_FILES][128];
 	int nargs = 0, nfiles = 0, verified = 0, diff = 0;
 	size_t total = 0;
+	struct timespec t0 = { 0 }, t1 = { 0 };
 	CCHmacContext mac;
 
 	CCHmacInit(&mac, kCCHmacAlgSHA256, key, key_len);
@@ -281,6 +288,7 @@ static void serve(int sock, const char *nonce)
 	strlcpy(id, line + 4, sizeof(id));
 	clear_job_dir();
 	FILE *list = fopen(JOB_DIR "/.files", "w");
+	clock_gettime(CLOCK_MONOTONIC, &t0);
 	for (;;) {
 		size_t len = strlen(line);
 
@@ -299,18 +307,22 @@ static void serve(int sock, const char *nonce)
 			    !safe_name(files[nfiles]) || size > MAX_JOB - total)
 				goto out;
 			total += size;
-			if (list) {	/* before writing: a partial file is cleared too */
+			int sink = strcmp(files[nfiles], "_sink") == 0;
+			if (!sink && list) {	/* before writing: a partial file is cleared too */
 				fprintf(list, "%s\n", files[nfiles]);
 				fflush(list);
 			}
-			if (receive_file(sock, files[nfiles++], size, &mac) != 0)
+			if (receive_file(sock, files[nfiles], size, &mac) != 0)
 				goto out;
+			if (!sink)
+				nfiles++;
 		} else if (strncmp(line, "JOB ", 4) != 0) {
 			goto out;
 		}
 		if (read_line(sock, line, sizeof(line)) != 0)
 			goto out;
 	}
+	clock_gettime(CLOCK_MONOTONIC, &t1);
 	CCHmacFinal(&mac, digest);
 	hex(digest, sizeof(digest), want);
 	if (strlen(line + 4) != 64)
@@ -325,9 +337,36 @@ static void serve(int sock, const char *nonce)
 
 	argv[nargs] = NULL;
 	dprintf(sock, "[running %s]\n", id);
+	if (total >= 256 * 1024) {
+		double dt = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+		if (dt <= 0.0) dt = 1e-6;
+		dprintf(sock, "[rx %zu bytes in %.2f s (%.2f MB/s)]\n",
+		    total, dt, (double)total / (1024.0 * 1024.0) / dt);
+	}
 	printf("DANDELION AGENT: running %s\n", id);
 	if (strcmp(argv[0], "klog") == 0) {
 		send_klog(sock);
+		goto out;
+	}
+	if (strcmp(argv[0], "usbtx") == 0) {
+		static char zbuf[64 * 1024];
+		unsigned long want_tx = nargs > 1 ? strtoul(argv[1], NULL, 10) : (4u << 20);
+		struct timespec tx0 = { 0 }, tx1 = { 0 };
+
+		if (want_tx > MAX_JOB)
+			want_tx = MAX_JOB;
+		clock_gettime(CLOCK_MONOTONIC, &tx0);
+		unsigned long left = want_tx;
+		while (left) {
+			size_t n = left < sizeof(zbuf) ? left : sizeof(zbuf);
+			write_all(sock, zbuf, n);
+			left -= n;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &tx1);
+		double tdt = (double)(tx1.tv_sec - tx0.tv_sec) + (double)(tx1.tv_nsec - tx0.tv_nsec) / 1e9;
+		if (tdt <= 0.0) tdt = 1e-6;
+		dprintf(sock, "\n[tx %lu bytes in %.2f s (%.2f MB/s)]\n",
+		    want_tx, tdt, (double)want_tx / (1024.0 * 1024.0) / tdt);
 		goto out;
 	}
 	if (list)
@@ -356,9 +395,12 @@ static void session(int sock)
 	size_t len = sizeof(boot);
 	unsigned char raw[16];
 	char nonce[33];
-	int on = 1;
+	int on = 1, bufsz = 262144;
 
 	setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+	setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+	setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof(bufsz));
+	setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &bufsz, sizeof(bufsz));
 	setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 	fcntl(sock, F_SETFD, FD_CLOEXEC);

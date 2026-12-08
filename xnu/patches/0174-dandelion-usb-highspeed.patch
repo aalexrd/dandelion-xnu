@@ -1,0 +1,448 @@
+diff --git a/bsd/dev/dandelion_usb.c b/bsd/dev/dandelion_usb.c
+index 7aba9d1..c5e722d 100644
+--- a/bsd/dev/dandelion_usb.c
++++ b/bsd/dev/dandelion_usb.c
+@@ -7,9 +7,10 @@
+  * Boot-arg dusb=1; without it nothing is touched. The device stays off the bus
+  * until the node is opened.
+  *
+- * Bulk OUT is double buffered and each poll drains up to RX_BATCH packets.
++ * Bulk OUT and Bulk IN are double buffered and each poll drains up to RX_BATCH
++ * packets, looping without timer sleep while data is actively streaming.
+  * dusb_rx_batch=0 goes back to one packet per poll, single buffered, with the
+- * former acknowledge; dusb_rx_dpb=0 only turns double buffering off.
++ * former acknowledge; dusb_rx_dpb=0 / dusb_tx_dpb=0 turn double buffering off.
+  * Counters are printed ("DANDELION USB: stat") during transfers, on trouble and
+  * when the node is closed.
+  *
+@@ -30,6 +31,7 @@
+ #include <sys/conf.h>
+ #include <sys/errno.h>
+ #include <sys/malloc.h>
++#include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/uio.h>
+ #include <sys/vnode.h>
+@@ -126,6 +128,7 @@ static bool usb_hs;
+ #define RX_NEXT_WAIT_US 20      /* for the next packet of a stream */
+ static unsigned rx_packet_limit = RX_BATCH;
+ static bool rx_dpb = true;
++static bool tx_dpb = true;
+ static uint64_t last_busy;
+ 
+ /* EP0 TX state */
+@@ -134,21 +137,32 @@ static uint16_t ep0_tx_len;
+ static uint8_t ep0_tx_buf[64];
+ 
+ /* Bulk OUT (RX) ring buffer */
+-#define RX_RING_SIZE 65536
+-#define RX_READ_MAX  16384      /* per read() */
++#define RX_RING_SIZE 262144
++#define RX_READ_MAX  65536      /* per read() */
++#define TX_BUF_SIZE  16384      /* per write() bounce chunk */
+ static uint8_t rx_ring[RX_RING_SIZE];
+ static uint32_t rx_head, rx_tail;
+ static uint32_t rx_gen;         /* changes when the ring is emptied */
+ static bool rx_reading;         /* a reader is copying out, unlocked */
+ static bool rx_link_reset;      /* the next read returns 0: drop partial data */
++static uint8_t tx_buf[TX_BUF_SIZE];
++static bool tx_writing;         /* serializes usb_write() */
+ 
+ /* diagnostics, under musb_mtx, never cleared */
+ static struct {
+-	uint64_t rx_packets, rx_bytes, tx_packets;
++	uint64_t rx_packets, rx_bytes, tx_packets, tx_bytes;
+ 	uint32_t batch_max, batch_limit, ring_full, fifo_full, bad_count;
+-	uint32_t resets, tx_timeouts, zlp_fails;
++	uint32_t resets, tx_timeouts, zlp_fails, poll_kicks;
+ } st;
+-static int rx_wait_chan, tx_wait_chan;
++static int rx_wait_chan, tx_wait_chan, poll_wait_chan;
++static bool poll_kick;
++
++static inline void
++musb_kick_poll(void)
++{
++	poll_kick = true;
++	wakeup(&poll_wait_chan);
++}
+ 
+ static inline uint8_t rd8(uint32_t off) { return *(volatile uint8_t *)(musb_base + off); }
+ static inline uint16_t rd16(uint32_t off) { return *(volatile uint16_t *)(musb_base + off); }
+@@ -207,8 +221,8 @@ fifo_write(uint32_t ep, const uint8_t *buf, uint16_t len)
+ 	uint16_t i = 0;
+ 
+ 	while (i + 4 <= len) {
+-		uint32_t w = (uint32_t)buf[i] | ((uint32_t)buf[i + 1] << 8) |
+-		    ((uint32_t)buf[i + 2] << 16) | ((uint32_t)buf[i + 3] << 24);
++		uint32_t w;
++		memcpy(&w, buf + i, 4);
+ 		wr32(fifo, w);
+ 		i += 4;
+ 	}
+@@ -225,10 +239,7 @@ fifo_read(uint32_t ep, uint8_t *buf, uint16_t len)
+ 
+ 	while (i + 4 <= len) {
+ 		uint32_t w = rd32(fifo);
+-		buf[i] = (uint8_t)(w & 0xff);
+-		buf[i + 1] = (uint8_t)((w >> 8) & 0xff);
+-		buf[i + 2] = (uint8_t)((w >> 16) & 0xff);
+-		buf[i + 3] = (uint8_t)((w >> 24) & 0xff);
++		memcpy(buf + i, &w, 4);
+ 		i += 4;
+ 	}
+ 	while (i < len) {
+@@ -259,16 +270,19 @@ ep1_configure(void)
+ {
+ 	uint16_t mps = usb_hs ? 512 : 64;
+ 	uint8_t sz = usb_hs ? 6 : 3; /* 2^(sz+3): 6->512B, 3->64B */
++	uint16_t tx_units = (uint16_t)((tx_dpb ? 2u * mps : mps) >> 3);
+ 
+ 	wr8(MUSB_INDEX, 1);
+-	wr8(MUSB_TXFIFOSZ, sz);
++	wr8(MUSB_TXFIFOSZ, tx_dpb ? (MUSB_FIFOSZ_DPB | sz) : sz);
+ 	wr16(MUSB_TXFIFOADD, 8); /* after EP0 64B (8 * 8B) */
+-	/* the last FIFO: with double buffering it takes 2 * mps, nothing moves */
+ 	wr8(MUSB_RXFIFOSZ, rx_dpb ? (MUSB_FIFOSZ_DPB | sz) : sz);
+-	wr16(MUSB_RXFIFOADD, 8 + (mps >> 3));
++	wr16(MUSB_RXFIFOADD, (uint16_t)(8u + tx_units));
+ 
+ 	wr16(MUSB_TXMAXP(1), mps);
+ 	wr16(MUSB_TXCSR(1), MUSB_TXCSR_MODE | MUSB_TXCSR_CLRDATATOG | MUSB_TXCSR_FLUSHFIFO);
++	if (tx_dpb) {
++		wr16(MUSB_TXCSR(1), MUSB_TXCSR_MODE | MUSB_TXCSR_CLRDATATOG | MUSB_TXCSR_FLUSHFIFO);
++	}
+ 	wr16(MUSB_RXMAXP(1), mps);
+ 	wr16(MUSB_RXCSR(1), MUSB_RXCSR_CLRDATATOG | MUSB_RXCSR_FLUSHFIFO);
+ 	if (rx_dpb) {   /* one flush per buffer */
+@@ -428,14 +442,15 @@ handle_ep1_rx(void)
+ 	}
+ 	uint16_t cnt = rd16(MUSB_RXCOUNT(1)) & 0x1fff;
+ 	uint32_t room = (rx_tail + RX_RING_SIZE - rx_head - 1) % RX_RING_SIZE;
+-	uint8_t tmp[512];
++	uint32_t tmp32[128];
++	uint8_t *tmp = (uint8_t *)tmp32;
+ 	if (cnt > room) {
+ 		st.ring_full++;
+ 		return false;   /* the packet stays: the PC is held off until read */
+ 	}
+-	if (cnt > sizeof(tmp)) {
++	if (cnt > sizeof(tmp32)) {
+ 		st.bad_count++;
+-		cnt = sizeof(tmp);
++		cnt = sizeof(tmp32);
+ 	}
+ 	if (csr & MUSB_RXCSR_FIFOFULL) {
+ 		st.fifo_full++;
+@@ -499,11 +514,12 @@ usb_print_stat(const char *why)
+ 	uint32_t used = (rx_head + RX_RING_SIZE - rx_tail) % RX_RING_SIZE;
+ 
+ 	printf("DANDELION USB: stat (%s) rx %llu pkts %llu bytes, batch max %u, at limit %u, "
+-	    "ring full %u, fifo full %u, bad count %u; tx %llu pkts, timeouts %u, zlp fails %u; "
+-	    "resets %u, cfg %u, ring %u, rxcsr %#x count %u, txcsr %#x\n",
++	    "ring full %u, fifo full %u, bad count %u; tx %llu pkts %llu bytes, timeouts %u, zlp fails %u; "
++	    "resets %u, kicks %u, cfg %u, ring %u, rxcsr %#x count %u, txcsr %#x\n",
+ 	    why, st.rx_packets, st.rx_bytes, st.batch_max, st.batch_limit,
+-	    st.ring_full, st.fifo_full, st.bad_count, st.tx_packets, st.tx_timeouts, st.zlp_fails,
+-	    st.resets, usb_cfg, used, rd16(MUSB_RXCSR(1)), (unsigned)(rd16(MUSB_RXCOUNT(1)) & 0x1fff),
++	    st.ring_full, st.fifo_full, st.bad_count, st.tx_packets, st.tx_bytes,
++	    st.tx_timeouts, st.zlp_fails, st.resets, st.poll_kicks, usb_cfg, used,
++	    rd16(MUSB_RXCSR(1)), (unsigned)(rd16(MUSB_RXCOUNT(1)) & 0x1fff),
+ 	    rd16(MUSB_TXCSR(1)));
+ }
+ 
+@@ -511,7 +527,7 @@ usb_print_stat(const char *why)
+ static void
+ usb_stat_tick(void)
+ {
+-	static uint64_t next, bytes;
++	static uint64_t next, rx_bytes, tx_bytes;
+ 	static uint32_t trouble;
+ 	uint64_t interval, now = mach_absolute_time();
+ 
+@@ -521,18 +537,21 @@ usb_stat_tick(void)
+ 	nanoseconds_to_absolutetime(5 * NSEC_PER_SEC, &interval);
+ 	lck_mtx_lock(musb_mtx);
+ 	uint32_t t = st.ring_full + st.bad_count + st.tx_timeouts + st.zlp_fails;
+-	if (t != trouble || st.rx_bytes - bytes >= 32768) {
++	if (t != trouble || st.rx_bytes - rx_bytes >= 32768 || st.tx_bytes - tx_bytes >= 32768) {
+ 		trouble = t;
+-		bytes = st.rx_bytes;
++		rx_bytes = st.rx_bytes;
++		tx_bytes = st.tx_bytes;
+ 		next = now + interval;
+ 		usb_print_stat("poll");
+ 	}
+ 	lck_mtx_unlock(musb_mtx);
+ }
+ 
+-static void
++static bool
+ musb_service(void)
+ {
++	bool more = false;
++
+ 	lck_mtx_lock(musb_mtx);
+ 	uint8_t intrusb = rd8(MUSB_INTRUSB);
+ 	uint16_t intrtx = rd16(MUSB_INTRTX);
+@@ -561,32 +580,57 @@ musb_service(void)
+ 	if ((intrtx & (1u << 0)) || (rd16(MUSB_CSR0(0)) & MUSB_CSR0_RXPKTRDY)) {
+ 		handle_ep0();
+ 	}
+-	if (ep1_rx_drain()) {
++	unsigned packets = ep1_rx_drain();
++	if (packets) {
+ 		wakeup(&rx_wait_chan);
++		uint32_t room = (rx_tail + RX_RING_SIZE - rx_head - 1) % RX_RING_SIZE;
++		if (rx_packet_limit > 1 && packets >= rx_packet_limit && room >= 512 &&
++		    (rd16(MUSB_RXCSR(1)) & MUSB_RXCSR_RXPKTRDY)) {
++			more = true;
++		}
+ 	}
+ 	if (usb_cfg != 0 && !(rd16(MUSB_TXCSR(1)) & MUSB_TXCSR_TXPKTRDY)) {
+ 		wakeup(&tx_wait_chan);
+ 	}
+ 	lck_mtx_unlock(musb_mtx);
++	return more;
+ }
+ 
+-/* No interrupt: poll, quickly while data moves and slowly while nothing does. */
++/* No interrupt: drain continuously while streaming, otherwise interruptible sleep. */
+ static void
+ musb_poll_thread(__unused void *parameter, __unused wait_result_t result)
+ {
+ 	uint8_t seen_cfg = 0;
++	unsigned streak = 0;
+ 
+ 	for (;;) {
+-		uint64_t idle_ns;
+-
+-		musb_service();
++		bool more = musb_service();
+ 		usb_stat_tick();
+ 		if (usb_cfg != seen_cfg) {
+ 			seen_cfg = usb_cfg;
+ 			printf("DANDELION USB: configuration %u (address %u)\n", usb_cfg, usb_addr);
+ 		}
+-		absolutetime_to_nanoseconds(mach_absolute_time() - last_busy, &idle_ns);
+-		delay_for_interval(usb_cfg == 0 ? 2 : idle_ns < 50 * NSEC_PER_MSEC ? 1 : 8, 1000 * 1000);
++		if (more) {
++			if (++streak >= 8) {
++				streak = 0;
++				delay_for_interval(100, NSEC_PER_USEC);
++			}
++			continue;
++		}
++		streak = 0;
++		lck_mtx_lock(musb_mtx);
++		if (!poll_kick) {
++			uint64_t idle_ns;
++			absolutetime_to_nanoseconds(mach_absolute_time() - last_busy, &idle_ns);
++			struct timespec ts = {
++				.tv_sec = 0,
++				.tv_nsec = (long)(usb_cfg == 0 ? 2 * NSEC_PER_MSEC :
++				    idle_ns < 50 * NSEC_PER_MSEC ? 200 * NSEC_PER_USEC : 8 * NSEC_PER_MSEC)
++			};
++			(void)msleep(&poll_wait_chan, musb_mtx, PZERO, "musbpoll", &ts);
++		}
++		poll_kick = false;
++		lck_mtx_unlock(musb_mtx);
+ 	}
+ }
+ 
+@@ -599,6 +643,7 @@ usb_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused
+ 	if (!(rd8(MUSB_POWER) & MUSB_POWER_SOFTCONN)) {
+ 		wr8(MUSB_POWER, MUSB_POWER_HSENAB | MUSB_POWER_SOFTCONN);
+ 	}
++	musb_kick_poll();
+ 	lck_mtx_unlock(musb_mtx);
+ 	return 0;
+ }
+@@ -621,6 +666,12 @@ usb_read(__unused dev_t dev, struct uio *uio, int ioflag)
+ 
+ 	lck_mtx_lock(musb_mtx);
+ 	while (rx_reading || (rx_head == rx_tail && !rx_link_reset)) {
++		if (!rx_reading && rx_head == rx_tail && !rx_link_reset &&
++		    (rd16(MUSB_RXCSR(1)) & MUSB_RXCSR_RXPKTRDY)) {
++			if (ep1_rx_drain()) {
++				continue;
++			}
++		}
+ 		if (ioflag & IO_NDELAY) {
+ 			lck_mtx_unlock(musb_mtx);
+ 			return EWOULDBLOCK;
+@@ -654,6 +705,11 @@ usb_read(__unused dev_t dev, struct uio *uio, int ioflag)
+ 	if (gen == rx_gen) {
+ 		rx_tail = (tail + n) % RX_RING_SIZE;
+ 	}
++	last_busy = mach_absolute_time();
++	if (rd16(MUSB_RXCSR(1)) & MUSB_RXCSR_RXPKTRDY) {
++		st.poll_kicks++;
++		musb_kick_poll();
++	}
+ 	wakeup(&rx_wait_chan);
+ 	lck_mtx_unlock(musb_mtx);
+ 	return err;
+@@ -662,55 +718,101 @@ usb_read(__unused dev_t dev, struct uio *uio, int ioflag)
+ static int
+ usb_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+-	uint8_t buf[512];
+ 	int err = 0;
+ 
++	if (uio_resid(uio) <= 0) {
++		return 0;
++	}
++	lck_mtx_lock(musb_mtx);
++	while (tx_writing) {
++		err = msleep(&tx_wait_chan, musb_mtx, PCATCH | PSOCK, "usbtxlk", NULL);
++		if (err != 0) {
++			lck_mtx_unlock(musb_mtx);
++			return err;
++		}
++	}
++	tx_writing = true;
++	lck_mtx_unlock(musb_mtx);
++
+ 	while (uio_resid(uio) > 0) {
+-		uint16_t mps = usb_hs ? 512 : 64;
+-		user_ssize_t chunk = uio_resid(uio);
+-		if (chunk > mps) chunk = mps;
+-		err = uiomove((caddr_t)buf, (int)chunk, uio);
++		user_ssize_t block = uio_resid(uio);
++		if (block > TX_BUF_SIZE) block = TX_BUF_SIZE;
++		err = uiomove((caddr_t)tx_buf, (int)block, uio);
+ 		if (err != 0) break;
++		bool is_final_block = (uio_resid(uio) == 0);
+ 
+ 		lck_mtx_lock(musb_mtx);
+-		int waits = 0;
+-		for (int spin = 0; spin < 100 && usb_cfg != 0 && (rd16(MUSB_TXCSR(1)) & MUSB_TXCSR_TXPKTRDY); spin++) {
+-			delay(2);
+-		}
+-		last_busy = mach_absolute_time();
+-		while (usb_cfg == 0 || (rd16(MUSB_TXCSR(1)) & MUSB_TXCSR_TXPKTRDY)) {
+-			struct timespec ts = { .tv_sec = 0, .tv_nsec = 100 * NSEC_PER_MSEC };
+-			err = msleep(&tx_wait_chan, musb_mtx, PCATCH | PSOCK, "usbwrite", &ts);
+-			if (err != 0 && err != EWOULDBLOCK) {
+-				lck_mtx_unlock(musb_mtx);
+-				return err;
++		user_ssize_t off = 0;
++		unsigned pkts_held = 0;
++		while (off < block) {
++			uint16_t mps = usb_hs ? 512 : 64;
++			user_ssize_t rem = block - off;
++			uint16_t chunk = (uint16_t)(rem > mps ? mps : rem);
++
++			for (int spin = 0; spin < 250 && usb_cfg != 0 && (rd16(MUSB_TXCSR(1)) & MUSB_TXCSR_TXPKTRDY); spin++) {
++				delay(2);
+ 			}
+-			if (err == EWOULDBLOCK && ++waits >= 20) {
+-				st.tx_timeouts++;
+-				lck_mtx_unlock(musb_mtx);
+-				return ETIMEDOUT;
++			last_busy = mach_absolute_time();
++			int waits = 0;
++			while (usb_cfg == 0 || (rd16(MUSB_TXCSR(1)) & MUSB_TXCSR_TXPKTRDY)) {
++				st.poll_kicks++;
++				musb_kick_poll();
++				struct timespec ts = { .tv_sec = 0, .tv_nsec = 20 * NSEC_PER_MSEC };
++				err = msleep(&tx_wait_chan, musb_mtx, PCATCH | PSOCK, "usbwrite", &ts);
++				if (err != 0 && err != EWOULDBLOCK) {
++					break;
++				}
++				if (err == EWOULDBLOCK && ++waits >= 100) {
++					st.tx_timeouts++;
++					err = ETIMEDOUT;
++					break;
++				}
++				err = 0;
+ 			}
+-			err = 0;
+-		}
+-		fifo_write(1, buf, (uint16_t)chunk);
+-		wr16(MUSB_TXCSR(1), MUSB_TXCSR_MODE | MUSB_TXCSR_TXPKTRDY);
+-		st.tx_packets++;
+-		if (uio_resid(uio) == 0 && chunk == mps) {
+-			int zwaits = 0;
+-			while (usb_cfg != 0 && (rd16(MUSB_TXCSR(1)) & MUSB_TXCSR_TXPKTRDY)) {
+-				struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * NSEC_PER_MSEC };
+-				int zerr = msleep(&tx_wait_chan, musb_mtx, PCATCH | PSOCK, "usbzlp", &ts);
+-				if (zerr != 0 && zerr != EWOULDBLOCK) break;
+-				if (zerr == EWOULDBLOCK && ++zwaits >= 50) break;
++			if (err != 0) break;
++
++			fifo_write(1, tx_buf + off, chunk);
++			wr16(MUSB_TXCSR(1), MUSB_TXCSR_MODE | MUSB_TXCSR_TXPKTRDY);
++			__builtin_arm_dsb(15);
++			delay(1);
++			st.tx_packets++;
++			st.tx_bytes += chunk;
++			last_busy = mach_absolute_time();
++			off += chunk;
++
++			if (is_final_block && off == block && chunk == mps) {
++				for (int spin = 0; spin < 250 && usb_cfg != 0 && (rd16(MUSB_TXCSR(1)) & MUSB_TXCSR_TXPKTRDY); spin++) {
++					delay(2);
++				}
++				int zwaits = 0;
++				while (usb_cfg != 0 && (rd16(MUSB_TXCSR(1)) & MUSB_TXCSR_TXPKTRDY)) {
++					struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * NSEC_PER_MSEC };
++					int zerr = msleep(&tx_wait_chan, musb_mtx, PCATCH | PSOCK, "usbzlp", &ts);
++					if (zerr != 0 && zerr != EWOULDBLOCK) break;
++					if (zerr == EWOULDBLOCK && ++zwaits >= 50) break;
++				}
++				if (usb_cfg != 0 && !(rd16(MUSB_TXCSR(1)) & MUSB_TXCSR_TXPKTRDY)) {
++					wr16(MUSB_TXCSR(1), MUSB_TXCSR_MODE | MUSB_TXCSR_TXPKTRDY);
++					__builtin_arm_dsb(15);
++					delay(1);
++				} else {
++					st.zlp_fails++;
++				}
+ 			}
+-			if (usb_cfg != 0 && !(rd16(MUSB_TXCSR(1)) & MUSB_TXCSR_TXPKTRDY)) {
+-				wr16(MUSB_TXCSR(1), MUSB_TXCSR_MODE | MUSB_TXCSR_TXPKTRDY);
+-			} else {
+-				st.zlp_fails++;
++			if (++pkts_held >= 16 && off < block) {
++				lck_mtx_unlock(musb_mtx);
++				lck_mtx_lock(musb_mtx);
++				pkts_held = 0;
+ 			}
+ 		}
+ 		lck_mtx_unlock(musb_mtx);
++		if (err != 0) break;
+ 	}
++
++	lck_mtx_lock(musb_mtx);
++	tx_writing = false;
++	wakeup(&tx_wait_chan);
++	lck_mtx_unlock(musb_mtx);
+ 	return err;
+ }
+ 
+@@ -732,9 +834,14 @@ dandelion_usb_init(void)
+ 	if (PE_parse_boot_argn("dusb_rx_batch", &arg, sizeof(arg)) && arg == 0) {
+ 		rx_packet_limit = 1;
+ 		rx_dpb = false;
++		tx_dpb = false;
+ 	}
+ 	if (PE_parse_boot_argn("dusb_rx_dpb", &arg, sizeof(arg)) && arg == 0) {
+ 		rx_dpb = false;
++		tx_dpb = false;
++	}
++	if (PE_parse_boot_argn("dusb_tx_dpb", &arg, sizeof(arg)) && arg == 0) {
++		tx_dpb = false;
+ 	}
+ 	vm_offset_t infra = ml_io_map(INFRACFG_PHYS, 0x1000);
+ 	musb_base = ml_io_map(MUSB_PHYS, 0x1000);
+@@ -784,7 +891,7 @@ dandelion_usb_init(void)
+ 	if (kernel_thread_start(musb_poll_thread, NULL, &th) == KERN_SUCCESS) {
+ 		thread_deallocate(th);
+ 	}
+-	printf("DANDELION USB: ready (power %#x, devctl %#x), rx batch %u, double buffer %d\n",
+-	    rd8(MUSB_POWER), rd8(MUSB_DEVCTL), rx_packet_limit, rx_dpb);
++	printf("DANDELION USB: ready (power %#x, devctl %#x), rx batch %u, dpb rx %d tx %d\n",
++	    rd8(MUSB_POWER), rd8(MUSB_DEVCTL), rx_packet_limit, rx_dpb, tx_dpb);
+ }
+ #endif /* ARM64_BOARD_CONFIG_DANDELION */

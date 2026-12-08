@@ -13,6 +13,8 @@ CONNSYS_FILES = [
     "soc1_0_ram_mcu_1_1_hdr.bin",
     "soc1_0_ram_wifi_1_1_hdr.bin",
 ]
+GL_FILES = ["libOSMesa.8.dylib", "libvulkan_powervr_mesa.dylib",
+            "libdandelion-gl.dylib"]
 
 
 def main() -> int:
@@ -87,6 +89,20 @@ def main() -> int:
     os.chown(dst, 0, 0)
     os.chmod(dst, 0o755)
     print("bt library:", dst)
+
+    # 6b. GPU userspace: the OpenGL ES layer the kernel inserts into backboardd
+    # (dgl=1, patch 0167), Mesa Zink and the PowerVR Vulkan driver. Without them
+    # the interface is drawn in software.
+    gl_dir = os.path.join(root, "private/var/dandelion-gl")
+    os.makedirs(gl_dir, exist_ok=True)
+    os.chown(gl_dir, 0, 0)
+    os.chmod(gl_dir, 0o755)
+    for name in GL_FILES:
+        dst = os.path.join(gl_dir, name)
+        shutil.copyfile(os.path.join(FW_SRC, "gl", name), dst)
+        os.chown(dst, 0, 0)
+        os.chmod(dst, 0o755)
+        print("gpu library:", dst)
 
     # 7. Optional: a network to join at boot without Settings (patch 0146,
     # dwlan=3). Two lines, name then passphrase; private, never committed.

@@ -38,7 +38,9 @@ for f in "$img" \
 	"$fw/soc1_0_ram_mcu_1_1_hdr.bin" \
 	"$fw/soc1_0_ram_wifi_1_1_hdr.bin" \
 	"$fw/rgx.fw" "$fw/rgx.sh" "$fw/rgx.fw.22.87.104.18" \
-	"$fw/libdandelionbt.dylib"; do
+	"$fw/libdandelionbt.dylib" \
+	"$fw/gl/libOSMesa.8.dylib" "$fw/gl/libvulkan_powervr_mesa.dylib" \
+	"$fw/gl/libdandelion-gl.dylib"; do
 	if [[ ! -f $f ]]; then
 		echo "missing: $f" >&2
 		missing=1

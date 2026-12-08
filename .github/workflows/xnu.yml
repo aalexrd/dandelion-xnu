@@ -201,6 +201,9 @@ jobs:
                   '0164-dandelion-xr-touch.patch',
                   '0165-dandelion-gpu-handle-teardown.patch',
                   '0166-dandelion-gpu-log-budget-refill.patch',
+                  '0167-dandelion-gl-insert.patch',
+                  '0168-dandelion-surface-wrap.patch',
+                  '0169-dandelion-usb.patch',
               ])
           failures = []
           for name in required:

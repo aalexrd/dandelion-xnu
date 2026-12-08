@@ -1,0 +1,24 @@
+--- a/src/gallium/targets/osmesa/meson.build	2025-05-28 09:20:23
++++ b/src/gallium/targets/osmesa/meson.build	2026-12-07 13:47:20
+@@ -38,7 +38,7 @@
+     libmesa, libgallium, libws_null, osmesa_link_with,
+   ],
+   dependencies : [
+-    dep_ws2_32, dep_thread, dep_clock, dep_unwind, driver_swrast, idep_mesautil,
++    dep_ws2_32, dep_thread, dep_clock, dep_unwind, driver_swrast, driver_zink, idep_mesautil, idep_xmlconfig,
+   ],
+   name_prefix : host_machine.system() == 'windows' ? '' : [],  # otherwise mingw will create libosmesa.dll
+   soversion : host_machine.system() == 'windows' ? '' : '8',
+--- a/src/gallium/auxiliary/target-helpers/inline_sw_helper.h	2025-05-28 09:20:23
++++ b/src/gallium/auxiliary/target-helpers/inline_sw_helper.h	2026-12-07 13:47:20
+@@ -20,6 +20,10 @@
+ #include "llvmpipe/lp_public.h"
+ #endif
+ 
++#ifdef GALLIUM_ZINK
++#include "zink/zink_public.h"
++#endif
++
+ #ifdef GALLIUM_VIRGL
+ #include "virgl/virgl_public.h"
+ #include "virgl/vtest/virgl_vtest_public.h"

@@ -1,0 +1,85 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index dacd0f1..766b504 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -325,25 +325,66 @@ dandelion_bt_on(void)
+ 	return PE_parse_boot_argn("dbt", &on, sizeof(on)) && on != 0;
+ }
+ 
++/*
++ * GPU compositing, development (boot-arg dgl=1): OpenGL ES for the window server,
++ * which CoreAnimation draws with when there is no Metal. The library is on the
++ * data side of the root so it can be replaced without a reflash; removing the
++ * file puts backboardd back on the software renderer at its next start.
++ */
++#define DANDELION_GL_LIB        "/private/var/dandelion-gl/libdandelion-gl.dylib"
++
++static bool
++dandelion_gl_on(void)
++{
++	uint32_t on = 0;
++
++	return PE_parse_boot_argn("dgl", &on, sizeof(on)) && on != 0;
++}
++
++/* the programs that get a library of ours */
++static const struct dandelion_insert {
++	const char *program;
++	const char *library;
++	const char *variable;
++	bool (*on)(void);
++} dandelion_inserts[] = {
++	{ "BlueTool", DANDELION_BT_LIB, "DYLD_INSERT_LIBRARIES=" DANDELION_BT_LIB, dandelion_bt_on },
++	{ "backboardd", DANDELION_GL_LIB, "DYLD_INSERT_LIBRARIES=" DANDELION_GL_LIB, dandelion_gl_on },
++};
++
++static const struct dandelion_insert *
++dandelion_insert_for(const char *name, size_t len)
++{
++	for (size_t i = 0; i < sizeof(dandelion_inserts) / sizeof(dandelion_inserts[0]); i++) {
++		const struct dandelion_insert *d = &dandelion_inserts[i];
++
++		if (len == strlen(d->program) && strncmp(name, d->program, len) == 0 && d->on()) {
++			return d;
++		}
++	}
++	return NULL;
++}
++
+ /* The environment string exec should add for this program, or NULL. */
+ const char *dandelion_exec_insert(const char *name, size_t len, vfs_context_t ctx);
+ 
+ const char *
+ dandelion_exec_insert(const char *name, size_t len, vfs_context_t ctx)
+ {
++	const struct dandelion_insert *d = dandelion_insert_for(name, len);
+ 	vnode_t vp = NULLVP;
+ 
+-	if (len != 8 || strncmp(name, "BlueTool", 8) != 0 || !dandelion_bt_on()) {
++	if (d == NULL) {
+ 		return NULL;
+ 	}
+ 	/* dyld kills a process whose inserted library is missing. */
+-	if (vnode_lookup(DANDELION_BT_LIB, 0, &vp, ctx) != 0) {
+-		printf("DANDELION BT: %s not on the root, BlueTool left alone\n", DANDELION_BT_LIB);
++	if (vnode_lookup(d->library, 0, &vp, ctx) != 0) {
++		printf("DANDELION INSERT: %s not there, %s left alone\n", d->library, d->program);
+ 		return NULL;
+ 	}
+ 	vnode_put(vp);
+-	printf("DANDELION BT: starting BlueTool with %s\n", DANDELION_BT_LIB);
+-	return "DYLD_INSERT_LIBRARIES=" DANDELION_BT_LIB;
++	printf("DANDELION INSERT: starting %s with %s\n", d->program, d->library);
++	return d->variable;
+ }
+ 
+ /* dyld's "check dyld policy" request (libamfi amfi_check_dyld_policy_self). */
+@@ -359,7 +400,7 @@ dandelion_amfi_syscall(__unused struct proc *p, int call, user_addr_t arg)
+ 	int error;
+ 
+ 	proc_selfname(name, sizeof(name));
+-	if (call != 0x5a || strcmp(name, "BlueTool") != 0 || !dandelion_bt_on()) {
++	if (call != 0x5a || dandelion_insert_for(name, strlen(name)) == NULL) {
+ 		return ENOPOLICY;       /* what user space got before there was a handler */
+ 	}
+ 	error = copyin(arg, &args, sizeof(args));

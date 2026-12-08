@@ -1,0 +1,288 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 7f90c56..8a6312e 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -12,6 +12,9 @@
+  *   sel 4   lookup by id: scalar [id], struct out = lock result
+  *   sel 34  lookup by mach port: scalar [port name], struct out = lock result
+  *   sel 35  create mach port: scalars [id, options], scalar out [port name]
++ *   sel 6/7 wrap a client image / client memory: not supported (the caller
++ *           falls back to copying)
++ *   sel 27  set bulk attachments: stored in the shared state page at +0x30
+  *   traps   0/1 use count +/- (id, category), 2 lock / 3 unlock
+  *           (id, options, &seed), 4/5 release (id)
+  *
+@@ -20,7 +23,11 @@
+  * seed at +0xc), +0x10 timestamps, then id, sizes and geometry (layout in
+  * sweet_surface_fill_result). Every surface is wired kernel memory mapped
+  * into each task that creates or looks it up; mappings are counted per
+- * client and dropped on release or close.
++ * client and dropped on release or close. A surface created with
++ * IOSurfaceAddress is instead the creator's own memory, wired: the creator
++ * gets its own address back, other tasks get a mapping of those pages.
++ * (Wrapping and attachments after MiniIOSurface of Yousef13710/IOS-for-Merlinx,
++ * MIT.)
+  *
+  * Values, notifications, accelerators and shared events are accepted and
+  * ignored (logged once per selector).
+@@ -43,7 +50,10 @@
+ enum {
+ 	kSweetSurfaceCreate             = 0,
+ 	kSweetSurfaceLookup             = 4,
++	kSweetSurfaceWrapClientImage    = 6,
++	kSweetSurfaceWrapClientMemory   = 7,
+ 	kSweetSurfaceLimits             = 13,
++	kSweetSurfaceSetBulkAttachments = 27,
+ 	kSweetSurfaceLookupFromPort     = 34,
+ 	kSweetSurfaceCreatePort         = 35,
+ };
+@@ -65,6 +75,8 @@ enum {
+ #define SWEET_SURFACE_ROW_ALIGN         64
+ #define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
++#define SWEET_SURFACE_ATTACHMENTS       0x30    /* in the state page */
++#define SWEET_SURFACE_ATTACHMENTS_SIZE  0x70
+ #define kIOSurfaceLockReadOnly          0x1
+ 
+ static IOLock       *sweet_surface_lock;
+@@ -84,6 +96,10 @@ SweetSurface::free()
+ 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
+ 	}
+ 	OSSafeReleaseNULL(kernelMap);
++	if (clientPrepared) {
++		memory->complete();
++		clientPrepared = false;
++	}
+ 	OSSafeReleaseNULL(memory);
+ 	OSSafeReleaseNULL(state);
+ 	OSObject::free();
+@@ -98,7 +114,7 @@ SweetSurface::kernelAddress()
+ 	}
+ 	IOLockLock(sweet_surface_lock);
+ 	if (kernelMap == NULL && memory != NULL) {
+-		kernelMap = memory->map(kIOMapWriteCombineCache);
++		kernelMap = memory->map(mapCache | (clientReadOnly ? kIOMapReadOnly : 0));
+ 	}
+ 	IOLockUnlock(sweet_surface_lock);
+ 	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() : 0;
+@@ -340,7 +356,10 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 	if (alloc < end) {
+ 		alloc = end;
+ 	}
+-	alloc = round_page(alloc);
++	/* the caller's memory is as big as the caller says, not a byte more */
++	if (props->getObject("IOSurfaceAddress") == NULL) {
++		alloc = round_page(alloc);
++	}
+ 	if (alloc == 0 || alloc > SWEET_SURFACE_MAX_ALLOC) {
+ 		return kIOReturnNoMemory;
+ 	}
+@@ -377,6 +396,24 @@ SweetSurfaceRef::free()
+ 	OSObject::free();
+ }
+ 
++/* Retained surface this client created or looked up, or NULL. */
++static SweetSurface *
++sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
++{
++	SweetSurface *s = NULL;
++	IOLockLock(lock);
++	for (unsigned int i = 0; i < refs->getCount(); i++) {
++		SweetSurfaceRef *ref = (SweetSurfaceRef *)refs->getObject(i);
++		if (ref->surface->id == id) {
++			s = ref->surface;
++			s->retain();
++			break;
++		}
++	}
++	IOLockUnlock(lock);
++	return s;
++}
++
+ class IOCoreSurfaceRoot : public IOService {
+ 	OSDeclareDefaultStructors(IOCoreSurfaceRoot);
+ 
+@@ -403,6 +440,7 @@ class IOSurfaceRootUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOSurfaceRootUserClient);
+ 
+ 	task_t   fTask;
++	int      fPid;
+ 	IOLock  *fLock;
+ 	OSArray *fRefs;
+ 
+@@ -410,6 +448,7 @@ class IOSurfaceRootUserClient : public IOUserClient {
+ 	IOReturn addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool *existing);
+ 	IOReturn returnSurface(SweetSurface *s, IOExternalMethodArguments *args);
+ 	IOReturn create(IOExternalMethodArguments *args);
++	IOReturn setBulkAttachments(IOExternalMethodArguments *args);
+ 
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+@@ -450,6 +489,7 @@ IOSurfaceRootUserClient::initWithTask(task_t owningTask, void *securityID, UInt3
+ 		return false;
+ 	}
+ 	fTask = owningTask;
++	fPid = proc_selfpid();
+ 	fLock = IOLockAlloc();
+ 	fRefs = OSArray::withCapacity(16);
+ 	return fLock != NULL && fRefs != NULL;
+@@ -527,9 +567,14 @@ IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool
+ 	s->retain();
+ 	ref->surface = s;
+ 	ref->count = 1;
+-	ref->data = s->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | s->mapCache);
++	/* the creator of a surface around its own memory has it already */
++	bool own = s->clientAddress != 0 && s->clientPid == fPid;
++	if (!own) {
++		ref->data = s->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | s->mapCache |
++		    (s->clientReadOnly ? kIOMapReadOnly : 0));
++	}
+ 	ref->state = s->state->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
+-	if (ref->data == NULL || ref->state == NULL) {
++	if ((!own && ref->data == NULL) || ref->state == NULL) {
+ 		ref->release();
+ 		return kIOReturnVMError;
+ 	}
+@@ -567,7 +612,7 @@ static void
+ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
+ {
+ 	bzero(out, SWEET_SURFACE_RESULT_SIZE);
+-	put64(out, 0x00, ref->data->getAddress());
++	put64(out, 0x00, ref->data != NULL ? ref->data->getAddress() : s->clientAddress);
+ 	put64(out, 0x08, ref->state->getAddress());
+ 	put64(out, 0x10, ref->state->getAddress() + SWEET_SURFACE_TIMESTAMPS);
+ 	put32(out, 0x18, s->id);
+@@ -684,7 +729,29 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 	}
+ 	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
+ 	ret = sweet_surface_layout(s, props);
+-	if (ret == kIOReturnSuccess) {
++	OSNumber *address = OSDynamicCast(OSNumber, props->getObject("IOSurfaceAddress"));
++	if (ret == kIOReturnSuccess && address != NULL) {
++		/* held for writing if it can be written, which a picture only shown need not be */
++		ret = kIOReturnVMError;
++		for (int attempt = 0; attempt < 2 && ret != kIOReturnSuccess; attempt++) {
++			OSSafeReleaseNULL(s->memory);
++			s->memory = IOMemoryDescriptor::withAddressRange(address->unsigned64BitValue(),
++			    s->allocSize, attempt == 0 ? kIODirectionInOut : kIODirectionOut, fTask);
++			if (s->memory != NULL && s->memory->prepare() == kIOReturnSuccess) {
++				s->clientPrepared = true;
++				s->clientReadOnly = attempt != 0;
++				ret = kIOReturnSuccess;
++			}
++		}
++		if (ret == kIOReturnSuccess) {
++			s->clientAddress = address->unsigned64BitValue();
++			s->clientPid = fPid;
++			s->mapCache = kIOMapDefaultCache;
++			if (!sweet_surface_publish(s)) {
++				ret = kIOReturnNoResources;
++			}
++		}
++	} else if (ret == kIOReturnSuccess) {
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+@@ -739,6 +806,14 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 	}
+ 	case kSweetSurfaceCreate:
+ 		return create(args);
++	case kSweetSurfaceWrapClientImage:
++	case kSweetSurfaceWrapClientMemory:
++		/* success with nothing in it made an empty surface, drawn as a white box */
++		sweet_surf_log_once("sel", selector);
++		return kIOReturnUnsupported;
++	case kSweetSurfaceSetBulkAttachments:
++		sweet_surf_log_once("sel", selector);
++		return setBulkAttachments(args);
+ 	case kSweetSurfaceLookup: {
+ 		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
+ 		IOReturn ret = kIOReturnNotFound;
+@@ -803,24 +878,6 @@ sweet_surface_seed_out(SweetSurface *s, void *seedOut, bool bump)
+ 	return kIOReturnSuccess;
+ }
+ 
+-/* Retained surface this client created or looked up, or NULL. */
+-static SweetSurface *
+-sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
+-{
+-	SweetSurface *s = NULL;
+-	IOLockLock(lock);
+-	for (unsigned int i = 0; i < refs->getCount(); i++) {
+-		SweetSurfaceRef *ref = (SweetSurfaceRef *)refs->getObject(i);
+-		if (ref->surface->id == id) {
+-			s = ref->surface;
+-			s->retain();
+-			break;
+-		}
+-	}
+-	IOLockUnlock(lock);
+-	return s;
+-}
+-
+ IOReturn
+ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOut,
+     void *, void *, void *)
+@@ -861,6 +918,44 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
+ 	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+ }
+ 
++/*
++ * The request: the 0x70-byte structure, its size, a mask of the fields that
++ * changed, the surface id.
++ */
++IOReturn
++IOSurfaceRootUserClient::setBulkAttachments(IOExternalMethodArguments *args)
++{
++	static const uint8_t ends[] = {
++		0x00, 0x20, 0x30, 0x38, 0x39, 0x3a, 0x3b, 0x3c,
++		0x3d, 0x3e, 0x3f, 0x40, 0x58, 0x5c, 0x64, 0x65,
++	};
++	const uint8_t *in = (const uint8_t *)args->structureInput;
++	uint64_t size, mask;
++	uint32_t sid;
++
++	if (in == NULL || args->structureInputSize < 0x88) {
++		return kIOReturnBadArgument;
++	}
++	memcpy(&size, in + 0x70, sizeof(size));
++	memcpy(&mask, in + 0x78, sizeof(mask));
++	memcpy(&sid, in + 0x80, sizeof(sid));
++	if (size > SWEET_SURFACE_ATTACHMENTS_SIZE) {
++		return kIOReturnBadArgument;
++	}
++	SweetSurface *s = sweet_surface_held(fLock, fRefs, sid);
++	if (s == NULL) {
++		return kIOReturnNotFound;
++	}
++	uint8_t *attachments = (uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_ATTACHMENTS;
++	for (unsigned i = 0; i + 1 < sizeof(ends); i++) {
++		if ((mask & (1ULL << i)) && ends[i + 1] <= size) {
++			memcpy(attachments + ends[i], in + ends[i], ends[i + 1] - ends[i]);
++		}
++	}
++	s->release();
++	return kIOReturnSuccess;
++}
++
+ static IOExternalTrap sweet_surface_traps[] = {
+ 	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+ 	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index fbcdfac..a351618 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -35,7 +35,12 @@ public:
+ 	uint32_t cacheMode, planeCount, parentID;
+ 	struct sweet_surface_plane planes[SWEET_SURFACE_MAX_PLANES];
+ 
+-	IOMemoryDescriptor       *memory;       /* pixels (buffer or physical) */
++	IOMemoryDescriptor       *memory;       /* pixels (buffer, physical or a client's own) */
++	/* a surface around memory its creator already has (IOSurfaceAddress), else 0 */
++	uint64_t                  clientAddress;
++	int                       clientPid;
++	bool                      clientPrepared;
++	bool                      clientReadOnly;
+ 	IOOptionBits              mapCache;     /* cache mode for user mappings */
+ 	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
+ 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */

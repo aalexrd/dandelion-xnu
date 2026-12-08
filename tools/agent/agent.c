@@ -9,6 +9,10 @@
  *   /usr/local/dandelion/agent-key   shared secret
  *   /usr/local/dandelion/agent-conf  "host port" lines, tried in turn
  *
+ * With /dev/dandelion-usb (kernel boot-arg dusb=1) the same protocol also runs
+ * over the cable: the agent speaks usbmux (usbmux.c) and listens on
+ * 127.0.0.1:8766, which server.py --usb reaches through the PC's usbmuxd.
+ *
  * server -> "NONE\n" or "JOB <id>\n" {"ARG <text>\n" | "FILE <name> <size>\n" bytes}
  *           "END <hex hmac>\n"
  * The built-in argv[0] "klog" sends the kernel message buffer.
@@ -20,6 +24,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -42,6 +47,11 @@ int proc_kmsgbuf(void *buffer, uint32_t buffersize);	/* libsystem_kernel */
 #define MAX_ARGS	32
 #define MAX_FILES	32
 #define POLL_SECONDS	5
+#define USB_DEVICE	"/dev/dandelion-usb"
+#define USB_PORT	8766
+#define TYPE_PORT	8767	/* stands in for lockdownd's on USB */
+
+int usbmux_run(const char *device);			/* usbmux.c */
 
 static char key[256];
 static size_t key_len;
@@ -224,13 +234,42 @@ static void run(int sock, char **argv)
 	dprintf(sock, "\n[process %d does not exit]\n", pid);
 }
 
+/*
+ * Write a file of the job as it arrives: launchd kills the agent above 6 MB, so
+ * nothing is held in memory. It is not executable until the job is verified.
+ */
+static int receive_file(int sock, const char *name, size_t size, CCHmacContext *mac)
+{
+	static char chunk[64 * 1024];
+	char path[512];
+
+	snprintf(path, sizeof(path), JOB_DIR "/%s", name);
+	unlink(path);	/* a new inode: old code signatures stay cached */
+	int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+
+	if (fd < 0) {
+		dprintf(sock, "%s: %s\n", path, strerror(errno));
+		return -1;
+	}
+	while (size) {
+		size_t n = size < sizeof(chunk) ? size : sizeof(chunk);
+
+		if (read_all(sock, chunk, n) != 0 || write(fd, chunk, n) != (ssize_t)n)
+			break;
+		CCHmacUpdate(mac, chunk, n);
+		size -= n;
+	}
+	close(fd);
+	return size ? -1 : 0;
+}
+
 /* receive one job, verify it, then run it */
 static void serve(int sock, const char *nonce)
 {
 	static char args[MAX_ARGS][512];
 	char *argv[MAX_ARGS + 1], line[600], id[128] = "", want[65], path[512];
 	unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-	struct { char name[128]; char *data; size_t size; } files[MAX_FILES];
+	char files[MAX_FILES][128];
 	int nargs = 0, nfiles = 0, verified = 0, diff = 0;
 	size_t total = 0;
 	CCHmacContext mac;
@@ -240,6 +279,8 @@ static void serve(int sock, const char *nonce)
 	if (read_line(sock, line, sizeof(line)) != 0 || strncmp(line, "JOB ", 4) != 0)
 		return;
 	strlcpy(id, line + 4, sizeof(id));
+	clear_job_dir();
+	FILE *list = fopen(JOB_DIR "/.files", "w");
 	for (;;) {
 		size_t len = strlen(line);
 
@@ -254,16 +295,16 @@ static void serve(int sock, const char *nonce)
 		} else if (strncmp(line, "FILE ", 5) == 0 && nfiles < MAX_FILES) {
 			unsigned long size;
 
-			if (sscanf(line + 5, "%127s %lu", files[nfiles].name, &size) != 2 ||
-			    !safe_name(files[nfiles].name) || size > MAX_JOB - total ||
-			    (files[nfiles].data = malloc(size ? size : 1)) == NULL)
+			if (sscanf(line + 5, "%127s %lu", files[nfiles], &size) != 2 ||
+			    !safe_name(files[nfiles]) || size > MAX_JOB - total)
 				goto out;
-			files[nfiles].size = size;
 			total += size;
-			nfiles++;
-			if (read_all(sock, files[nfiles - 1].data, size) != 0)
+			if (list) {	/* before writing: a partial file is cleared too */
+				fprintf(list, "%s\n", files[nfiles]);
+				fflush(list);
+			}
+			if (receive_file(sock, files[nfiles++], size, &mac) != 0)
 				goto out;
-			CCHmacUpdate(&mac, files[nfiles - 1].data, size);
 		} else if (strncmp(line, "JOB ", 4) != 0) {
 			goto out;
 		}
@@ -289,28 +330,133 @@ static void serve(int sock, const char *nonce)
 		send_klog(sock);
 		goto out;
 	}
-	clear_job_dir();
-	FILE *list = fopen(JOB_DIR "/.files", "w");
-	for (int i = 0; i < nfiles; i++) {
-		snprintf(path, sizeof(path), JOB_DIR "/%s", files[i].name);
-		unlink(path);	/* a new inode: old code signatures stay cached */
-		int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0755);
-
-		if (fd < 0) {
-			dprintf(sock, "%s: %s\n", path, strerror(errno));
-			continue;
-		}
-		write_all(fd, files[i].data, files[i].size);
-		close(fd);
-		if (list)
-			fprintf(list, "%s\n", files[i].name);
-	}
 	if (list)
-		fclose(list);
+		fclose(list);	/* the job must not inherit it */
+	list = NULL;
+	for (int i = 0; i < nfiles; i++) {
+		snprintf(path, sizeof(path), JOB_DIR "/%s", files[i]);
+		chmod(path, 0755);
+	}
 	run(sock, argv);
 out:
-	for (int i = 0; i < nfiles; i++)
-		free(files[i].data);
+	if (list)
+		fclose(list);
+	if (!verified)
+		for (int i = 0; i < nfiles; i++) {
+			snprintf(path, sizeof(path), JOB_DIR "/%s", files[i]);
+			unlink(path);
+		}
+}
+
+/* one connection to the PC, over either link: greet, then take one job */
+static void session(int sock)
+{
+	static pthread_mutex_t one_job = PTHREAD_MUTEX_INITIALIZER;
+	struct timeval boot = { 0 }, tv = { 30, 0 };
+	size_t len = sizeof(boot);
+	unsigned char raw[16];
+	char nonce[33];
+	int on = 1;
+
+	setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+	setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	fcntl(sock, F_SETFD, FD_CLOEXEC);
+	pthread_mutex_lock(&one_job);	/* one job directory */
+	sysctlbyname("kern.boottime", &boot, &len, NULL, 0);
+	arc4random_buf(raw, sizeof(raw));
+	hex(raw, sizeof(raw), nonce);
+	dprintf(sock, "DAGENT1 %s %ld\n", nonce, (long)boot.tv_sec);
+	serve(sock, nonce);
+	pthread_mutex_unlock(&one_job);
+}
+
+static void *usb_mux_thread(void *unused)
+{
+	usbmux_run(USB_DEVICE);
+	return unused;
+}
+
+static int listen_loopback(int port)
+{
+	struct sockaddr_in sin = {
+		.sin_len = sizeof(sin), .sin_family = AF_INET, .sin_port = htons(port),
+		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+	};
+	int on = 1, l = socket(AF_INET, SOCK_STREAM, 0);
+
+	fcntl(l, F_SETFD, FD_CLOEXEC);
+	setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+	while (bind(l, (struct sockaddr *)&sin, sizeof(sin)) != 0 || listen(l, 4) != 0)
+		sleep(POLL_SECONDS);
+	return l;
+}
+
+static void *usb_listen_thread(void *unused)
+{
+	int l = listen_loopback(USB_PORT);
+
+	for (;;) {
+		int sock = accept(l, NULL, NULL);
+
+		if (sock < 0) {
+			sleep(1);
+			continue;
+		}
+		session(sock);
+		close(sock);
+	}
+	return unused;
+}
+
+/*
+ * usbmuxd shows a device only after asking its lockdownd what it is. Anything
+ * but "com.apple.mobile.lockdown" is listed at once, with no pairing.
+ */
+static void *usb_type_thread(void *unused)
+{
+	static const char reply[] =
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>"
+	    "<key>Request</key><string>QueryType</string><key>Result</key><string>Success</string>"
+	    "<key>Type</key><string>com.dandelion.agent</string></dict></plist>\n";
+	int l = listen_loopback(TYPE_PORT);
+
+	for (;;) {
+		int sock = accept(l, NULL, NULL), on = 1;
+		struct timeval tv = { 5, 0 };
+		char request[2048];
+		uint32_t size;
+
+		if (sock < 0) {
+			sleep(1);
+			continue;
+		}
+		fcntl(sock, F_SETFD, FD_CLOEXEC);
+		setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+		setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		while (recv(sock, &size, 4, MSG_WAITALL) == 4 && ntohl(size) <= sizeof(request) &&
+		    recv(sock, request, ntohl(size), MSG_WAITALL) == (ssize_t)ntohl(size)) {
+			size = htonl(sizeof(reply) - 1);
+			if (write(sock, &size, 4) != 4 || write(sock, reply, sizeof(reply) - 1) < 0)
+				break;
+		}
+		close(sock);
+	}
+	return unused;
+}
+
+static void start_usb(void)
+{
+	pthread_t mux, in, type;
+
+	if (access(USB_DEVICE, F_OK) != 0)
+		return;
+	if (pthread_create(&in, NULL, usb_listen_thread, NULL) != 0 ||
+	    pthread_create(&type, NULL, usb_type_thread, NULL) != 0 ||
+	    pthread_create(&mux, NULL, usb_mux_thread, NULL) != 0)
+		printf("DANDELION AGENT: no USB threads\n");
+	else
+		printf("DANDELION AGENT: also on USB\n");
 }
 
 static int dial(const char *host, const char *port)
@@ -343,8 +489,6 @@ static int dial(const char *host, const char *port)
 
 int main(void)
 {
-	struct timeval boot = { 0 };
-	size_t len = sizeof(boot);
 	FILE *f = fopen(HOME_DIR "/agent-key", "r");
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -354,13 +498,11 @@ int main(void)
 		return 0;
 	}
 	fclose(f);
-	sysctlbyname("kern.boottime", &boot, &len, NULL, 0);
 	printf("DANDELION AGENT: started\n");
+	start_usb();
 
 	for (;;) {
 		char host[256], port[16], line[300];
-		unsigned char raw[16];
-		char nonce[33];
 		int sock = -1;
 
 		f = fopen(HOME_DIR "/agent-conf", "r");
@@ -370,10 +512,7 @@ int main(void)
 		if (f)
 			fclose(f);
 		if (sock >= 0) {
-			arc4random_buf(raw, sizeof(raw));
-			hex(raw, sizeof(raw), nonce);
-			dprintf(sock, "DAGENT1 %s %ld\n", nonce, (long)boot.tv_sec);
-			serve(sock, nonce);
+			session(sock);
 			close(sock);
 		}
 		sleep(POLL_SECONDS);

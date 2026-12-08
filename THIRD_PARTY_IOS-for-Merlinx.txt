@@ -1,0 +1,31 @@
+Parts of this tree are adapted from https://github.com/Yousef13710/IOS-for-Merlinx (commit efd7f1b):
+
+  tools/agent/usbmux.c                          userland/src/usbmux_relay.c
+  bsd/dev/dandelion_usb.c (patch 0169)          xnu/files/bsd/dev/redwood_musb.c
+  IOSurface wrapping and attachments (0168)     xnu/files/iokit/Kernel/MiniIOSurface.cpp
+  gpu/userspace/zink/osmesa-es-profile.patch    its Mesa patch
+  gpu/userspace/zink/gl_dandelion.c             in place of userland/src/gl_osmesa.c
+
+Its license:
+
+MIT License
+
+Copyright (c) 2026 Yousef13710 & HakiOS Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

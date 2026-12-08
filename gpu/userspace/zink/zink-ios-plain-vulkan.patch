@@ -1,0 +1,55 @@
+--- a/src/gallium/drivers/zink/meson.build	2026-12-07 13:41:07
++++ b/src/gallium/drivers/zink/meson.build	2026-12-07 13:41:07
+@@ -60,7 +60,9 @@
+ zink_c_args = []
+ inc_zink_vk = []
+ 
+-if host_machine.system() == 'darwin'
++# not on iOS: there the Vulkan driver is an ordinary Mesa one, not MoltenVK
++if host_machine.system() == 'darwin' and host_machine.subsystem() != 'ios'
++  zink_c_args += ['-DZINK_USE_MOLTENVK']
+ 
+   # MoltenVK options
+   if with_moltenvk_dir != ''
+--- a/src/gallium/drivers/zink/zink_screen.c	2026-12-07 13:41:07
++++ b/src/gallium/drivers/zink/zink_screen.c	2026-12-07 13:41:07
+@@ -80,7 +80,7 @@
+ #endif
+ #endif
+ 
+-#ifdef __APPLE__
++#ifdef ZINK_USE_MOLTENVK
+ #include "MoltenVK/mvk_vulkan.h"
+ // Source of MVK_VERSION
+ #include "MoltenVK/mvk_config.h"
+--- a/src/gallium/drivers/zink/zink_resource.c	2026-12-07 13:41:07
++++ b/src/gallium/drivers/zink/zink_resource.c	2026-12-07 13:41:07
+@@ -59,7 +59,7 @@
+ #define DRM_FORMAT_MOD_LINEAR 0
+ #endif
+ 
+-#ifdef __APPLE__
++#ifdef ZINK_USE_MOLTENVK
+ #include "MoltenVK/mvk_vulkan.h"
+ // Source of MVK_VERSION
+ #include "MoltenVK/mvk_config.h"
+--- a/src/gallium/drivers/zink/zink_instance.py	2026-12-07 13:41:07
++++ b/src/gallium/drivers/zink/zink_instance.py	2026-12-07 13:41:07
+@@ -76,7 +76,7 @@
+ 
+ #include <vulkan/vulkan_core.h>
+ 
+-#ifdef __APPLE__
++#ifdef ZINK_USE_MOLTENVK
+ #include "MoltenVK/mvk_vulkan.h"
+ // Source of MVK_VERSION
+ #include "MoltenVK/mvk_config.h"
+@@ -252,7 +252,7 @@
+ 
+    VkInstanceCreateInfo ici = {0};
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+-#ifdef __APPLE__
++#ifdef ZINK_USE_MOLTENVK
+    ici.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+ #endif
+    ici.pApplicationInfo = &ai;

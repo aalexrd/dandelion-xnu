@@ -1,0 +1,29 @@
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -969,7 +969,7 @@
+       obj->exportable = true;
+    }
+ 
+-#ifdef ZINK_USE_DMABUF
++#if defined(ZINK_USE_DMABUF) || defined(__APPLE__)
+ 
+ #if !defined(_WIN32)
+    VkImportMemoryFdInfoKHR imfi = {
+@@ -2071,7 +2071,7 @@
+    memcpy(&memobj->whandle, whandle, sizeof(struct winsys_handle));
+    memobj->whandle.type = ZINK_EXTERNAL_MEMORY_HANDLE;
+ 
+-#ifdef ZINK_USE_DMABUF
++#if defined(ZINK_USE_DMABUF) || defined(__APPLE__)
+ 
+ #if !defined(_WIN32)
+    memobj->whandle.handle = os_dupfd_cloexec(whandle->handle);
+@@ -2091,7 +2091,7 @@
+ static void
+ zink_memobj_destroy(struct pipe_screen *pscreen, struct pipe_memory_object *pmemobj)
+ {
+-#ifdef ZINK_USE_DMABUF
++#if defined(ZINK_USE_DMABUF) || defined(__APPLE__)
+    struct zink_memory_object *memobj = (struct zink_memory_object *)pmemobj;
+ 
+ #if !defined(_WIN32)

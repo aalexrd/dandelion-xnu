@@ -1,0 +1,145 @@
+diff --git a/bsd/dev/dandelion_gpu.c b/bsd/dev/dandelion_gpu.c
+--- a/bsd/dev/dandelion_gpu.c
++++ b/bsd/dev/dandelion_gpu.c
+@@ -83,6 +83,8 @@
+ #define TOPCKGEN_PA             0x10000000u
+ #define INFRACFG_AO_PA          0x10001000u
+ #define DVFSRC_PA               0x10012000u
++#define DDRPHY_AO_CHA_PA        0x10228000u
++#define DRAMC_AO_CHA_PA         0x1022a000u
+ #define SPM_PA                  0x10006000u
+ #define APMIXED_PA              0x1000c000u
+ #define MFG_DOMA_PA             0x13000000u
+@@ -121,6 +123,14 @@
+ #define DVFSRC_BASIC_CONTROL    0x000u
+ #define DVFSRC_LEVEL            0x0dcu  /* current OPP one-hot [31:16], target [15:0] */
+ 
++/* MT6765 vendor dramc/mt6765/mtk_dramc.c, get_dram_data_rate(). */
++#define DRAMC_SHUFFLE_STATUS    0x0e4u
++#define DRAMC_SHUFFLE_MASK      0x6u
++#define DDRPHY_PLL_SELECT       0x510u
++#define DDRPHY_PLL_SELECT_MASK  (1u << 31)
++#define DDRPHY_SHUFFLE_STRIDE   0x500u
++#define DDRPHY_SHUFFLE_DIV      0xd18u
++
+ /* ---- SPM MTCMOS & INFRACFG_AO bus protect [JK clk-mt6765-pg.c] ------------------------------------------ */
+ 
+ #define SPM_POWERON_CONFIG_EN   0x000u
+@@ -249,6 +259,8 @@
+ static vm_offset_t va_mfgcfg;
+ static vm_offset_t va_rgx;
+ static vm_offset_t va_dvfsrc;
++static vm_offset_t va_dramc;
++static vm_offset_t va_ddrphy;
+ 
+ static uint64_t hw_pbvnc;
+ 
+@@ -325,6 +337,39 @@
+ 	return (uint32_t)khz;
+ }
+ 
++static uint32_t
++ddrphy_rate_mtps(void)
++{
++	static const uint16_t pcw_reg[] = { 0xd9c, 0xd94 };
++	static const uint16_t divider_reg[] = { 0xda8, 0xda0 };
++
++	if (!va_dramc || !va_ddrphy) {
++		return 0;
++	}
++	uint32_t status = rd32(va_dramc, DRAMC_SHUFFLE_STATUS) & DRAMC_SHUFFLE_MASK;
++	uint32_t shuffle = status >> 1;
++	if (shuffle > 2) {
++		return 0;
++	}
++	uint32_t pll = rd32(va_ddrphy, DDRPHY_PLL_SELECT) & DDRPHY_PLL_SELECT_MASK;
++	uint32_t index = pll ? 1 : 0;
++	uint32_t bank = shuffle * DDRPHY_SHUFFLE_STRIDE;
++	uint32_t pcw = rd32(va_ddrphy, bank + pcw_reg[index]) >> 16;
++	uint32_t dividers = rd32(va_ddrphy, bank + divider_reg[index]);
++	uint32_t prediv = (dividers >> 18) & 3u;
++	uint32_t postdiv = dividers & 7u;
++	uint32_t ckdiv = (rd32(va_ddrphy, bank + DDRPHY_SHUFFLE_DIV) >> 27) & 1u;
++
++	/* Discard a sample if the active PLL or timing bank switched during the read. */
++	if ((rd32(va_ddrphy, DDRPHY_PLL_SELECT) & DDRPHY_PLL_SELECT_MASK) != pll ||
++	    (rd32(va_dramc, DRAMC_SHUFFLE_STATUS) & DRAMC_SHUFFLE_MASK) != status) {
++		return 0;
++	}
++	/* The vendor rate formula uses twice the 26 MHz input and eight fractional bits. */
++	uint32_t shift = 8 + prediv + postdiv + ckdiv;
++	return (52u * pcw + (1u << (shift - 1))) >> shift;
++}
++
+ static int
+ sysctl_dandelion_clocks SYSCTL_HANDLER_ARGS
+ {
+@@ -362,9 +407,9 @@
+ 	}
+ 
+ 	int len = snprintf(snapshot, sizeof(snapshot),
+-	    "dvfsrc_basic=0x%08x dvfsrc_level=0x%08x dram_opp=%d "
++	    "dvfsrc_basic=0x%08x dvfsrc_level=0x%08x dram_opp=%d ddrphy_mtps=%u "
+ 	    "clk_cfg_0=0x%08x clk_cfg_1=0x%08x mfg_configured_khz=%u mfgpll_con1=0x%08x",
+-	    basic, level, dram_opp, topck0, topck1, mfg_khz, pll1);
++	    basic, level, dram_opp, ddrphy_rate_mtps(), topck0, topck1, mfg_khz, pll1);
+ 	return SYSCTL_OUT(req, snapshot, (size_t)len + 1);
+ }
+ 
+@@ -837,6 +882,11 @@
+ 		return;
+ 	}
+ 	if (clocks) {
++		va_dramc = ml_io_map(DRAMC_AO_CHA_PA, 0x1000);
++		va_ddrphy = ml_io_map(DDRPHY_AO_CHA_PA, 0x2000);
++		if (!va_dramc || !va_ddrphy) {
++			LOG("DDR PHY snapshot mapping failed");
++		}
+ 		va_dvfsrc = ml_io_map(DVFSRC_PA, 0x1000);
+ 		if (!va_dvfsrc) {
+ 			LOG("DVFSRC mapping failed");
+diff --git a/bsd/dev/dandelion_usb.c b/bsd/dev/dandelion_usb.c
+--- a/bsd/dev/dandelion_usb.c
++++ b/bsd/dev/dandelion_usb.c
+@@ -5,7 +5,7 @@
+  * write sends. A userspace relay (tools/agent/usbmux.c) speaks usbmux over it.
+  *
+  * Boot-arg dusb=1; without it nothing is touched. The device stays off the bus
+- * until the node is opened.
++ * until the node is opened. dusb_rx_batch=1 enables experimental RX batching.
+  *
+  * Adapted from redwood_musb.c of Yousef13710/IOS-for-Merlinx (MIT, MT6768).
+  * Here: the controller's clock is opened first, the PHY is set up as the MT6765
+@@ -110,6 +110,7 @@
+ 
+ static uint8_t usb_addr, usb_pending_addr, usb_cfg;
+ static bool usb_hs;
++static unsigned rx_packet_limit = 1;
+ static uint64_t last_busy;
+ 
+ /* EP0 TX state */
+@@ -436,7 +437,7 @@
+ 	}
+ 	/* Drain ready packets, with a bound so a continuous stream cannot starve TX. */
+ 	unsigned packets = 0;
+-	while (packets < 32 && handle_ep1_rx()) {
++	while (packets < rx_packet_limit && handle_ep1_rx()) {
+ 		packets++;
+ 	}
+ 	if (packets) {
+@@ -579,10 +580,15 @@
+ dandelion_usb_init(void)
+ {
+ 	uint32_t on = 0;
++	uint32_t rx_batch = 0;
+ 
+ 	if (!PE_parse_boot_argn("dusb", &on, sizeof(on)) || on == 0) {
+ 		return;
+ 	}
++	(void)PE_parse_boot_argn("dusb_rx_batch", &rx_batch, sizeof(rx_batch));
++	if (rx_batch) {
++		rx_packet_limit = 32;
++	}
+ 	vm_offset_t infra = ml_io_map(INFRACFG_PHYS, 0x1000);
+ 	musb_base = ml_io_map(MUSB_PHYS, 0x1000);
+ 	phy_base = ml_io_map(U2PHY_PHYS, 0x1000);

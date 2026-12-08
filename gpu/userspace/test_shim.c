@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -10,9 +11,11 @@
 
 #include "dpvr_shim.h"
 #include "dandelion_pvr_abi.h"
+#include "surface_fd.h"
 
 unsigned int mach_task_self_ = 1;
 static int opened, closed, waits_left, fences_closed;
+static int expected_import_fd = -1;
 static char backing[65536];
 
 void *IOServiceMatching(const char *n) { assert(!strcmp(n, DANDELION_PVR_SERVICE)); return (void *)1; }
@@ -28,6 +31,11 @@ int IOConnectCallMethod(unsigned int c, uint32_t sel, const uint64_t *in, uint32
 		const struct dandelion_pvr_bridge *b = is;
 
 		assert(iss == sizeof(*b));
+		if (expected_import_fd >= 0) {
+			int32_t input_fd;
+			memcpy(&input_fd, (const void *)(uintptr_t)b->in_ptr, sizeof(input_fd));
+			assert(input_fd == expected_import_fd);
+		}
 		out[0] = b->bridge_id == 99 ? 5 : 0;
 		return 0;
 	}
@@ -67,6 +75,31 @@ int main(void)
 	assert(v && !strcmp(v->name, "pvr") && v->version_minor == 11);
 	drmFreeVersion(v);
 	assert(drmIoctl(fd, cmd, &b) == 0);
+	{
+		char path[] = "/tmp/dpvr-surface-test-XXXXXX";
+		struct dandelion_surface_fd surface = {
+			.magic = DANDELION_SURFACE_FD_MAGIC,
+			.surface_id = 17,
+		};
+		int surface_fd = mkstemp(path);
+		int32_t input_fd = surface_fd;
+		assert(surface_fd >= 0);
+		unlink(path);
+		assert(write(surface_fd, &surface, sizeof(surface)) == sizeof(surface));
+		b.bridge_id = 11;
+		b.func_id = 0;
+		b.in_ptr = (uintptr_t)&input_fd;
+		b.in_size = sizeof(input_fd);
+		expected_import_fd = DANDELION_SURFACE_FD_BASE + 17;
+		assert(drmIoctl(fd, cmd, &b) == 0);
+		assert(input_fd == surface_fd);
+		surface.magic = 0;
+		assert(pwrite(surface_fd, &surface, sizeof(surface), 0) == sizeof(surface));
+		expected_import_fd = surface_fd;
+		assert(drmIoctl(fd, cmd, &b) == 0);
+		expected_import_fd = -1;
+		close(surface_fd);
+	}
 	b.bridge_id = 99;
 	assert(drmIoctl(fd, cmd, &b) == -1 && errno == EFAULT);
 	tl = dpvr_open("/dev/pvr_sync", O_RDWR, 0);

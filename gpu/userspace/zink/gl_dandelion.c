@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include "redwood_gl.h"
+#include "../surface_fd.h"
 
 #define DIR_GL	"/private/var/dandelion-gl"
 #define LOG_GL	"/private/var/tmp/dandelion-gl.log"
@@ -37,12 +38,22 @@
 #define OSMESA_CONTEXT_MINOR_VERSION	0x37
 #define OSMESA_ES_PROFILE		0x38
 #define GL_UNSIGNED_BYTE		0x1401
+#define GL_EXTENSIONS			0x1f03
+#define GL_TEXTURE_2D			0x0de1
+#define GL_TEXTURE_TILING_EXT		0x9580
+#define GL_LINEAR_TILING_EXT		0x9585
+#define GL_HANDLE_TYPE_OPAQUE_FD_EXT	0x9586
+#define GL_BGRA8_EXT			0x93a1
 #define WINDOW				16
 
 typedef struct osmesa_context *OSMesaContext;
 extern OSMesaContext OSMesaCreateContextAttribs(const int *attributes, OSMesaContext share);
 extern unsigned char OSMesaMakeCurrent(OSMesaContext context, void *buffer, unsigned type, int width, int height);
 extern void OSMesaDestroyContext(OSMesaContext context);
+extern void (*OSMesaGetProcAddress(const char *name))(void);
+extern const unsigned char *glGetString(unsigned name);
+extern unsigned glGetError(void);
+extern void glTexParameteri(unsigned target, unsigned pname, int value);
 
 /*
  * The window server starts before the kernel has the GPU up (dgpu=6, about 35 s
@@ -292,7 +303,64 @@ redwood_gl_library(void)
 int
 redwood_gl_surface_texture(struct redwood_gl *gl, uint32_t surface)
 {
-	(void)gl;
-	(void)surface;
-	return 0;
+	IOSurfaceRef io_surface;
+	const char *extensions;
+	struct dandelion_surface_fd descriptor = {
+		.magic = DANDELION_SURFACE_FD_MAGIC,
+		.surface_id = surface,
+	};
+	char path[] = "/private/var/tmp/dandelion-surface-XXXXXX";
+	unsigned memory = 0;
+	int fd;
+	unsigned error;
+	void (*create_memory)(int, unsigned *);
+	void (*delete_memory)(int, const unsigned *);
+	void (*import_fd)(unsigned, uint64_t, unsigned, int);
+	void (*texture_storage)(unsigned, int, unsigned, int, int, unsigned, uint64_t);
+
+	if (gl == NULL || surface == 0 || surface >= DANDELION_SURFACE_ID_LIMIT)
+		return 0;
+	extensions = (const char *)glGetString(GL_EXTENSIONS);
+	if (extensions == NULL || strstr(extensions, "GL_EXT_memory_object_fd") == NULL)
+		return 0;
+	create_memory = (void (*)(int, unsigned *))OSMesaGetProcAddress("glCreateMemoryObjectsEXT");
+	delete_memory = (void (*)(int, const unsigned *))OSMesaGetProcAddress("glDeleteMemoryObjectsEXT");
+	import_fd = (void (*)(unsigned, uint64_t, unsigned, int))OSMesaGetProcAddress("glImportMemoryFdEXT");
+	texture_storage = (void (*)(unsigned, int, unsigned, int, int, unsigned, uint64_t))
+	    OSMesaGetProcAddress("glTexStorageMem2DEXT");
+	if (!create_memory || !delete_memory || !import_fd || !texture_storage)
+		return 0;
+	io_surface = IOSurfaceLookup(surface);
+	if (io_surface == NULL)
+		return 0;
+	if (IOSurfaceGetPlaneCount(io_surface) != 0 ||
+	    IOSurfaceGetBytesPerElement(io_surface) != 4) {
+		CFRelease(io_surface);
+		return 0;
+	}
+	fd = mkstemp(path);
+	if (fd < 0) {
+		CFRelease(io_surface);
+		return 0;
+	}
+	unlink(path);
+	if (write(fd, &descriptor, sizeof(descriptor)) != sizeof(descriptor)) {
+		close(fd);
+		CFRelease(io_surface);
+		return 0;
+	}
+	create_memory(1, &memory);
+	import_fd(memory, IOSurfaceGetAllocSize(io_surface),
+	    GL_HANDLE_TYPE_OPAQUE_FD_EXT, fd);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_LINEAR_TILING_EXT);
+	texture_storage(GL_TEXTURE_2D, 1, GL_BGRA8_EXT,
+	    (int)IOSurfaceGetWidth(io_surface), (int)IOSurfaceGetHeight(io_surface), memory, 0);
+	error = glGetError();
+	delete_memory(1, &memory);
+	CFRelease(io_surface);
+	if (error != 0) {
+		dprintf(2, "surface %u: external memory failed, GL error %#x\n", surface, error);
+		return 0;
+	}
+	return 1;
 }

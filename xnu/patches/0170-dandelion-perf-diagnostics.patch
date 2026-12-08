@@ -1,0 +1,265 @@
+diff --git a/bsd/dev/dandelion_gpu.c b/bsd/dev/dandelion_gpu.c
+--- a/bsd/dev/dandelion_gpu.c
++++ b/bsd/dev/dandelion_gpu.c
+@@ -25,6 +25,8 @@
+  *   dgpu_freq=<khz>    initial MFGPLL frequency in kHz (default 400000; safe at boot VCORE)
+  *   dgpu_cg_clr=0|1    clear mfg_cfg@13ffe000 CG bits [3:0] after MTCMOS on (default 1)
+  *   dgpu_clk26m=1      skip MFGPLL and keep mfg_sel on clk26m (26 MHz safe fallback)
++ *   dgpu_delay_ms=N    wait N ms after mounting root before powering on (default 0)
++ *   dgpu_clocks=1     enable the read-only kern.dandelion_clocks snapshot
+  *
+  * Log lines all begin "DANDELION GPU:"; sysctl kern.dandelion_gpu holds the
+  * last state line for user space.
+@@ -80,6 +82,7 @@
+ 
+ #define TOPCKGEN_PA             0x10000000u
+ #define INFRACFG_AO_PA          0x10001000u
++#define DVFSRC_PA               0x10012000u
+ #define SPM_PA                  0x10006000u
+ #define APMIXED_PA              0x1000c000u
+ #define MFG_DOMA_PA             0x13000000u
+@@ -104,6 +107,7 @@
+ /* ---- TOPCKGEN mfg_sel [JK clk-mt6765.c] ----------------------------------------------------------------- */
+ 
+ #define CLK_CFG_UPDATE          0x004u  /* bit 4: mfg_sel update */
++#define CLK_CFG_0               0x040u  /* memory and AXI muxes */
+ #define CLK_CFG_1               0x050u  /* [1:0]: mfg_sel (0=clk26m, 1=mfgpll_ck), [7]: PDN */
+ #define CLK_CFG_1_SET           0x054u
+ #define CLK_CFG_1_CLR           0x058u
+@@ -113,6 +117,10 @@
+ #define MFG_SEL_PDN             (1u << 7)
+ #define MFG_SEL_UPD_BIT         (1u << 4)
+ 
++/* MT6765 DVFSRC layout, drivers/soc/mediatek/mtk-dvfsrc.c. */
++#define DVFSRC_BASIC_CONTROL    0x000u
++#define DVFSRC_LEVEL            0x0dcu  /* current OPP one-hot [31:16], target [15:0] */
++
+ /* ---- SPM MTCMOS & INFRACFG_AO bus protect [JK clk-mt6765-pg.c] ------------------------------------------ */
+ 
+ #define SPM_POWERON_CONFIG_EN   0x000u
+@@ -230,6 +238,7 @@
+ static uint32_t dgpu_cg_clr = 1u;
+ static uint32_t dgpu_apm = 1u;   /* the stock driver's MTK_USE_HW_APM settings */
+ static uint32_t dgpu_clk26m;
++static uint32_t dgpu_delay_ms;
+ static char     dgpu_fw_dir[96] = DGPU_FW_DIR_DEFAULT;
+ static char     dgpu_state_str[192] = "off";
+ 
+@@ -239,6 +248,7 @@
+ static vm_offset_t va_apmixed;
+ static vm_offset_t va_mfgcfg;
+ static vm_offset_t va_rgx;
++static vm_offset_t va_dvfsrc;
+ 
+ static uint64_t hw_pbvnc;
+ 
+@@ -306,9 +316,8 @@
+ }
+ 
+ static uint32_t
+-mfgpll_read_khz(void)
++mfgpll_khz(uint32_t con1)
+ {
+-	uint32_t con1 = rd32(va_apmixed, MFGPLL_CON1);
+ 	uint32_t dds = con1 & 0x3fffffu;
+ 	uint32_t pow = (con1 >> POST_DIV_SHIFT) & 0x7u;
+ 	uint64_t khz = (((((uint64_t)dds * 10u + 5u) * GPUPLL_FIN_MHZ) >> 14) / (1ULL << pow)) * 100u;
+@@ -316,6 +325,52 @@
+ 	return (uint32_t)khz;
+ }
+ 
++static int
++sysctl_dandelion_clocks SYSCTL_HANDLER_ARGS
++{
++	if (!va_dvfsrc) {
++		return ENXIO;
++	}
++
++	uint32_t basic = rd32(va_dvfsrc, DVFSRC_BASIC_CONTROL);
++	uint32_t level = rd32(va_dvfsrc, DVFSRC_LEVEL);
++	uint32_t current = level >> 16;
++	uint32_t topck0 = rd32(va_topck, CLK_CFG_0);
++	uint32_t topck1 = rd32(va_topck, CLK_CFG_1);
++	uint32_t pll0 = rd32(va_apmixed, MFGPLL_CON0);
++	uint32_t pll1 = rd32(va_apmixed, MFGPLL_CON1);
++	uint32_t pll3 = rd32(va_apmixed, MFGPLL_CON3);
++	uint32_t mfg_parent = topck1 & MFG_SEL_MASK;
++	uint32_t mfg_khz = 0;
++	int dram_opp = -1;
++	char snapshot[256];
++
++	/* DRAM performance level per combined OPP on MT6765 (2 is lowest). */
++	static const uint8_t dram_opps[] = {
++		0, 0, 0, 0, 1, 0, 1, 1, 1, 2, 1, 2, 1, 2, 2, 2,
++	};
++	if ((basic & 1u) && current && !(current & (current - 1))) {
++		dram_opp = dram_opps[__builtin_ctz(current)];
++	}
++	if (!(topck1 & MFG_SEL_PDN)) {
++		if (mfg_parent == MFG_SEL_CLK26M) {
++			mfg_khz = 26000;
++		} else if (mfg_parent == MFG_SEL_MFGPLL && (pll0 & PLL_EN) &&
++		    (pll3 & (PLL_PWR_ON | PLL_ISO_EN)) == PLL_PWR_ON) {
++			mfg_khz = mfgpll_khz(pll1);
++		}
++	}
++
++	int len = snprintf(snapshot, sizeof(snapshot),
++	    "dvfsrc_basic=0x%08x dvfsrc_level=0x%08x dram_opp=%d "
++	    "clk_cfg_0=0x%08x clk_cfg_1=0x%08x mfg_configured_khz=%u mfgpll_con1=0x%08x",
++	    basic, level, dram_opp, topck0, topck1, mfg_khz, pll1);
++	return SYSCTL_OUT(req, snapshot, (size_t)len + 1);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, dandelion_clocks, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_dandelion_clocks, "A", "MT6765 DRAM operating point and GPU clock setup");
++
+ static void
+ mfg_clock_enable(void)
+ {
+@@ -359,7 +414,7 @@
+ 
+ 	LOG("MFGPLL enabled: CON0=0x%08x CON1=0x%08x CON3=0x%08x (~%u kHz) CLK_CFG_1=0x%08x",
+ 	    rd32(va_apmixed, MFGPLL_CON0), rd32(va_apmixed, MFGPLL_CON1),
+-	    rd32(va_apmixed, MFGPLL_CON3), mfgpll_read_khz(), rd32(va_topck, CLK_CFG_1));
++	    rd32(va_apmixed, MFGPLL_CON3), mfgpll_khz(rd32(va_apmixed, MFGPLL_CON1)), rd32(va_topck, CLK_CFG_1));
+ }
+ 
+ static bool
+@@ -729,8 +784,9 @@
+ static void
+ dgpu_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	/* Let the other bring-ups reach the on-disk log first, in case this hangs the SoC. */
+-	sleep_ms(15000);
++	if (dgpu_delay_ms) {
++		sleep_ms(dgpu_delay_ms);
++	}
+ 	LOG("starting power-on");
+ 	if (dgpu_stage1_power_and_probe() && dgpu_lvl >= DGPU_LVL_FWPARSE) {
+ 		/* informational: reads <fw dir>/rgx.fw, which may be another DDK version */
+@@ -749,6 +805,7 @@
+ {
+ 	static bool started;
+ 	thread_t th;
++	uint32_t clocks = 0;
+ 
+ 	if (started) {
+ 		return;
+@@ -761,6 +818,8 @@
+ 	(void)PE_parse_boot_argn("dgpu_cg_clr", &dgpu_cg_clr, sizeof(dgpu_cg_clr));
+ 	(void)PE_parse_boot_argn("dgpu_apm", &dgpu_apm, sizeof(dgpu_apm));
+ 	(void)PE_parse_boot_argn("dgpu_clk26m", &dgpu_clk26m, sizeof(dgpu_clk26m));
++	(void)PE_parse_boot_argn("dgpu_delay_ms", &dgpu_delay_ms, sizeof(dgpu_delay_ms));
++	(void)PE_parse_boot_argn("dgpu_clocks", &clocks, sizeof(clocks));
+ 	(void)PE_parse_boot_argn("dgpu_fw", dgpu_fw_dir, sizeof(dgpu_fw_dir));
+ 
+ 	LOG("dgpu=%u: freq=%u kHz clk26m=%u cg_clr=%u fw=%s",
+@@ -777,6 +836,12 @@
+ 		dgpu_set_state("mmio map failed");
+ 		return;
+ 	}
++	if (clocks) {
++		va_dvfsrc = ml_io_map(DVFSRC_PA, 0x1000);
++		if (!va_dvfsrc) {
++			LOG("DVFSRC mapping failed");
++		}
++	}
+ 
+ 	if (kernel_thread_start(dgpu_thread, NULL, &th) == KERN_SUCCESS) {
+ 		thread_deallocate(th);
+diff --git a/bsd/dev/dandelion_msdc.c b/bsd/dev/dandelion_msdc.c
+--- a/bsd/dev/dandelion_msdc.c
++++ b/bsd/dev/dandelion_msdc.c
+@@ -48,7 +48,6 @@
+ extern void dandelion_touch_init(void); /* bsd/dev/dandelion_touch.c (0130), boot-arg dtouch=1 */
+ extern void dandelion_wmt_init(void);   /* bsd/dev/dandelion_wmt.c (0127), boot-arg dwifi=, default off */
+ 
+-extern void dandelion_gpu_init(void);   /* bsd/dev/dandelion_gpu.c (0141), boot-arg dgpu=, default off */
+ 
+ extern void fbcon_stage53_progress(const char *);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+@@ -1220,8 +1219,6 @@
+ 	dandelion_wmt_init();
+ 	/* Novatek NT36525B touch (bsd/dev/dandelion_touch.c): nothing unless dtouch=1. */
+ 	dandelion_touch_init();
+-	/* PowerVR GE8320 (bsd/dev/dandelion_gpu.c): nothing unless dgpu=N. */
+-	dandelion_gpu_init();
+ 	if (dm.nsectors < 4 * MSDC_LOG_AREA) {
+ 		return;
+ 	}
+diff --git a/bsd/dev/dandelion_usb.c b/bsd/dev/dandelion_usb.c
+--- a/bsd/dev/dandelion_usb.c
++++ b/bsd/dev/dandelion_usb.c
+@@ -381,18 +381,18 @@
+ 	}
+ }
+ 
+-static void
++static bool
+ handle_ep1_rx(void)
+ {
+ 	uint16_t csr = rd16(MUSB_RXCSR(1));
+ 	if (!(csr & MUSB_RXCSR_RXPKTRDY)) {
+-		return;
++		return false;
+ 	}
+ 	uint16_t cnt = rd16(MUSB_RXCOUNT(1)) & 0x1fff;
+ 	uint32_t room = (rx_tail + RX_RING_SIZE - rx_head - 1) % RX_RING_SIZE;
+ 	uint8_t tmp[512];
+ 	if (cnt > room) {
+-		return;         /* the packet stays: the PC is held off until read */
++		return false;   /* the packet stays: the PC is held off until read */
+ 	}
+ 	uint16_t read_len = cnt > sizeof(tmp) ? sizeof(tmp) : cnt;
+ 	fifo_read(1, tmp, read_len);
+@@ -403,7 +403,7 @@
+ 		rx_ring[rx_head] = tmp[i];
+ 		rx_head = (rx_head + 1) % RX_RING_SIZE;
+ 	}
+-	wakeup(&rx_wait_chan);
++	return true;
+ }
+ 
+ static void
+@@ -434,8 +434,13 @@
+ 	if ((intrtx & (1u << 0)) || (rd16(MUSB_CSR0(0)) & MUSB_CSR0_RXPKTRDY)) {
+ 		handle_ep0();
+ 	}
+-	if (rd16(MUSB_RXCSR(1)) & MUSB_RXCSR_RXPKTRDY) {
+-		handle_ep1_rx();
++	/* Drain ready packets, with a bound so a continuous stream cannot starve TX. */
++	unsigned packets = 0;
++	while (packets < 32 && handle_ep1_rx()) {
++		packets++;
++	}
++	if (packets) {
++		wakeup(&rx_wait_chan);
+ 	}
+ 	if (usb_cfg != 0 && !(rd16(MUSB_TXCSR(1)) & MUSB_TXCSR_TXPKTRDY)) {
+ 		wakeup(&tx_wait_chan);
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -404,6 +404,9 @@
+ #if XNU_TARGET_OS_OSX
+ /* hook called after root is mounted XXX temporary hack */
+ void (*mountroot_post_hook)(void);
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++extern void dandelion_gpu_init(void);
++#endif
+ void (*unmountroot_pre_hook)(void);
+ #endif
+ void set_rootvnode(vnode_t);
+@@ -1301,6 +1304,11 @@
+ 	}
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	/* The root is ready for the PowerVR firmware lookup. */
++	dandelion_gpu_init();
++#endif
++
+ #if 0 /* not yet */
+ 	consider_zone_gc(FALSE);
+ #endif

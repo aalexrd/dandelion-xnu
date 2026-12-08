@@ -23,6 +23,7 @@
 
 #include "dpvr_shim.h"
 #include "dandelion_pvr_abi.h"
+#include "surface_fd.h"
 
 /* IOKit, declared here: the iOS SDK does not ship its headers */
 typedef unsigned int dpvr_port_t;
@@ -403,13 +404,38 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 {
 	uint64_t err = 0;
 	uint32_t count = 1;
+	struct dandelion_pvr_bridge local;
+	void *input = NULL;
 
 	/* DRM_IOCTL_SRVKM_CMD; its struct matches dandelion_pvr_bridge */
 	if (!is_device(fd) || ((request >> 8) & 0xff) != 'd' || (request & 0xff) != 0x40)
 		return fail(ENOTTY);
+	local = *(struct dandelion_pvr_bridge *)arg;
+	/* DDK 1.11 DMA_BUF import, whose packed input starts with the fd. */
+	if (local.bridge_id == 11 && local.func_id == 0 &&
+	    local.in_size >= sizeof(int32_t) && local.in_size <= 256) {
+		int32_t source_fd;
+		struct dandelion_surface_fd surface;
+
+		memcpy(&source_fd, (const void *)(uintptr_t)local.in_ptr, sizeof(source_fd));
+		if (pread(source_fd, &surface, sizeof(surface), 0) == sizeof(surface) &&
+		    surface.magic == DANDELION_SURFACE_FD_MAGIC && surface.reserved == 0 &&
+		    surface.surface_id > 0 && surface.surface_id < DANDELION_SURFACE_ID_LIMIT) {
+			input = malloc(local.in_size);
+			if (input == NULL)
+				return fail(ENOMEM);
+			memcpy(input, (const void *)(uintptr_t)local.in_ptr, local.in_size);
+			int32_t token = (int32_t)(DANDELION_SURFACE_FD_BASE + surface.surface_id);
+			memcpy(input, &token, sizeof(token));
+			local.in_ptr = (uintptr_t)input;
+		}
+	}
 	if (IOConnectCallMethod(devices[fd - DEVICE_BASE], kDandelionPVRBridge, NULL, 0,
-	    arg, sizeof(struct dandelion_pvr_bridge), &err, &count, NULL, NULL) != 0 || err != 0)
+	    &local, sizeof(local), &err, &count, NULL, NULL) != 0 || err != 0) {
+		free(input);
 		return fail(EFAULT);
+	}
+	free(input);
 	return 0;
 }
 

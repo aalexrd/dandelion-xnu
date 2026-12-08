@@ -1,0 +1,132 @@
+diff --git a/dandelion_ddk/port/env/dgpu_os.h b/dandelion_ddk/port/env/dgpu_os.h
+--- a/dandelion_ddk/port/env/dgpu_os.h
++++ b/dandelion_ddk/port/env/dgpu_os.h
+@@ -46,6 +46,7 @@
+ 
+ /* wired, zeroed, write-combined pages that the GPU can address */
+ void *dgpu_host_pages_alloc(unsigned long long size, unsigned long long contig_align);
++void *dgpu_host_surface_pages(unsigned int surface_id, unsigned long long *size);
+ void dgpu_host_pages_free(void *pages);
+ void *dgpu_host_pages_kva(void *pages);
+ unsigned long long dgpu_host_pages_phys(void *pages, unsigned long long offset);
+diff --git a/dandelion_ddk/port/env/os_pmr.c b/dandelion_ddk/port/env/os_pmr.c
+--- a/dandelion_ddk/port/env/os_pmr.c
++++ b/dandelion_ddk/port/env/os_pmr.c
+@@ -168,7 +168,42 @@
+ 		const IMG_CHAR pszName[DEVMEM_ANNOTATION_MAX_LEN], PMR **ppsPMRPtr,
+ 		IMG_DEVMEM_SIZE_T *puiSize, IMG_DEVMEM_ALIGN_T *puiAlign)
+ {
+-	return PVRSRV_ERROR_NOT_SUPPORTED;
++	/* The userspace shim passes a tagged IOSurface ID in place of a dma-buf fd. */
++	const IMG_UINT32 surface_fd_base = 0x42000000u;
++	IMG_UINT32 surface_id = (IMG_UINT32)fd - surface_fd_base;
++	IMG_UINT32 mapping = 0;
++	IMG_UINT64 size = 0;
++	DGPU_PMR *p;
++	PVRSRV_ERROR error;
++	PHYS_HEAP *heap;
++
++	if ((IMG_UINT32)fd < surface_fd_base || surface_id == 0 || surface_id >= 4096) {
++		return PVRSRV_ERROR_NOT_SUPPORTED;
++	}
++	p = dgpu_host_alloc(sizeof(*p));
++	if (p == NULL) {
++		return PVRSRV_ERROR_OUT_OF_MEMORY;
++	}
++	p->pages = dgpu_host_surface_pages(surface_id, &size);
++	p->size = size;
++	if (p->pages == NULL) {
++		dgpu_host_free(p);
++		return PVRSRV_ERROR_BAD_MAPPING;
++	}
++	heap = psDevNode->apsPhysHeap[PVRSRV_DEVICE_PHYS_HEAP_GPU_LOCAL];
++	if (heap == NULL) {
++		heap = psDevNode->apsPhysHeap[PVRSRV_DEVICE_PHYS_HEAP_CPU_LOCAL];
++	}
++	error = PMRCreatePMR(psDevNode, heap, size, size, 1, 1, &mapping,
++	    OSGetPageShift(), (PMR_FLAGS_T)(uiFlags & PVRSRV_MEMALLOCFLAGS_PMRFLAGSMASK),
++	    "IOSurface", &gsFuncTab, p, PMR_TYPE_DMABUF, ppsPMRPtr, 0);
++	if (error != PVRSRV_OK) {
++		Finalize(p);
++		return error;
++	}
++	*puiSize = size;
++	*puiAlign = 1u << OSGetPageShift();
++	return PVRSRV_OK;
+ }
+ 
+ PVRSRV_ERROR PhysmemImportSparseDmaBuf(CONNECTION_DATA *psConnection, PVRSRV_DEVICE_NODE *psDevNode,
+diff --git a/iokit/Kernel/dandelion_pvr.cpp b/iokit/Kernel/dandelion_pvr.cpp
+--- a/iokit/Kernel/dandelion_pvr.cpp
++++ b/iokit/Kernel/dandelion_pvr.cpp
+@@ -13,6 +13,7 @@
+ #include <mach/vm_param.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/systm.h>
++#include "arm/SweetSurface.h"
+ 
+ #include "../../dandelion_ddk/port/env/dgpu_os.h"
+ #include "../../dandelion_ddk/port/env/dgpu_api.h"
+@@ -290,7 +291,8 @@
+ /* ---- GPU memory ------------------------------------------------------- */
+ 
+ struct dgpu_pages {
+-	IOBufferMemoryDescriptor *md;
++	IOMemoryDescriptor *md;
++	SweetSurface *surface;
+ 	IOMemoryMap *map;	/* kernel write-combined view */
+ };
+ 
+@@ -329,6 +331,42 @@
+ 	return p;
+ }
+ 
++/*
++ * An imported PMR holds the surface itself, so wrapped client memory remains
++ * prepared and its physical pages remain valid until the GPU releases it.
++ */
++extern "C" void *
++dgpu_host_surface_pages(unsigned int surface_id, unsigned long long *size)
++{
++	SweetSurface *surface = sweet_surface_copy(surface_id);
++	if (surface == NULL) {
++		return NULL;
++	}
++	if (surface->memory == NULL || surface->clientReadOnly ||
++	    surface->allocSize == 0 || (surface->allocSize & PAGE_MASK) != 0) {
++		surface->release();
++		return NULL;
++	}
++
++	struct dgpu_pages *p = (struct dgpu_pages *)dgpu_host_alloc(sizeof(*p));
++	if (p == NULL) {
++		surface->release();
++		return NULL;
++	}
++	p->surface = surface;
++	p->md = surface->memory;
++	p->md->retain();
++	p->map = p->md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | surface->mapCache);
++	if (p->map == NULL) {
++		p->md->release();
++		surface->release();
++		dgpu_host_free(p);
++		return NULL;
++	}
++	*size = surface->allocSize;
++	return p;
++}
++
+ extern "C" void
+ dgpu_host_pages_free(void *pages)
+ {
+@@ -336,6 +374,9 @@
+ 
+ 	p->map->release();
+ 	p->md->release();
++	if (p->surface != NULL) {
++		p->surface->release();
++	}
+ 	dgpu_host_free(p);
+ }
+ 

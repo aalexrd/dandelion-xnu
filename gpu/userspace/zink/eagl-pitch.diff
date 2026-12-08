@@ -1,0 +1,31 @@
+--- a/userland/src/eagl.c
++++ b/userland/src/eagl.c
+@@ -348,6 +348,8 @@
+  * Boot-arg glblit=0: the surface's memory, as before.
+  */
+ static int blit_targets = 1;
++/* a surface that is only sampled, as the GPU's memory too (boot-arg glshare=1): not tried on this GPU */
++static int share_sampled;
+ /*
+  * A frame that is handed to the display must have been drawn. The display's driver waits for
+  * the GPU itself before it puts a surface on the panel, on a thread of its own, and says so in
+@@ -627,9 +629,10 @@
+ {
+ 	IOSurfaceRef surface = image->surface;
+ 
+-	if (!share_surfaces || image->invert || image->alpha_first || image->format != GL_BGRA || image->type != GL_UNSIGNED_BYTE ||
++	if (!share_surfaces || !share_sampled || image->invert || image->alpha_first || image->format != GL_BGRA || image->type != GL_UNSIGNED_BYTE ||
+ 	    image->plane != 0 || (size_t)image->width != IOSurfaceGetWidth(surface) ||
+ 	    (size_t)image->height != IOSurfaceGetHeight(surface) ||
++	    IOSurfaceGetBytesPerRow(surface) != (size_t)image->width * 4 ||
+ 	    !redwood_gl_surface_texture(e->gl, IOSurfaceGetID(surface))) {
+ 		e->refused++;
+ 		return false;
+@@ -4168,6 +4171,7 @@
+ 		}
+ 		share_surfaces = strstr(arguments, "glcopy=1") == NULL;
+ 		blit_targets = strstr(arguments, "glblit=0") == NULL;
++		share_sampled = strstr(arguments, "glshare=1") != NULL;
+ 		sync_frames = strstr(arguments, "glsync=0") == NULL;
+ 		if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {
+ 			wait_for_frames = 0;

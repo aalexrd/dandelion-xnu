@@ -56,6 +56,22 @@ diff --git a/dandelion_ddk/port/env/os_pmr.c b/dandelion_ddk/port/env/os_pmr.c
  }
  
  PVRSRV_ERROR PhysmemImportSparseDmaBuf(CONNECTION_DATA *psConnection, PVRSRV_DEVICE_NODE *psDevNode,
+diff --git a/dandelion_ddk/port/env/os_sys.c b/dandelion_ddk/port/env/os_sys.c
+--- a/dandelion_ddk/port/env/os_sys.c
++++ b/dandelion_ddk/port/env/os_sys.c
+@@ -172,8 +172,10 @@
+ 
+ PVRSRV_ERROR OSInitEnvData(void) { return PVRSRV_OK; }
+ void OSDeInitEnvData(void) {}
+-PVRSRV_ERROR OSPlatformBridgeInit(void) { return PVRSRV_OK; }
+-PVRSRV_ERROR OSPlatformBridgeDeInit(void) { return PVRSRV_OK; }
++PVRSRV_ERROR InitDMABUFBridge(void);
++PVRSRV_ERROR DeinitDMABUFBridge(void);
++PVRSRV_ERROR OSPlatformBridgeInit(void) { return InitDMABUFBridge(); }
++PVRSRV_ERROR OSPlatformBridgeDeInit(void) { return DeinitDMABUFBridge(); }
+ 
+ PVRSRV_ERROR OSConnectionPrivateDataInit(IMG_HANDLE *phOsPrivateData, void *pvOSData)
+ {
 diff --git a/iokit/Kernel/dandelion_pvr.cpp b/iokit/Kernel/dandelion_pvr.cpp
 --- a/iokit/Kernel/dandelion_pvr.cpp
 +++ b/iokit/Kernel/dandelion_pvr.cpp

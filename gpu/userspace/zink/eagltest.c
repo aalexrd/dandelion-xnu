@@ -9,8 +9,10 @@
 #include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 /*
@@ -90,10 +92,16 @@ static int draw(id context, int w, int h, int frames)
 	IOSurfaceRef s = surface(w, h);
 	unsigned texture, framebuffer;
 
+	/* a known pattern: what is left of it is what the GPU did not write */
+	IOSurfaceLock(s, 0, NULL);
+	memset(IOSurfaceGetBaseAddress(s), 0x5a, IOSurfaceGetAllocSize(s));
+	IOSurfaceUnlock(s, 0, NULL);
 	glGenTextures(1, &texture);
 	glBindTexture(0x0de1, texture);
+	double attach_start = now();
 	BOOL attached = ((BOOL (*)(id, SEL, unsigned long, IOSurfaceRef, BOOL))objc_msgSend)(context,
 	    sel_registerName("attachImage:toCoreSurface:invertedRender:"), 0x0de1, s, NO);
+	printf("attach took %.1f ms\n", (now() - attach_start) * 1000);
 	if (!attached) {
 		printf("FAILED: the surface was not attached\n");
 		return 1;
@@ -113,7 +121,7 @@ static int draw(id context, int w, int h, int frames)
 	}
 	double each = (now() - start) / frames;
 
-	int red = 0, background = 0;
+	int red = 0, background = 0, untouched = 0, zero = 0;
 	IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
 	const unsigned char *base = IOSurfaceGetBaseAddress(s);
 	for (int y = 0; y < h; y++) {
@@ -121,14 +129,55 @@ static int draw(id context, int w, int h, int frames)
 
 		for (int x = 0; x < w; x++, p += 4) {
 			red += p[0] == 0 && p[1] == 0 && p[2] == 255 && p[3] == 255;
+			untouched += *(const uint32_t *)p == 0x5a5a5a5a;
+			zero += *(const uint32_t *)p == 0;
 			background += p[0] == 153 && p[1] == 102 && p[2] == 51 && p[3] == 255;
 		}
 	}
+	if (red + background != w * h) {
+		size_t row = IOSurfaceGetBytesPerRow(s);
+
+		printf("%d untouched, %d zero; alloc %zu, row %zu; pixels at rows 0, h/2, h-1:\n",
+		    untouched, zero, IOSurfaceGetAllocSize(s), row);
+		for (int y = 0; y < h; y += y < h / 2 ? h / 2 : h / 2 - 1) {
+			for (int x = 0; x < 8; x++) {
+				printf(" %08x", ((const uint32_t *)(base + y * row))[x * (w / 8)]);
+			}
+			printf("\n");
+		}
+	}
 	IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
-	printf("%dx%d: %d red (about %d), %d background, %d other; error 0x%x; %.1f ms a frame\n", w, h,
-	    red, w * h / 8, background, w * h - red - background, glGetError(), each * 1000);
+	const unsigned char *corner = base;
+	const unsigned char *center = base + (h / 2) * IOSurfaceGetBytesPerRow(s) + (w / 2) * 4;
+	printf("%dx%d: %d red (about %d), %d background, %d other; corner %u,%u,%u,%u center %u,%u,%u,%u; error 0x%x; %.1f ms a frame\n", w, h,
+	    red, w * h / 8, background, w * h - red - background,
+	    corner[0], corner[1], corner[2], corner[3], center[0], center[1], center[2], center[3],
+	    glGetError(), each * 1000);
+	/*
+	 * The surface is mapped cached for the CPU: read all of it, let the GPU write
+	 * it again, and look for pixels of the time before.
+	 */
+	int stale = 0;
+	for (int i = 0; i < 40; i++) {
+		uint32_t want = i & 1 ? 0xffff00ff : 0xff00ff00;
+
+		glClearColor(i & 1, !(i & 1), i & 1, 1.0f);
+		glClear(0x4000);
+		glFlush();
+		IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
+		for (int y = 0; y < h; y++) {
+			const uint32_t *p = (const uint32_t *)(base + y * IOSurfaceGetBytesPerRow(s));
+
+			for (int x = 0; x < w; x++) {
+				stale += p[x] != want;
+			}
+		}
+		IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+	}
+	printf("%dx%d: 40 frames read back to back, %d wrong pixels\n", w, h, stale);
+	glClearColor(0.2f, 0.4f, 0.6f, 1.0f);
 	CFRelease(s);
-	return red < w * h / 10 || red + background != w * h;
+	return red < w * h / 10 || red + background != w * h || stale != 0;
 }
 
 /* the layer writes to a file (a launchd job has no standard error): show what this run added */
@@ -161,6 +210,10 @@ int main(int argc, char **argv)
 	}
 	atexit(show_log);
 	setvbuf(stdout, NULL, _IONBF, 0);
+	if (argc > 2 && setenv("ZINK_VULKAN_LIBRARY", argv[2], 1) != 0) {
+		perror("setenv ZINK_VULKAN_LIBRARY");
+		return 1;
+	}
 	if (!dlopen("/System/Library/Frameworks/OpenGLES.framework/OpenGLES", RTLD_NOW) || !dlopen(argc > 1 ? argv[1] : "/private/var/dandelion-gl/libdandelion-gl.dylib", RTLD_NOW)) {
 		printf("FAILED: %s\n", dlerror());
 		return 1;
@@ -219,6 +272,7 @@ int main(int argc, char **argv)
 	    IOSurfaceGetBulkAttachments(bare, attachments, &size));
 
 	int failed = draw(context, 64, 64, 1);
+	failed += draw(context, 100, 64, 1);	/* rows longer than the picture */
 	failed += draw(context, 828, 1792, 3);	/* the screen's canvas */
 	printf(failed ? "FAILED\n" : "ALL PASS\n");
 	return failed != 0;

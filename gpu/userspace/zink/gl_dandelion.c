@@ -4,7 +4,8 @@
  * the off-screen interface. Takes the place of its gl_osmesa.c (after it). Built
  * first on the link line, so setup() runs before eagl.c's constructor.
  *
- * IOSurfaces are not shared with the GPU yet: every one is copied.
+ * An IOSurface can be the GPU's own memory (redwood_gl_surface_texture()): a
+ * frame is then copied into it by the GPU, and the CPU does not read it back.
  */
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurfaceRef.h>
@@ -49,6 +50,7 @@
 typedef struct osmesa_context *OSMesaContext;
 extern OSMesaContext OSMesaCreateContextAttribs(const int *attributes, OSMesaContext share);
 extern unsigned char OSMesaMakeCurrent(OSMesaContext context, void *buffer, unsigned type, int width, int height);
+extern OSMesaContext OSMesaGetCurrentContext(void);
 extern void OSMesaDestroyContext(OSMesaContext context);
 extern void (*OSMesaGetProcAddress(const char *name))(void);
 extern const unsigned char *glGetString(unsigned name);
@@ -241,7 +243,8 @@ setup(void)
 	}
 	dprintf(2, "---- %s[%d]: dandelion GL\n", getprogname(), getpid());
 	setenv("GALLIUM_DRIVER", "zink", 1);
-	setenv("ZINK_VULKAN_LIBRARY", DIR_GL "/libvulkan_powervr_mesa.dylib", 1);
+	if (getenv("ZINK_VULKAN_LIBRARY") == NULL)
+		setenv("ZINK_VULKAN_LIBRARY", DIR_GL "/libvulkan_powervr_mesa.dylib", 1);
 	setenv("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 1);
 	setenv("MESA_VK_ABORT_ON_DEVICE_LOSS", "0", 1);
 	if (strcmp(getprogname(), "backboardd") == 0) {
@@ -294,6 +297,22 @@ redwood_gl_destroy(struct redwood_gl *gl)
 	free(gl);
 }
 
+static int
+has_extension(const char *extensions, const char *name)
+{
+	size_t length = strlen(name);
+	const char *at = extensions;
+
+	while ((at = strstr(at, name)) != NULL) {
+		if ((at == extensions || at[-1] == ' ') &&
+		    (at[length] == ' ' || at[length] == '\0')) {
+			return 1;
+		}
+		at += length;
+	}
+	return 0;
+}
+
 const char *
 redwood_gl_library(void)
 {
@@ -313,6 +332,10 @@ redwood_gl_surface_texture(struct redwood_gl *gl, uint32_t surface)
 	unsigned memory = 0;
 	int fd;
 	unsigned error;
+	int has_memory_object, has_memory_object_fd;
+	const unsigned char *(*get_string)(unsigned);
+	unsigned (*get_error)(void);
+	void (*texture_parameter)(unsigned, unsigned, int);
 	void (*create_memory)(int, unsigned *);
 	void (*delete_memory)(int, const unsigned *);
 	void (*import_fd)(unsigned, uint64_t, unsigned, int);
@@ -320,9 +343,25 @@ redwood_gl_surface_texture(struct redwood_gl *gl, uint32_t surface)
 
 	if (gl == NULL || surface == 0 || surface >= DANDELION_SURFACE_ID_LIMIT)
 		return 0;
-	extensions = (const char *)glGetString(GL_EXTENSIONS);
-	if (extensions == NULL || strstr(extensions, "GL_EXT_memory_object_fd") == NULL)
+	get_string = (const unsigned char *(*)(unsigned))OSMesaGetProcAddress("glGetString");
+	get_error = (unsigned (*)(void))OSMesaGetProcAddress("glGetError");
+	texture_parameter = (void (*)(unsigned, unsigned, int))OSMesaGetProcAddress("glTexParameteri");
+	if (!get_string || !get_error || !texture_parameter)
 		return 0;
+	extensions = (const char *)get_string(GL_EXTENSIONS);
+	has_memory_object = extensions != NULL && has_extension(extensions, "GL_EXT_memory_object");
+	has_memory_object_fd = extensions != NULL && has_extension(extensions, "GL_EXT_memory_object_fd");
+	if (!has_memory_object || !has_memory_object_fd) {
+		dprintf(2, "surface %u: missing GL_EXT_memory_object support (memory=%d fd=%d)\n",
+		    surface, has_memory_object, has_memory_object_fd);
+		return 0;
+	}
+	dprintf(2, "surface %u: GL context current=%p expected=%p version=%s memobj=%d fd=%d\n",
+	    surface, OSMesaGetCurrentContext(), gl->context,
+	    get_string(0x1f02) != NULL ? (const char *)get_string(0x1f02) : "(null)",
+	    has_memory_object, has_memory_object_fd);
+	for (unsigned i = 0; i < 8 && (error = get_error()) != 0; i++)
+		dprintf(2, "surface %u: clearing earlier GL error %#x\n", surface, error);
 	create_memory = (void (*)(int, unsigned *))OSMesaGetProcAddress("glCreateMemoryObjectsEXT");
 	delete_memory = (void (*)(int, const unsigned *))OSMesaGetProcAddress("glDeleteMemoryObjectsEXT");
 	import_fd = (void (*)(unsigned, uint64_t, unsigned, int))OSMesaGetProcAddress("glImportMemoryFdEXT");
@@ -334,7 +373,8 @@ redwood_gl_surface_texture(struct redwood_gl *gl, uint32_t surface)
 	if (io_surface == NULL)
 		return 0;
 	if (IOSurfaceGetPlaneCount(io_surface) != 0 ||
-	    IOSurfaceGetBytesPerElement(io_surface) != 4) {
+	    IOSurfaceGetBytesPerElement(io_surface) != 4 ||
+	    IOSurfaceGetBytesPerRow(io_surface) % 4 != 0) {
 		CFRelease(io_surface);
 		return 0;
 	}
@@ -350,17 +390,45 @@ redwood_gl_surface_texture(struct redwood_gl *gl, uint32_t surface)
 		return 0;
 	}
 	create_memory(1, &memory);
+	error = get_error();
+	if (error != 0) {
+		dprintf(2, "surface %u: memory object creation failed, GL error %#x\n", surface, error);
+		goto failed;
+	}
 	import_fd(memory, IOSurfaceGetAllocSize(io_surface),
 	    GL_HANDLE_TYPE_OPAQUE_FD_EXT, fd);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_LINEAR_TILING_EXT);
+	error = get_error();
+	if (error != 0) {
+		dprintf(2, "surface %u: external memory import failed, GL error %#x\n", surface, error);
+		goto failed;
+	}
+	fd = -1; /* GL owns the descriptor after a successful opaque-fd import. */
+	texture_parameter(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_LINEAR_TILING_EXT);
+	error = get_error();
+	if (error != 0) {
+		dprintf(2, "surface %u: linear tiling selection failed, GL error %#x\n", surface, error);
+		goto failed;
+	}
+	/*
+	 * A linear image's rows are as long as it is wide, so it is made as wide as
+	 * the surface's rows, padding included. Drawing stays in the left part;
+	 * eagl.c does not sample a padded surface (eagl-pitch.diff).
+	 */
 	texture_storage(GL_TEXTURE_2D, 1, GL_BGRA8_EXT,
-	    (int)IOSurfaceGetWidth(io_surface), (int)IOSurfaceGetHeight(io_surface), memory, 0);
-	error = glGetError();
+	    (int)(IOSurfaceGetBytesPerRow(io_surface) / 4), (int)IOSurfaceGetHeight(io_surface), memory, 0);
+	error = get_error();
+	if (error != 0) {
+		dprintf(2, "surface %u: memory-backed texture storage failed, GL error %#x\n", surface, error);
+		goto failed;
+	}
 	delete_memory(1, &memory);
 	CFRelease(io_surface);
-	if (error != 0) {
-		dprintf(2, "surface %u: external memory failed, GL error %#x\n", surface, error);
-		return 0;
-	}
 	return 1;
+
+failed:
+	if (fd >= 0)
+		close(fd);
+	delete_memory(1, &memory);
+	CFRelease(io_surface);
+	return 0;
 }

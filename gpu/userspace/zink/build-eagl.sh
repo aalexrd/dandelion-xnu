@@ -10,7 +10,8 @@ REF=https://github.com/Yousef13710/IOS-for-Merlinx	# MIT
 REF_SHA=efd7f1b
 cd "$W"
 [ -d merlinx ] || git clone -q "$REF" merlinx
-git -C merlinx checkout -q "$REF_SHA"
+git -C merlinx checkout -qf "$REF_SHA"
+git -C merlinx apply "$HERE/eagl-pitch.diff"
 R=$W/merlinx/userland
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 CC=(xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2)

@@ -1,0 +1,11 @@
+--- a/src/mesa/state_tracker/st_format.c
++++ b/src/mesa/state_tracker/st_format.c
+@@ -257,7 +257,7 @@
+    },
+    {
+       { GL_BGRA, GL_BGRA8_EXT, 0 },
+-      { DEFAULT_RGBA_FORMATS }
++      { PIPE_FORMAT_B8G8R8A8_UNORM }
+    },
+    {
+       { 3, GL_RGB, GL_RGB8, 0 },

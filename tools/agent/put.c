@@ -7,6 +7,10 @@
  *   put -cat <path>     print a file
  *   put -ls <dir>       list a directory (size and name)
  *   put -mobile <prog>  run a program as the "mobile" user, as the UI daemons do
+ *   put -sync x         write everything out to storage
+ *
+ * An installed file is flushed before put returns: what is only in memory is
+ * gone when the phone is powered off for fastboot (it came back as 0 bytes).
  */
 #include <dirent.h>
 #include <errno.h>
@@ -36,6 +40,11 @@ int main(int argc, char **argv)
 			perror(argv[2]);
 			return 1;
 		}
+		return 0;
+	}
+	if (strcmp(argv[1], "-sync") == 0) {
+		sync();
+		sleep(3);
 		return 0;
 	}
 	if (strcmp(argv[1], "-cat") == 0) {
@@ -97,25 +106,52 @@ int main(int argc, char **argv)
 		mkdir(tmp, 0755);
 	}
 	snprintf(tmp, sizeof(tmp), "%s.new", argv[2]);
-	int in = open(argv[1], O_RDONLY);
 	unlink(tmp);
-	int out = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0755);
+	struct stat st;
+	int in = -1, out = -1, moved = 0;
 
-	if (in < 0 || out < 0) {
-		perror("open");
-		return 1;
+	/* A file of the job (./name) is thrown away after: move it, if it can be. */
+	if (strncmp(argv[1], "./", 2) == 0 && stat(argv[1], &st) == 0 && S_ISREG(st.st_mode)) {
+		if (rename(argv[1], tmp) == 0) {
+			total = st.st_size;
+			moved = 1;
+		} else if (errno != EXDEV) {
+			perror("rename");
+			return 1;
+		}
 	}
-	while ((n = read(in, buf, sizeof(buf))) > 0) {
-		if (write(out, buf, (size_t)n) != n) {
+	if (!moved) {
+		in = open(argv[1], O_RDONLY);
+		out = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0755);
+		if (in < 0 || out < 0) {
+			perror("open");
+			return 1;
+		}
+		while ((n = read(in, buf, sizeof(buf))) > 0) {
+			if (write(out, buf, (size_t)n) != n) {
+				perror("write");
+				return 1;
+			}
+			total += n;
+		}
+		if (n < 0 || close(out) != 0) {
 			perror("write");
 			return 1;
 		}
-		total += n;
+		close(in);
 	}
-	if (n < 0 || close(out) != 0 || rename(tmp, argv[2]) != 0) {
+	int fd = open(tmp, O_RDONLY);
+
+	if (fd < 0 || (fcntl(fd, F_FULLFSYNC) != 0 && fsync(fd) != 0)) {
+		perror("fsync");
+		return 1;
+	}
+	close(fd);
+	if (rename(tmp, argv[2]) != 0) {
 		perror(argv[2]);
 		return 1;
 	}
+	sync();
 	printf("%s: %ld bytes\n", argv[2], total);
 	return 0;
 }

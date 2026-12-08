@@ -1,0 +1,429 @@
+diff --git a/bsd/dev/dandelion_msdc.c b/bsd/dev/dandelion_msdc.c
+index 821ce7e..a0a8ca3 100644
+--- a/bsd/dev/dandelion_msdc.c
++++ b/bsd/dev/dandelion_msdc.c
+@@ -55,6 +55,8 @@ extern void fbcon_stage53_progress(const char *);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern vm_offset_t ml_static_vtop(vm_offset_t va);
++/* bsd/miscfs/specfs/spec_vnops.c */
++extern int throttled_count[];
+ /* osfmk/arm/caches_internal.h */
+ extern void CleanPoC_DcacheRegion(vm_offset_t va, size_t length);
+ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+@@ -160,10 +162,10 @@ static struct {
+ 	bool dma;                               /* passed the boot self-test */
+ 	bool dmaw;                              /* writes too */
+ 	uint64_t writes;
+-	uint64_t rd_ops, rd_bytes, rd_dma_ops, rd_pio_ops, rd_ns;
+-	uint64_t wr_ops, wr_bytes, wr_dma_ops, wr_pio_ops, wr_ns, wr_busy_ns, wr_max_busy_us;
++	uint64_t rd_ops, rd_bytes, rd_dma_ops, rd_pio_ops, rd_ns, rd_hw_ns;
++	uint64_t wr_ops, wr_bytes, wr_dma_ops, wr_pio_ops, wr_ns, wr_hw_ns, wr_busy_ns, wr_max_busy_us;
+ 	uint64_t flushes, flush_ns, flush_max_us;
+-	uint64_t dma_retries, dma_errs, cmd23_errs;
++	uint64_t dma_retries, dma_errs, cmd23_errs, buf_map_errs, range_errs;
+ 	uint64_t log_ops, log_bytes;
+ 	uint64_t rd_hist[5], wr_hist[5];        /* <=4K, <=16K, <=64K, <=128K, >128K */
+ } dm = {
+@@ -1039,6 +1041,37 @@ msdc_hist_bucket(uint32_t count)
+ 	return 4;
+ }
+ 
++static void
++msdc_account_io(bool is_read, uint32_t count, uint64_t total_ns, uint64_t hw_ns)
++{
++	size_t hb = msdc_hist_bucket(count);
++	if (is_read) {
++		dm.rd_ops++;
++		dm.rd_bytes += count;
++		dm.rd_ns += total_ns;
++		dm.rd_hw_ns += hw_ns;
++		dm.rd_hist[hb]++;
++	} else {
++		dm.wr_ops++;
++		dm.wr_bytes += count;
++		dm.wr_ns += total_ns;
++		dm.wr_hw_ns += hw_ns;
++		dm.wr_hist[hb]++;
++	}
++}
++
++static int
++msdc_dma_rw_retry(uint64_t lba, uint32_t n, bool write)
++{
++	int error = msdc_xfer_dma(lba, n, write);
++	if (error) {
++		msdc_recover();
++		dm.dma_retries++;
++		error = msdc_xfer_dma(lba, n, write);
++	}
++	return error;
++}
++
+ static void
+ dandelion_msdc_strategy(buf_t bp)
+ {
+@@ -1057,6 +1090,7 @@ dandelion_msdc_strategy(buf_t bp)
+ 		goto done;
+ 	}
+ 	if (off > part_bytes || count > part_bytes - off) {
++		dm.range_errs++;
+ 		error = EINVAL;
+ 		goto done;
+ 	}
+@@ -1064,12 +1098,13 @@ dandelion_msdc_strategy(buf_t bp)
+ 		goto done;
+ 	}
+ 	if (buf_map(bp, &vaddr)) {
++		dm.buf_map_errs++;
+ 		error = EIO;
+ 		goto done;
+ 	}
+-	uint64_t t0 = mach_absolute_time(), ns = 0;
+-	size_t hb = msdc_hist_bucket(count);
++	uint64_t t0 = mach_absolute_time(), t_lock = 0, total_ns = 0, hw_ns = 0;
+ 	lck_mtx_lock(&dandelion_msdc_lock);
++	t_lock = mach_absolute_time();
+ 	for (uint32_t done = 0; done < count;) {
+ 		uint64_t pos = off + done;
+ 		uint32_t skip = (uint32_t)(pos % SECTOR);
+@@ -1079,12 +1114,7 @@ dandelion_msdc_strategy(buf_t bp)
+ 		uint32_t whole = (count - done) / SECTOR;
+ 		if (is_read && dm.dma && skip == 0 && whole >= 2) {
+ 			uint32_t n = MIN(whole, dm.dma_max);
+-			error = msdc_xfer_dma(lba, n, false);
+-			if (error) {
+-				msdc_recover();
+-				dm.dma_retries++;
+-				error = msdc_xfer_dma(lba, n, false);
+-			}
++			error = msdc_dma_rw_retry(lba, n, false);
+ 			if (!error) {
+ 				memcpy(vaddr + done, msdc_dma_buf, n * SECTOR);
+ 				dm.rd_dma_ops++;
+@@ -1124,12 +1154,7 @@ dandelion_msdc_strategy(buf_t bp)
+ 		if (!is_read && dm.dmaw && skip == 0 && whole >= 2) {
+ 			uint32_t n = MIN(whole, dm.dma_max);
+ 			memcpy(msdc_dma_buf, vaddr + done, n * SECTOR);
+-			error = msdc_xfer_dma(lba, n, true);
+-			if (error) {
+-				msdc_recover();
+-				dm.dma_retries++;
+-				error = msdc_xfer_dma(lba, n, true);
+-			}
++			error = msdc_dma_rw_retry(lba, n, true);
+ 			if (!error) {
+ 				dm.wr_dma_ops++;
+ 				done += n * SECTOR;
+@@ -1169,18 +1194,10 @@ dandelion_msdc_strategy(buf_t bp)
+ 		done += want;
+ 		buf_setresid(bp, count - done);
+ 	}
+-	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-	if (is_read) {
+-		dm.rd_ops++;
+-		dm.rd_bytes += count;
+-		dm.rd_ns += ns;
+-		dm.rd_hist[hb]++;
+-	} else {
+-		dm.wr_ops++;
+-		dm.wr_bytes += count;
+-		dm.wr_ns += ns;
+-		dm.wr_hist[hb]++;
+-	}
++	uint64_t t1 = mach_absolute_time();
++	absolutetime_to_nanoseconds(t1 - t0, &total_ns);
++	absolutetime_to_nanoseconds(t1 - t_lock, &hw_ns);
++	msdc_account_io(is_read, count, total_ns, hw_ns);
+ 	lck_mtx_unlock(&dandelion_msdc_lock);
+ 	buf_unmap(bp);
+ done:
+@@ -1288,18 +1305,172 @@ dandelion_msdc_psize(__unused dev_t dev)
+ }
+ 
+ static int
+-dandelion_msdc_read(dev_t dev, struct uio *uio, __unused int ioflag)
++dandelion_msdc_uio(struct uio *uio, bool is_read)
+ {
+-	return physio(dandelion_msdc_strategy, NULL, dev, B_READ, minphys, uio, (int)dm.secsize);
++	user_ssize_t resid = uio_resid(uio);
++	off_t off_s = uio_offset(uio);
++	uint64_t part_bytes = dm.nsectors * SECTOR;
++	static uint32_t sec[SECTOR / 4];
++
++	if (!dm.ready) {
++		return ENXIO;
++	}
++	if (!is_read && !dm.writable) {
++		return EROFS;
++	}
++	if (off_s < 0 || resid < 0) {
++		return EINVAL;
++	}
++	if (resid == 0) {
++		return 0;
++	}
++	uint64_t off = (uint64_t)off_s;
++	if (off > part_bytes) {
++		dm.range_errs++;
++		return EINVAL;
++	}
++	if (is_read && off == part_bytes) {
++		return 0;
++	}
++	if ((uint64_t)resid > part_bytes - off) {
++		dm.range_errs++;
++		return EINVAL;
++	}
++
++	size_t max_buf = (size_t)dm.dma_max * SECTOR;
++	size_t buf_sz = MIN((size_t)resid, max_buf);
++	uint8_t *kbuf = kalloc_data(buf_sz, Z_WAITOK);
++	int error = 0;
++
++	if (kbuf == NULL) {
++		return ENOMEM;
++	}
++	while (uio_resid(uio) > 0 && !error) {
++		uint64_t pos = (uint64_t)uio_offset(uio);
++		size_t rem = (size_t)uio_resid(uio);
++		uint32_t skip = (uint32_t)(pos % SECTOR);
++		uint64_t lba = dm.first + pos / SECTOR;
++		uint32_t whole = (uint32_t)(MIN(rem, buf_sz) / SECTOR);
++
++		if (is_read) {
++			uint32_t bytes = 0;
++			uint64_t t0 = mach_absolute_time(), t_lock = 0, total_ns = 0, hw_ns = 0;
++
++			lck_mtx_lock(&dandelion_msdc_lock);
++			t_lock = mach_absolute_time();
++			if (dm.dma && skip == 0 && whole >= 2) {
++				uint32_t n = MIN(whole, dm.dma_max);
++				error = msdc_dma_rw_retry(lba, n, false);
++				if (!error) {
++					bytes = n * SECTOR;
++					memcpy(kbuf, msdc_dma_buf, bytes);
++					dm.rd_dma_ops++;
++				} else {
++					printf("DANDELION MSDC: raw DMA read lba %llu x%u failed (%d)\n",
++					    lba, n, error);
++					dm.dma = false;
++					dm.dma_errs++;
++					msdc_recover();
++					error = 0;
++				}
++			}
++			if (bytes == 0) {
++				uint32_t want = (uint32_t)MIN(rem, (size_t)(SECTOR - skip));
++				error = msdc_read_sector(lba, sec);
++				if (!error) {
++					memcpy(kbuf, (const char *)sec + skip, want);
++					bytes = want;
++					dm.rd_pio_ops++;
++				}
++			}
++			if (!error) {
++				uint64_t t1 = mach_absolute_time();
++				absolutetime_to_nanoseconds(t1 - t0, &total_ns);
++				absolutetime_to_nanoseconds(t1 - t_lock, &hw_ns);
++				msdc_account_io(true, bytes, total_ns, hw_ns);
++			}
++			lck_mtx_unlock(&dandelion_msdc_lock);
++			if (!error) {
++				error = uiomove((const char *)kbuf, (int)bytes, uio);
++			}
++		} else if (dm.dmaw && skip == 0 && whole >= 2) {
++			uint32_t n = MIN(whole, dm.dma_max);
++			uint32_t bytes = n * SECTOR;
++
++			error = uiomove((const char *)kbuf, (int)bytes, uio);
++			if (error) {
++				break;
++			}
++			uint64_t t0 = mach_absolute_time(), t_lock = 0, total_ns = 0, hw_ns = 0;
++			lck_mtx_lock(&dandelion_msdc_lock);
++			t_lock = mach_absolute_time();
++			memcpy(msdc_dma_buf, kbuf, bytes);
++			error = msdc_dma_rw_retry(lba, n, true);
++			if (!error) {
++				dm.wr_dma_ops++;
++			} else {
++				printf("DANDELION MSDC: raw DMA write lba %llu x%u failed (%d)\n",
++				    lba, n, error);
++				dm.dmaw = false;
++				dm.dma_errs++;
++				msdc_recover();
++				error = 0;
++				for (uint32_t i = 0; i < n && !error; i++) {
++					error = msdc_write_sector(lba + i,
++					    (const uint32_t *)(const void *)(kbuf + (size_t)i * SECTOR));
++					if (!error) {
++						dm.wr_pio_ops++;
++					}
++				}
++			}
++			if (!error) {
++				uint64_t t1 = mach_absolute_time();
++				absolutetime_to_nanoseconds(t1 - t0, &total_ns);
++				absolutetime_to_nanoseconds(t1 - t_lock, &hw_ns);
++				msdc_account_io(false, bytes, total_ns, hw_ns);
++			}
++			lck_mtx_unlock(&dandelion_msdc_lock);
++		} else {
++			uint32_t want = (uint32_t)MIN(rem, (size_t)(SECTOR - skip));
++
++			error = uiomove((const char *)kbuf, (int)want, uio);
++			if (error) {
++				break;
++			}
++			uint64_t t0 = mach_absolute_time(), t_lock = 0, total_ns = 0, hw_ns = 0;
++			lck_mtx_lock(&dandelion_msdc_lock);
++			t_lock = mach_absolute_time();
++			if (want != SECTOR) {
++				error = msdc_read_sector(lba, sec);
++			}
++			if (!error) {
++				memcpy((char *)sec + skip, kbuf, want);
++				error = msdc_write_sector(lba, sec);
++			}
++			if (!error) {
++				uint64_t t1 = mach_absolute_time();
++				dm.wr_pio_ops++;
++				absolutetime_to_nanoseconds(t1 - t0, &total_ns);
++				absolutetime_to_nanoseconds(t1 - t_lock, &hw_ns);
++				msdc_account_io(false, want, total_ns, hw_ns);
++			}
++			lck_mtx_unlock(&dandelion_msdc_lock);
++		}
++	}
++	kfree_data(kbuf, buf_sz);
++	return error;
+ }
+ 
+ static int
+-dandelion_msdc_write(dev_t dev, struct uio *uio, __unused int ioflag)
++dandelion_msdc_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+-	if (!dm.writable) {
+-		return EROFS;
+-	}
+-	return physio(dandelion_msdc_strategy, NULL, dev, B_WRITE, minphys, uio, (int)dm.secsize);
++	return dandelion_msdc_uio(uio, true);
++}
++
++static int
++dandelion_msdc_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return dandelion_msdc_uio(uio, false);
+ }
+ 
+ static const struct bdevsw dandelion_msdc_bdevsw = {
+@@ -1669,10 +1840,11 @@ sysctl_dandelion_msdc SYSCTL_HANDLER_ARGS
+ 	    "msdc0: cfg=0x%x iocon=0x%x ps=0x%x sdc_cfg=0x%x pb0=0x%x pb1=0x%x pb2=0x%x tune0=0x%x tune1=0x%x\n"
+ 	    "emmc50: cfg0=0x%x cfg1=0x%x cfg2=0x%x cfg3=0x%x\n"
+ 	    "top(11cd): ctl=0x%x cmd=0x%x pad0=0x%x ds=0x%x dat0=0x%x dat1=0x%x dat2=0x%x dat3=0x%x\n"
+-	    "clk: top_cfg3=0x%x msdcpll_con0=0x%x con1=0x%x pwr=0x%x\n"
+-	    "rd: ops=%llu (dma=%llu pio=%llu) bytes=%llu ms=%llu hist=[%llu,%llu,%llu,%llu,%llu]\n"
+-	    "wr: ops=%llu (dma=%llu pio=%llu) bytes=%llu ms=%llu busy_ms=%llu max_busy_us=%llu hist=[%llu,%llu,%llu,%llu,%llu]\n"
+-	    "sync: flushes=%llu ms=%llu max_us=%llu retries=%llu errs=%llu cmd23_errs=%llu log=%llu/%lluB",
++	    "clk: top_cfg3=0x%x msdcpll_con0=0x%x con1=0x%x pwr=0x%x pll_probe=[250=0x%x 27c=0x%x 350=0x%x 354=0x%x 35c=0x%x]\n"
++	    "rd: ops=%llu (dma=%llu pio=%llu) bytes=%llu ms=%llu hw_ms=%llu hist=[%llu,%llu,%llu,%llu,%llu]\n"
++	    "wr: ops=%llu (dma=%llu pio=%llu) bytes=%llu ms=%llu hw_ms=%llu busy_ms=%llu max_busy_us=%llu hist=[%llu,%llu,%llu,%llu,%llu]\n"
++	    "sync: flushes=%llu ms=%llu max_us=%llu retries=%llu errs=%llu cmd23_errs=%llu log=%llu/%lluB\n"
++	    "errs: buf_map=%llu range=%llu throttle=[%d,%d,%d,%d]",
+ 	    dm.dma ? 1 : 0, dm.dmaw ? 1 : 0, dm.dma_max, dm.cmd23 ? 1 : 0,
+ 	    dm.cache_on ? 1 : 0, dm.cache_ctrl_init, dm.cache_size_kib,
+ 	    dm.boot_rd_kib, dm.boot_rd_us, dm.boot_wr_kib, dm.boot_wr_us,
+@@ -1688,13 +1860,20 @@ sysctl_dandelion_msdc SYSCTL_HANDLER_ARGS
+ 	    msdc_rd_base(dm.top_regs, 0x18), msdc_rd_base(dm.top_regs, 0x1c),
+ 	    msdc_rd_base(dm.topck_regs, 0x70), msdc_rd_base(dm.apmixed_regs, 0x240),
+ 	    msdc_rd_base(dm.apmixed_regs, 0x244), msdc_rd_base(dm.apmixed_regs, 0x24c),
+-	    dm.rd_ops, dm.rd_dma_ops, dm.rd_pio_ops, dm.rd_bytes, dm.rd_ns / 1000000ULL,
++	    msdc_rd_base(dm.apmixed_regs, 0x250), msdc_rd_base(dm.apmixed_regs, 0x27c),
++	    msdc_rd_base(dm.apmixed_regs, 0x350), msdc_rd_base(dm.apmixed_regs, 0x354),
++	    msdc_rd_base(dm.apmixed_regs, 0x35c),
++	    dm.rd_ops, dm.rd_dma_ops, dm.rd_pio_ops, dm.rd_bytes,
++	    dm.rd_ns / 1000000ULL, dm.rd_hw_ns / 1000000ULL,
+ 	    dm.rd_hist[0], dm.rd_hist[1], dm.rd_hist[2], dm.rd_hist[3], dm.rd_hist[4],
+-	    dm.wr_ops, dm.wr_dma_ops, dm.wr_pio_ops, dm.wr_bytes, dm.wr_ns / 1000000ULL,
++	    dm.wr_ops, dm.wr_dma_ops, dm.wr_pio_ops, dm.wr_bytes,
++	    dm.wr_ns / 1000000ULL, dm.wr_hw_ns / 1000000ULL,
+ 	    dm.wr_busy_ns / 1000000ULL, dm.wr_max_busy_us,
+ 	    dm.wr_hist[0], dm.wr_hist[1], dm.wr_hist[2], dm.wr_hist[3], dm.wr_hist[4],
+ 	    dm.flushes, dm.flush_ns / 1000000ULL, dm.flush_max_us,
+-	    dm.dma_retries, dm.dma_errs, dm.cmd23_errs, dm.log_ops, dm.log_bytes);
++	    dm.dma_retries, dm.dma_errs, dm.cmd23_errs, dm.log_ops, dm.log_bytes,
++	    dm.buf_map_errs, dm.range_errs,
++	    throttled_count[0], throttled_count[1], throttled_count[2], throttled_count[3]);
+ 	if (len < 0) {
+ 		len = 0;
+ 	} else if (len >= (int)sizeof(buf)) {
+diff --git a/bsd/vfs/vfs_cluster.c b/bsd/vfs/vfs_cluster.c
+index 3b235f2..9cef0bf 100644
+--- a/bsd/vfs/vfs_cluster.c
++++ b/bsd/vfs/vfs_cluster.c
+@@ -177,6 +177,10 @@ static ZONE_DEFINE(cl_wr_zone, "cluster_write",
+ #define PUSH_ALL        0x02
+ #define PUSH_SYNC       0x04
+ 
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++static uint32_t dandelion_cl_err_logs;
++#endif
++
+ 
+ static void cluster_EOT(buf_t cbp_head, buf_t cbp_tail, int zero_offset, size_t verify_block_size);
+ static void cluster_wait_IO(buf_t cbp_head, int async);
+@@ -1456,6 +1460,13 @@ cluster_io(vnode_t vp, upl_t upl, vm_offset_t upl_offset, off_t f_offset, int no
+ 		io_size_tmp = (size_t)io_size;
+ 
+ 		if ((error = VNOP_BLOCKMAP(vp, f_offset, io_size, &blkno, &io_size_tmp, NULL, bmap_flags, NULL))) {
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++			if (os_atomic_inc_orig(&dandelion_cl_err_logs, relaxed) < 32) {
++				printf("DANDELION CLUSTER: blockmap err=%d off=%lld sz=%u bmap=0x%x flags=0x%x name=%s\n",
++				    error, (long long)f_offset, io_size, bmap_flags, flags,
++				    (vp && vp->v_name) ? vp->v_name : "?");
++			}
++#endif
+ 			break;
+ 		}
+ 
+@@ -3002,6 +3013,14 @@ wait_for_dwrites:
+ 	KERNEL_DEBUG((FSDBG_CODE(DBG_FSRW, 75)) | DBG_FUNC_END,
+ 	    (int)uio->uio_offset, io_req_size, retval, 4, 0);
+ 
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++	if (retval && retval != EAGAIN && os_atomic_inc_orig(&dandelion_cl_err_logs, relaxed) < 32) {
++		printf("DANDELION CLUSTER: write_direct err=%d off=%lld rem=%u ioerr=%d name=%s\n",
++		    retval, (long long)uio->uio_offset, io_req_size, iostate.io_error,
++		    (vp && vp->v_name) ? vp->v_name : "?");
++	}
++#endif
++
+ 	return retval;
+ }
+ 
+@@ -5965,12 +5984,24 @@ cluster_push_err(vnode_t vp, int flags, int (*callback)(buf_t, void *), void *ca
+ 		if (err) {
+ 			*err = retval;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++		if (local_err && os_atomic_inc_orig(&dandelion_cl_err_logs, relaxed) < 32) {
++			printf("DANDELION CLUSTER: sparse_push err=%d flags=0x%x name=%s\n",
++			    local_err, flags, (vp && vp->v_name) ? vp->v_name : "?");
++		}
++#endif
+ 		retval = 1;
+ 	} else {
+ 		retval = cluster_try_push(wbp, vp, ubc_getsize(vp), PUSH_ALL, flags, callback, callback_arg, &local_err, FALSE);
+ 		if (err) {
+ 			*err = local_err;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_DANDELION)
++		if (local_err && os_atomic_inc_orig(&dandelion_cl_err_logs, relaxed) < 32) {
++			printf("DANDELION CLUSTER: try_push err=%d flags=0x%x name=%s\n",
++			    local_err, flags, (vp && vp->v_name) ? vp->v_name : "?");
++		}
++#endif
+ 	}
+ 	lck_mtx_unlock(&wbp->cl_lockw);
+ 

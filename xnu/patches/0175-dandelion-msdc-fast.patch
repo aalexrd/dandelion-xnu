@@ -1,0 +1,1042 @@
+diff --git a/bsd/dev/dandelion_msdc.c b/bsd/dev/dandelion_msdc.c
+index b8bd489..821ce7e 100644
+--- a/bsd/dev/dandelion_msdc.c
++++ b/bsd/dev/dandelion_msdc.c
+@@ -28,10 +28,12 @@
+ #include <sys/disk.h>
+ #include <sys/errno.h>
+ #include <sys/proc.h>
++#include <sys/sysctl.h>
+ #include <sys/uio.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
+ #include <kern/clock.h>
++#include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+@@ -54,9 +56,13 @@ extern void fbcon_stage53_progress(const char *);
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern vm_offset_t ml_static_vtop(vm_offset_t va);
+ /* osfmk/arm/caches_internal.h */
++extern void CleanPoC_DcacheRegion(vm_offset_t va, size_t length);
+ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
++/* osfmk/arm/cpu_data.h, not exported to the BSD layer */
++extern int get_preemption_level(void);
+ 
+ #define MSDC_CFG        0x00
++#define MSDC_IOCON      0x04
+ #define MSDC_PS         0x08
+ #define MSDC_INT        0x0c
+ #define MSDC_INTEN      0x10
+@@ -75,6 +81,18 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+ #define MSDC_DMA_CTRL   0x98
+ #define MSDC_DMA_CFG    0x9c
+ #define MSDC_DMA_LEN    0xa8
++#define MSDC_PATCH_BIT0 0xb0
++#define MSDC_PATCH_BIT1 0xb4
++#define MSDC_PATCH_BIT2 0xb8
++#define MSDC_PAD_TUNE0  0xf0
++#define MSDC_PAD_TUNE1  0xf4
++#define EMMC50_CFG0     0x208
++#define EMMC50_CFG1     0x20c
++#define EMMC50_CFG2     0x21c
++#define EMMC50_CFG3     0x220
++#define MSDC0_TOP_PA    0x11cd0000u
++#define TOPCKGEN_PA     0x10000000u
++#define APMIXED_PA      0x1000c000u
+ 
+ #define CFG_RST         (1u << 2)
+ #define DMA_CTRL_START  (1u << 0)
+@@ -108,23 +126,50 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+ /* WRITE_MULTIPLE_BLOCK */
+ #define CMD25           (25u | (1u << 7) | (2u << 11) | (1u << 13) | (SECTOR << 16))
+ #define CMD12           (12u | (7u << 7) | (1u << 14))
+-#define MULTI_MAX       256u            /* 128 KiB a command */
+-#define TIMEOUT_NS      (1ull * NSEC_PER_SEC)
++#define CMD6            (6u | (7u << 7))                                /* SWITCH (R1B) */
++#define CMD8            (8u | (1u << 7) | (1u << 11) | (SECTOR << 16)) /* SEND_EXT_CSD (R1, 512 B) */
++#define CMD23           (23u | (1u << 7))                               /* SET_BLOCK_COUNT (R1) */
++#define R1_SWITCH_ERROR (1u << 7)
++#define R1_ILLEGAL_CMD  (1u << 22)
++#define MULTI_MAX       1024u           /* 512 KiB max DMA bounce buffer */
++#define TIMEOUT_NS      (5ull * NSEC_PER_SEC)
++#define BUSY_SPIN_NS    (200ull * NSEC_PER_USEC)
++#define BUSY_SLEEP_NS   (200ull * NSEC_PER_USEC)
+ 
+ static struct {
+ 	vm_offset_t regs;
++	vm_offset_t top_regs, topck_regs, apmixed_regs;
+ 	uint64_t first, nsectors;               /* partition, in 512-byte sectors */
+ 	uint32_t secsize;
++	uint32_t dma_max;                       /* active max blocks per DMA command */
+ 	int bmajor, cmajor;
++	int wait_chan;
+ 	dev_t bdev;
+ 	bool mapped, ready;
+ 	bool writable;                          /* msdcwrite=1 and an allowed partition */
+ 	bool nomulti;                           /* CMD18 failed once (or msdcmulti=0): CMD17 only */
++	bool cmd23;                             /* CMD23 SET_BLOCK_COUNT enabled (msdccmd23=0 off) */
++	bool cache_on;                          /* EXT_CSD[33] CACHE_CTRL == 1 */
++	bool ext_csd_ok;
++	uint8_t ext_csd_rev, dev_type, hs_timing, bus_width, strobe_support;
++	uint8_t cache_ctrl_init, bkops_en, bkops_sts;
++	uint32_t cache_size_kib, sec_count;
++	uint32_t boot_rd_kib, boot_wr_kib;
++	uint64_t boot_rd_us, boot_wr_us;
+ 	uint64_t multis;
+ 	bool dma;                               /* passed the boot self-test */
+ 	bool dmaw;                              /* writes too */
+ 	uint64_t writes;
+-} dm;
++	uint64_t rd_ops, rd_bytes, rd_dma_ops, rd_pio_ops, rd_ns;
++	uint64_t wr_ops, wr_bytes, wr_dma_ops, wr_pio_ops, wr_ns, wr_busy_ns, wr_max_busy_us;
++	uint64_t flushes, flush_ns, flush_max_us;
++	uint64_t dma_retries, dma_errs, cmd23_errs;
++	uint64_t log_ops, log_bytes;
++	uint64_t rd_hist[5], wr_hist[5];        /* <=4K, <=16K, <=64K, <=128K, >128K */
++} dm = {
++	.dma_max = MULTI_MAX,
++	.cmd23 = true,
++};
+ 
+ /* Only these partitions may ever be written (they hold our own root images). */
+ static const char *const msdc_write_allowed[] = { "userdata", "cache" };
+@@ -144,44 +189,195 @@ msdc_wr(uint32_t off, uint32_t v)
+ 	*(volatile uint32_t *)(dm.regs + off) = v;
+ }
+ 
++static inline uint32_t
++msdc_rd_base(vm_offset_t base, uint32_t off)
++{
++	return base ? *(volatile uint32_t *)(base + off) : 0;
++}
++
+ static uint64_t
+-msdc_deadline(void)
++msdc_deadline_ns(uint64_t timeout_ns)
+ {
+ 	uint64_t d;
+-	nanoseconds_to_absolutetime(TIMEOUT_NS, &d);
++	nanoseconds_to_absolutetime(timeout_ns, &d);
+ 	return d + mach_absolute_time();
+ }
+ 
++static uint64_t
++msdc_deadline(void)
++{
++	return msdc_deadline_ns(TIMEOUT_NS);
++}
++
++static int
++msdc_wait_ready(uint64_t deadline, bool allow_sleep, uint64_t *busy_ns_out)
++{
++	uint64_t t0 = mach_absolute_time(), spin_until = 0, sleep_iv = 0;
++	bool sleepable = allow_sleep && dm.ready && ml_get_interrupts_enabled() &&
++	    !ml_at_interrupt_context() && get_preemption_level() == 0;
++
++	if (sleepable) {
++		nanoseconds_to_absolutetime(BUSY_SPIN_NS, &spin_until);
++		spin_until += t0;
++		nanoseconds_to_absolutetime(BUSY_SLEEP_NS, &sleep_iv);
++	}
++	while ((msdc_rd(SDC_STS) & STS_BUSY) || !(msdc_rd(MSDC_PS) & PS_DAT0)) {
++		uint64_t now = mach_absolute_time();
++		if (now > deadline) {
++			if (busy_ns_out) {
++				uint64_t ns = 0;
++				absolutetime_to_nanoseconds(now - t0, &ns);
++				*busy_ns_out = ns;
++			}
++			return EBUSY;
++		}
++		if (sleepable && now >= spin_until) {
++			uint64_t wake = now + MIN(sleep_iv, deadline - now);
++			if (assert_wait_deadline_with_leeway((event_t)&dm.wait_chan, THREAD_UNINT,
++			    TIMEOUT_URGENCY_SYS_CRITICAL, wake, 0) == THREAD_WAITING) {
++				thread_block(THREAD_CONTINUE_NULL);
++			}
++		} else {
++			delay(1);
++		}
++	}
++	if (busy_ns_out) {
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		*busy_ns_out = ns;
++	}
++	return 0;
++}
++
++/* Issue a no-data command with R1/R1B response; optionally waits for card ready afterwards. */
++static int
++msdc_send_cmd_nodata(uint32_t cmd, uint32_t arg, bool wait_busy, uint32_t *resp_out, uint64_t timeout_ns)
++{
++	uint64_t deadline = msdc_deadline_ns(timeout_ns);
++	uint32_t st, resp;
++	int error = msdc_wait_ready(deadline, true, NULL);
++
++	if (error) {
++		return error;
++	}
++	msdc_wr(MSDC_INT, msdc_rd(MSDC_INT));
++	msdc_wr(SDC_ARG, arg);
++	msdc_wr(SDC_CMD, cmd);
++	for (;;) {
++		st = msdc_rd(MSDC_INT);
++		if (st & (INT_CMDRDY | INT_CMDTMO | INT_RSPCRCERR)) {
++			break;
++		}
++		if (mach_absolute_time() > deadline) {
++			return ETIMEDOUT;
++		}
++	}
++	msdc_wr(MSDC_INT, st);
++	if (st & (INT_CMDTMO | INT_RSPCRCERR)) {
++		return EIO;
++	}
++	resp = msdc_rd(SDC_RESP0);
++	if (resp_out) {
++		*resp_out = resp;
++	}
++	if (wait_busy) {
++		error = msdc_wait_ready(deadline, true, NULL);
++		if (error) {
++			return error;
++		}
++	}
++	return 0;
++}
++
+ /* CMD12 after a multiple-block transfer; waits for the card's busy (DAT0). */
+ static int
+ msdc_stop(void)
++{
++	return msdc_send_cmd_nodata(CMD12, 0, true, NULL, TIMEOUT_NS);
++}
++
++/* Read 512-byte EXT_CSD register using CMD8 in PIO mode. */
++static int
++msdc_read_ext_csd(uint8_t out[SECTOR])
+ {
+ 	uint64_t deadline = msdc_deadline();
+ 	uint32_t st;
++	int error = msdc_wait_ready(deadline, false, NULL);
+ 
++	if (error) {
++		return error;
++	}
++	msdc_wr(MSDC_CFG, msdc_rd(MSDC_CFG) | CFG_PIO);
+ 	msdc_wr(MSDC_INT, msdc_rd(MSDC_INT));
++	msdc_wr(MSDC_FIFOCS, FIFOCS_CLR);
++	while (msdc_rd(MSDC_FIFOCS) & FIFOCS_CLR) {
++		if (mach_absolute_time() > deadline) {
++			return EIO;
++		}
++	}
++	msdc_wr(SDC_BLK_NUM, 1);
+ 	msdc_wr(SDC_ARG, 0);
+-	msdc_wr(SDC_CMD, CMD12);
++	msdc_wr(SDC_CMD, CMD8);
+ 	for (;;) {
+ 		st = msdc_rd(MSDC_INT);
+ 		if (st & (INT_CMDRDY | INT_CMDTMO | INT_RSPCRCERR)) {
+ 			break;
+ 		}
+ 		if (mach_absolute_time() > deadline) {
+-			printf("DANDELION MSDC: CMD12: no response event (int 0x%x)\n", st);
+ 			return ETIMEDOUT;
+ 		}
+ 	}
+-	msdc_wr(MSDC_INT, st);
+ 	if (st & (INT_CMDTMO | INT_RSPCRCERR)) {
+-		printf("DANDELION MSDC: CMD12 failed: int 0x%x\n", st);
++		msdc_wr(MSDC_INT, st);
+ 		return EIO;
+ 	}
+-	while ((msdc_rd(SDC_STS) & STS_BUSY) || !(msdc_rd(MSDC_PS) & PS_DAT0)) {
++	uint32_t left = SECTOR;
++	uint32_t *p = (uint32_t *)(void *)out;
++	while (left) {
++		uint32_t want = MIN(left, FIFO_BYTES);
++		for (;;) {
++			st = msdc_rd(MSDC_INT);
++			if (st & (INT_DATTMO | INT_DATCRCERR)) {
++				msdc_wr(MSDC_INT, st);
++				return EIO;
++			}
++			if (FIFOCS_RXCNT(msdc_rd(MSDC_FIFOCS)) >= want) {
++				break;
++			}
++			if (mach_absolute_time() > deadline) {
++				return ETIMEDOUT;
++			}
++		}
++		for (uint32_t i = 0; i < want / 4; i++) {
++			*p++ = msdc_rd(MSDC_RXDATA);
++		}
++		left -= want;
++	}
++	for (;;) {
++		st = msdc_rd(MSDC_INT);
++		if (st & (INT_XFER_COMPL | INT_DATTMO | INT_DATCRCERR)) {
++			break;
++		}
+ 		if (mach_absolute_time() > deadline) {
+-			return EBUSY;
++			return ETIMEDOUT;
+ 		}
+-		delay(1);
++	}
++	msdc_wr(MSDC_INT, st);
++	return (st & (INT_DATTMO | INT_DATCRCERR)) ? EIO : 0;
++}
++
++static int
++msdc_switch(uint8_t index, uint8_t value, uint64_t timeout_ns)
++{
++	uint32_t arg = (3u << 24) | ((uint32_t)index << 16) | ((uint32_t)value << 8);
++	uint32_t resp = 0;
++	int error = msdc_send_cmd_nodata(CMD6, arg, true, &resp, timeout_ns);
++
++	if (error) {
++		return error;
++	}
++	if (resp & R1_SWITCH_ERROR) {
++		return EIO;
+ 	}
+ 	return 0;
+ }
+@@ -297,8 +493,36 @@ msdc_recover(void)
+ 	msdc_wr(MSDC_FIFOCS, FIFOCS_CLR);
+ }
+ 
++static int
++msdc_flush_cache(void)
++{
++	uint64_t t0, ns = 0, us;
++	int error;
++
++	if (!dm.writable || !dm.cache_on) {
++		return 0;
++	}
++	lck_mtx_lock(&dandelion_msdc_lock);
++	t0 = mach_absolute_time();
++	error = msdc_switch(32, 1, 10ull * NSEC_PER_SEC);
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	if (error) {
++		msdc_recover();
++		printf("DANDELION MSDC: FLUSH_CACHE failed (%d)\n", error);
++	} else {
++		dm.flushes++;
++		dm.flush_ns += ns;
++		us = ns / 1000;
++		if (us > dm.flush_max_us) {
++			dm.flush_max_us = us;
++		}
++	}
++	lck_mtx_unlock(&dandelion_msdc_lock);
++	return error;
++}
++
+ /*
+- * n (1..MULTI_MAX) blocks between absolute lba and msdc_dma_buf, basic-mode
++ * n (1..dm.dma_max) blocks between absolute lba and msdc_dma_buf, basic-mode
+  * DMA. Writes only inside the selected partition. On error the caller must run
+  * msdc_recover().
+  */
+@@ -307,21 +531,46 @@ msdc_xfer_dma(uint64_t lba, uint32_t n, bool write)
+ {
+ 	uint64_t deadline = msdc_deadline();
+ 	uint64_t pa = (uint64_t)ml_static_vtop((vm_offset_t)msdc_dma_buf);
++	uint64_t pre_busy_ns = 0, post_busy_ns = 0;
+ 	uint32_t len = n * SECTOR, st;
++	bool used_cmd23 = false;
++	int error;
+ 
+-	if (lba > UINT32_MAX || n == 0 || n > MULTI_MAX) {
++	if (lba > UINT32_MAX || n == 0 || n > dm.dma_max || n > MULTI_MAX) {
+ 		return EINVAL;
+ 	}
+ 	if (write && (!dm.writable || lba < dm.first || lba + n > dm.first + dm.nsectors)) {
+ 		printf("DANDELION MSDC: DMA write to lba %llu x%u refused\n", lba, n);
+ 		return EPERM;
+ 	}
+-	while ((msdc_rd(SDC_STS) & STS_BUSY) || !(msdc_rd(MSDC_PS) & PS_DAT0)) {
+-		if (mach_absolute_time() > deadline) {
+-			return EBUSY;
++	error = msdc_wait_ready(deadline, true, &pre_busy_ns);
++	if (error) {
++		return error;
++	}
++	/*
++	 * Data to be written reaches memory before DMA; for reads, invalidate stale
++	 * lines before DMA and drop any speculative lines after DMA finishes.
++	 */
++	if (write) {
++		CleanPoC_DcacheRegion((vm_offset_t)msdc_dma_buf, len);
++	} else {
++		FlushPoC_DcacheRegion((vm_offset_t)msdc_dma_buf, len);
++	}
++
++	if (n > 1 && dm.cmd23) {
++		uint32_t c23_resp = 0;
++		int c23_err = msdc_send_cmd_nodata(CMD23, n, false, &c23_resp, TIMEOUT_NS);
++		if (!c23_err && !(c23_resp & R1_ILLEGAL_CMD)) {
++			used_cmd23 = true;
++		} else {
++			dm.cmd23 = false;
++			dm.cmd23_errs++;
++			msdc_wr(MSDC_INT, msdc_rd(MSDC_INT));
++			printf("DANDELION MSDC: CMD23 failed (%d resp 0x%x), falling back to CMD12\n",
++			    c23_err, c23_resp);
+ 		}
+-		delay(1);
+ 	}
++
+ 	msdc_wr(MSDC_INT, msdc_rd(MSDC_INT));
+ 	msdc_wr(MSDC_FIFOCS, FIFOCS_CLR);
+ 	while (msdc_rd(MSDC_FIFOCS) & FIFOCS_CLR) {
+@@ -329,8 +578,6 @@ msdc_xfer_dma(uint64_t lba, uint32_t n, bool write)
+ 			return EIO;
+ 		}
+ 	}
+-	/* Data to be written reaches memory, and no dirty line may be left to be evicted on top of the incoming data. */
+-	FlushPoC_DcacheRegion((vm_offset_t)msdc_dma_buf, len);
+ 
+ 	msdc_wr(MSDC_CFG, msdc_rd(MSDC_CFG) & ~CFG_PIO);
+ 	msdc_wr(MSDC_DMA_SA_HIGH, (msdc_rd(MSDC_DMA_SA_HIGH) & ~0xfu) | (uint32_t)((pa >> 32) & 0xf));
+@@ -383,21 +630,26 @@ msdc_xfer_dma(uint64_t lba, uint32_t n, bool write)
+ 		}
+ 	}
+ 	msdc_wr(MSDC_CFG, msdc_rd(MSDC_CFG) | CFG_PIO);
+-	/* Drop lines fetched speculatively while the engine was writing. */
+-	FlushPoC_DcacheRegion((vm_offset_t)msdc_dma_buf, len);
+-	if (n > 1) {
+-		int error = msdc_stop();        /* also waits out the card's busy */
++	if (!write) {
++		/* Drop lines fetched speculatively while the engine was writing. */
++		FlushPoC_DcacheRegion((vm_offset_t)msdc_dma_buf, len);
++	}
++	if (n > 1 && !used_cmd23) {
++		error = msdc_stop();            /* also waits out the card's busy */
+ 		if (error) {
+ 			return error;
+ 		}
+ 	}
+ 	if (write) {
+-		deadline = msdc_deadline();
+-		while (!(msdc_rd(MSDC_PS) & PS_DAT0)) {
+-			if (mach_absolute_time() > deadline) {
+-				return ETIMEDOUT;
+-			}
+-			delay(1);
++		error = msdc_wait_ready(msdc_deadline(), true, &post_busy_ns);
++		if (error) {
++			return error;
++		}
++		uint64_t total_busy = pre_busy_ns + post_busy_ns;
++		uint64_t busy_us = total_busy / 1000;
++		dm.wr_busy_ns += total_busy;
++		if (busy_us > dm.wr_max_busy_us) {
++			dm.wr_max_busy_us = busy_us;
+ 		}
+ 		dm.writes += n;
+ 	}
+@@ -405,16 +657,18 @@ msdc_xfer_dma(uint64_t lba, uint32_t n, bool write)
+ }
+ 
+ /*
+- * Read the first 128 KiB of the partition with PIO and with DMA; use DMA only if
+- * both agree. The printed times show what it gains.
++ * Test DMA reads (trying 512 KiB, falling back to 128 KiB if needed) against
++ * PIO reference data. Sets dm.dma and dm.dma_max on pass.
+  */
+ static void
+ msdc_dma_selftest(void)
+ {
+-	uint32_t const len = MULTI_MAX * SECTOR;
+-	uint32_t *ref = kalloc_data(len, Z_WAITOK);
+-	uint64_t t0, t1, t2, pio_ns, dma_ns;
+-	int error, derror = -1;
++	uint32_t const max_len = MULTI_MAX * SECTOR;
++	uint32_t *ref = kalloc_data(max_len, Z_WAITOK);
++	uint64_t t0 = 0, t1 = 0, t2 = 0, pio_ns = 0, dma_ns = 0;
++	int error = 0, derror = -1;
++	uint32_t sizes[2] = { MULTI_MAX, 256u };
++	uint32_t passed_n = 0;
+ 
+ 	if (ref == NULL) {
+ 		return;
+@@ -424,23 +678,41 @@ msdc_dma_selftest(void)
+ 	error = msdc_read_blocks(dm.first, MULTI_MAX, ref);
+ 	t1 = mach_absolute_time();
+ 	if (!error) {
+-		memset(msdc_dma_buf, 0xa5, len);
+-		t1 = mach_absolute_time();
+-		derror = msdc_xfer_dma(dm.first, MULTI_MAX, false);
++		for (size_t s = 0; s < 2; s++) {
++			uint32_t n = sizes[s];
++			uint32_t len = n * SECTOR;
++			dm.dma_max = n;
++			memset(msdc_dma_buf, 0xa5, len);
++			t1 = mach_absolute_time();
++			derror = msdc_xfer_dma(dm.first, n, false);
++			t2 = mach_absolute_time();
++			if (derror) {
++				msdc_recover();
++			} else if (memcmp(ref, msdc_dma_buf, len) == 0) {
++				passed_n = n;
++				break;
++			} else {
++				derror = EIO;
++			}
++		}
+ 	}
+-	t2 = mach_absolute_time();
+-	if (error || derror) {
++	if (error || passed_n == 0) {
+ 		msdc_recover();
++		dm.dma = false;
++		dm.dma_max = 256u;
+ 	} else {
+-		dm.dma = memcmp(ref, msdc_dma_buf, len) == 0;
++		dm.dma = true;
++		dm.dma_max = passed_n;
+ 	}
+ 	lck_mtx_unlock(&dandelion_msdc_lock);
+ 	absolutetime_to_nanoseconds(t1 - t0, &pio_ns);
+ 	absolutetime_to_nanoseconds(t2 - t1, &dma_ns);
+-	printf("DANDELION MSDC: DMA self-test %s (pio %d, dma %d): 128 KiB pio %llu us, dma %llu us, "
+-	    "CFG 0x%x\n", dm.dma ? "PASS" : "FAIL, staying on PIO", error, derror,
+-	    pio_ns / 1000, dma_ns / 1000, msdc_rd(MSDC_CFG));
+-	kfree_data(ref, len);
++	dm.boot_rd_kib = (passed_n * SECTOR) >> 10;
++	dm.boot_rd_us = dma_ns / 1000;
++	printf("DANDELION MSDC: DMA read self-test %s (%u KiB, pio %d, dma %d): pio %llu us, dma %llu us, "
++	    "CFG 0x%x\n", dm.dma ? "PASS" : "FAIL, staying on PIO", dm.boot_rd_kib, error, derror,
++	    pio_ns / 1000, dm.boot_rd_us, msdc_rd(MSDC_CFG));
++	kfree_data(ref, max_len);
+ }
+ 
+ /* One CMD17 into buf (512 bytes, 4-byte aligned). Returns 0 or an errno. */
+@@ -459,18 +731,18 @@ static int
+ msdc_write_sector(uint64_t lba, const uint32_t *buf)
+ {
+ 	uint64_t deadline = msdc_deadline();
++	uint64_t pre_busy_ns = 0, post_busy_ns = 0;
+ 	uint32_t st;
++	int error;
+ 
+ 	if (!dm.writable || lba < dm.first || lba >= dm.first + dm.nsectors || lba > UINT32_MAX) {
+ 		printf("DANDELION MSDC: write to lba %llu refused (partition 0x%llx+%llu)\n",
+ 		    lba, dm.first, dm.nsectors);
+ 		return EPERM;
+ 	}
+-	while ((msdc_rd(SDC_STS) & STS_BUSY) || !(msdc_rd(MSDC_PS) & PS_DAT0)) {
+-		if (mach_absolute_time() > deadline) {
+-			return EBUSY;
+-		}
+-		delay(1);
++	error = msdc_wait_ready(deadline, true, &pre_busy_ns);
++	if (error) {
++		return error;
+ 	}
+ 	msdc_wr(MSDC_INT, msdc_rd(MSDC_INT));
+ 	msdc_wr(MSDC_FIFOCS, FIFOCS_CLR);
+@@ -540,14 +812,17 @@ msdc_write_sector(uint64_t lba, const uint32_t *buf)
+ 		printf("DANDELION MSDC: CMD24 lba %llu: data error int 0x%x\n", lba, st);
+ 		return EIO;
+ 	}
+-	/* Card programming: DAT0 stays low until done (allow a fresh second). */
+-	deadline = msdc_deadline();
+-	while (!(msdc_rd(MSDC_PS) & PS_DAT0)) {
+-		if (mach_absolute_time() > deadline) {
+-			printf("DANDELION MSDC: CMD24 lba %llu: card busy after write\n", lba);
+-			return ETIMEDOUT;
+-		}
+-		delay(1);
++	/* Card programming: DAT0 stays low until done. */
++	error = msdc_wait_ready(msdc_deadline(), true, &post_busy_ns);
++	if (error) {
++		printf("DANDELION MSDC: CMD24 lba %llu: card busy after write\n", lba);
++		return ETIMEDOUT;
++	}
++	uint64_t total_busy = pre_busy_ns + post_busy_ns;
++	uint64_t busy_us = total_busy / 1000;
++	dm.wr_busy_ns += total_busy;
++	if (busy_us > dm.wr_max_busy_us) {
++		dm.wr_max_busy_us = busy_us;
+ 	}
+ 	dm.writes++;
+ 	return 0;
+@@ -555,18 +830,20 @@ msdc_write_sector(uint64_t lba, const uint32_t *buf)
+ 
+ /*
+  * Write a fresh pattern by DMA, read it back by PIO; use DMA writes only if it
+- * matches. The 128 KiB used lies past the root image, below the console log
+- * ring at the end of the partition, and gets its old contents back (by PIO).
++ * matches. The test region lies past the root image, below the console log ring
++ * at the end of the partition, and gets its old contents restored (by DMA if it
++ * matched, else by PIO).
+  */
+ static void
+ msdc_dmaw_selftest(void)
+ {
+-	uint32_t const len = MULTI_MAX * SECTOR;
+-	uint64_t const lba = dm.first + dm.nsectors - 4096 - MULTI_MAX;
++	uint32_t const test_n = dm.dma_max;
++	uint32_t const len = test_n * SECTOR;
++	uint64_t const lba = dm.first + dm.nsectors - 4096 - test_n;
+ 	uint32_t *old = kalloc_data(len, Z_WAITOK);
+ 	uint32_t *back = kalloc_data(len, Z_WAITOK);
+ 	uint32_t *pat = (uint32_t *)(void *)msdc_dma_buf;
+-	uint64_t t0, t1, t2, t3, dma_ns, pio_ns;
++	uint64_t t0, t1, t2, t3, dma_ns, rest_ns;
+ 	int error, rerror = 0;
+ 	bool same = false;
+ 
+@@ -574,7 +851,7 @@ msdc_dmaw_selftest(void)
+ 		goto out;
+ 	}
+ 	lck_mtx_lock(&dandelion_msdc_lock);
+-	error = msdc_read_blocks(lba, MULTI_MAX, old);
++	error = msdc_read_blocks(lba, test_n, old);
+ 	t0 = t1 = t2 = t3 = mach_absolute_time();
+ 	if (!error) {
+ 		uint32_t const seed = (uint32_t)t0;
+@@ -582,30 +859,42 @@ msdc_dmaw_selftest(void)
+ 			pat[i] = seed + i * 0x9e3779b9u;
+ 		}
+ 		t0 = mach_absolute_time();
+-		error = msdc_xfer_dma(lba, MULTI_MAX, true);
++		error = msdc_xfer_dma(lba, test_n, true);
+ 		t1 = mach_absolute_time();
+ 		if (error) {
+ 			msdc_recover();
+ 		} else {
+-			error = msdc_read_blocks(lba, MULTI_MAX, back);
++			error = msdc_read_blocks(lba, test_n, back);
+ 			same = !error;
+ 			for (uint32_t i = 0; same && i < len / 4; i++) {
+ 				same = back[i] == seed + i * 0x9e3779b9u;
+ 			}
+ 		}
+ 		t2 = mach_absolute_time();
+-		for (uint32_t i = 0; i < MULTI_MAX && !rerror; i++) {
+-			rerror = msdc_write_sector(lba + i, old + i * (SECTOR / 4));
++		if (same) {
++			memcpy(msdc_dma_buf, old, len);
++			rerror = msdc_xfer_dma(lba, test_n, true);
++			if (rerror) {
++				msdc_recover();
++			}
++		}
++		if (!same || rerror) {
++			rerror = 0;
++			for (uint32_t i = 0; i < test_n && !rerror; i++) {
++				rerror = msdc_write_sector(lba + i, old + i * (SECTOR / 4));
++			}
+ 		}
+ 		t3 = mach_absolute_time();
+ 	}
+ 	dm.dmaw = same && !rerror;
+ 	lck_mtx_unlock(&dandelion_msdc_lock);
+ 	absolutetime_to_nanoseconds(t1 - t0, &dma_ns);
+-	absolutetime_to_nanoseconds(t3 - t2, &pio_ns);
+-	printf("DANDELION MSDC: DMA write self-test %s (err %d, restore %d): 128 KiB pio %llu us, "
+-	    "dma %llu us\n", dm.dmaw ? "PASS" : "FAIL, writes stay on PIO", error, rerror,
+-	    pio_ns / 1000, dma_ns / 1000);
++	absolutetime_to_nanoseconds(t3 - t2, &rest_ns);
++	dm.boot_wr_kib = len >> 10;
++	dm.boot_wr_us = dma_ns / 1000;
++	printf("DANDELION MSDC: DMA write self-test %s (%u KiB, err %d, restore %d): dma %llu us, "
++	    "restore %llu us\n", dm.dmaw ? "PASS" : "FAIL, writes stay on PIO", dm.boot_wr_kib,
++	    error, rerror, dm.boot_wr_us, rest_ns / 1000);
+ out:
+ 	if (old) {
+ 		kfree_data(old, len);
+@@ -632,6 +921,9 @@ msdc_map(void)
+ 		return ENXIO;
+ 	}
+ 	dm.regs = ml_io_map(reg[0], reg[1]);
++	dm.top_regs = ml_io_map(MSDC0_TOP_PA, 0x1000);
++	dm.topck_regs = ml_io_map(TOPCKGEN_PA, 0x1000);
++	dm.apmixed_regs = ml_io_map(APMIXED_PA, 0x1000);
+ 	dm.secsize = SECTOR;
+ 	dm.mapped = true;
+ 	msdc_wr(MSDC_INTEN, 0);                 /* polled operation */
+@@ -729,6 +1021,24 @@ dandelion_msdc_close(__unused dev_t dev, __unused int flags, __unused int devtyp
+ 	return 0;
+ }
+ 
++static size_t
++msdc_hist_bucket(uint32_t count)
++{
++	if (count <= 4096u) {
++		return 0;
++	}
++	if (count <= 16384u) {
++		return 1;
++	}
++	if (count <= 65536u) {
++		return 2;
++	}
++	if (count <= 131072u) {
++		return 3;
++	}
++	return 4;
++}
++
+ static void
+ dandelion_msdc_strategy(buf_t bp)
+ {
+@@ -757,25 +1067,35 @@ dandelion_msdc_strategy(buf_t bp)
+ 		error = EIO;
+ 		goto done;
+ 	}
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	size_t hb = msdc_hist_bucket(count);
+ 	lck_mtx_lock(&dandelion_msdc_lock);
+ 	for (uint32_t done = 0; done < count;) {
+ 		uint64_t pos = off + done;
+ 		uint32_t skip = (uint32_t)(pos % SECTOR);
+ 		uint32_t want = MIN(count - done, SECTOR - skip);
+ 		uint64_t lba = dm.first + pos / SECTOR;
+-		/* Whole aligned sectors: up to 128 KiB per CMD18, by DMA or into the buffer. */
++		/* Whole aligned sectors: up to dm.dma_max per command. */
+ 		uint32_t whole = (count - done) / SECTOR;
+ 		if (is_read && dm.dma && skip == 0 && whole >= 2) {
+-			uint32_t n = MIN(whole, MULTI_MAX);
++			uint32_t n = MIN(whole, dm.dma_max);
+ 			error = msdc_xfer_dma(lba, n, false);
++			if (error) {
++				msdc_recover();
++				dm.dma_retries++;
++				error = msdc_xfer_dma(lba, n, false);
++			}
+ 			if (!error) {
+ 				memcpy(vaddr + done, msdc_dma_buf, n * SECTOR);
++				dm.rd_dma_ops++;
+ 				done += n * SECTOR;
+ 				buf_setresid(bp, count - done);
+ 				continue;
+ 			}
+-			printf("DANDELION MSDC: DMA lba %llu x%u failed (%d): PIO from now on\n", lba, n, error);
++			printf("DANDELION MSDC: DMA lba %llu x%u failed (%d) after retry: PIO from now on\n",
++			    lba, n, error);
+ 			dm.dma = false;
++			dm.dma_errs++;
+ 			msdc_recover();
+ 			error = 0;
+ 		}
+@@ -787,6 +1107,7 @@ dandelion_msdc_strategy(buf_t bp)
+ 				if (dm.multis++ == 0) {
+ 					printf("DANDELION MSDC: CMD18 multi-block reads OK (first: lba %llu x%u)\n", lba, n);
+ 				}
++				dm.rd_pio_ops++;
+ 				done += n * SECTOR;
+ 				buf_setresid(bp, count - done);
+ 				continue;
+@@ -801,18 +1122,25 @@ dandelion_msdc_strategy(buf_t bp)
+ 			error = 0;
+ 		}
+ 		if (!is_read && dm.dmaw && skip == 0 && whole >= 2) {
+-			uint32_t n = MIN(whole, MULTI_MAX);
++			uint32_t n = MIN(whole, dm.dma_max);
+ 			memcpy(msdc_dma_buf, vaddr + done, n * SECTOR);
+ 			error = msdc_xfer_dma(lba, n, true);
++			if (error) {
++				msdc_recover();
++				dm.dma_retries++;
++				error = msdc_xfer_dma(lba, n, true);
++			}
+ 			if (!error) {
++				dm.wr_dma_ops++;
+ 				done += n * SECTOR;
+ 				buf_setresid(bp, count - done);
+ 				continue;
+ 			}
+ 			/* The PIO path below writes the same data again. */
+-			printf("DANDELION MSDC: DMA write lba %llu x%u failed (%d): PIO from now on\n",
++			printf("DANDELION MSDC: DMA write lba %llu x%u failed (%d) after retry: PIO from now on\n",
+ 			    lba, n, error);
+ 			dm.dmaw = false;
++			dm.dma_errs++;
+ 			msdc_recover();
+ 			error = 0;
+ 		}
+@@ -821,6 +1149,7 @@ dandelion_msdc_strategy(buf_t bp)
+ 			if (error) {
+ 				break;
+ 			}
++			dm.rd_pio_ops++;
+ 			memcpy(vaddr + done, (const char *)sec + skip, want);
+ 		} else {
+ 			/* Partial sector: read-modify-write. */
+@@ -835,10 +1164,23 @@ dandelion_msdc_strategy(buf_t bp)
+ 			if (error) {
+ 				break;
+ 			}
++			dm.wr_pio_ops++;
+ 		}
+ 		done += want;
+ 		buf_setresid(bp, count - done);
+ 	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	if (is_read) {
++		dm.rd_ops++;
++		dm.rd_bytes += count;
++		dm.rd_ns += ns;
++		dm.rd_hist[hb]++;
++	} else {
++		dm.wr_ops++;
++		dm.wr_bytes += count;
++		dm.wr_ns += ns;
++		dm.wr_hist[hb]++;
++	}
+ 	lck_mtx_unlock(&dandelion_msdc_lock);
+ 	buf_unmap(bp);
+ done:
+@@ -854,6 +1196,7 @@ dandelion_msdc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int
+ {
+ 	uint32_t *f = (uint32_t *)data;
+ 	uint64_t *o = (uint64_t *)data;
++	uint64_t max_bytes = (uint64_t)dm.dma_max * SECTOR;
+ 
+ 	switch (cmd) {
+ 	case DKIOCGETBLOCKSIZE:
+@@ -877,23 +1220,50 @@ dandelion_msdc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int
+ 	case DKIOCISWRITABLE:
+ 		*f = dm.writable ? 1 : 0;
+ 		return 0;
++	case DKIOCGETTHROTTLEMASK:
++		*o = 1ull;
++		return 0;
++	case DKIOCISVIRTUAL:
++		*f = 0;
++		return 0;
++	case DKIOCISSOLIDSTATE:
++		*f = 1;
++		return 0;
++	case DKIOCGETFEATURES:
++		*f = 0;
++		return 0;
++	case DKIOCGETLOCATION:
++		*o = DK_LOCATION_INTERNAL;
++		return 0;
+ 	case DKIOCGETMAXBLOCKCOUNTREAD:
+-		*o = 8;
++		*o = max_bytes / dm.secsize;
+ 		return 0;
+ 	case DKIOCGETMAXBLOCKCOUNTWRITE:
+-		*o = dm.writable ? 8 : 0;
++		*o = dm.writable ? max_bytes / dm.secsize : 0;
+ 		return 0;
+-	case DKIOCSYNCHRONIZE:
+-		/*
+-		 * Each CMD24 already waits for the card to finish programming. No
+-		 * eMMC cache flush (CMD6) is sent: if LK enabled the eMMC cache, data
+-		 * still in it can be lost on a sudden power cut.
+-		 */
++	case DKIOCGETMAXBYTECOUNTREAD:
++	case DKIOCGETMAXSEGMENTBYTECOUNTREAD:
++		*o = max_bytes;
++		return 0;
++	case DKIOCGETMAXBYTECOUNTWRITE:
++	case DKIOCGETMAXSEGMENTBYTECOUNTWRITE:
++		*o = dm.writable ? max_bytes : 0;
+ 		return 0;
+ 	case DKIOCGETMAXSEGMENTCOUNTREAD:
++		*o = max_bytes / PAGE_SIZE;
++		return 0;
+ 	case DKIOCGETMAXSEGMENTCOUNTWRITE:
+-		*o = 1;
++		*o = dm.writable ? max_bytes / PAGE_SIZE : 0;
++		return 0;
++	case DKIOCGETMINSEGMENTALIGNMENTBYTECOUNT:
++		*o = 4;
+ 		return 0;
++	case DKIOCGETCOMMANDPOOLSIZE:
++		*f = 32;
++		return 0;
++	case DKIOCSYNCHRONIZE:
++	case DKIOCSYNCHRONIZECACHE:
++		return msdc_flush_cache();
+ 	default:
+ 		return ENOTTY;
+ 	}
+@@ -1038,12 +1408,35 @@ msdc_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 		uint64_t k = from / SECTOR, end = (total + SECTOR - 1) / SECTOR;
+ 		int error = 0;
+ 		while (k < end && !error) {
++			uint32_t r = (uint32_t)(k % MSDC_LOG_SECTORS);
++			uint32_t contig = (uint32_t)MIN(end - k, (uint64_t)(MSDC_LOG_SECTORS - r));
++			uint32_t max_dma_batch = MIN(dm.dma_max, 64u);
+ 			/* Short lock holds, so root I/O is not starved. */
+ 			lck_mtx_lock(&dandelion_msdc_lock);
+-			for (int n = 0; n < 16 && k < end && !error; n++, k++) {
+-				uint32_t r = (uint32_t)(k % MSDC_LOG_SECTORS);
+-				error = msdc_write_sector(base + 1 + r,
+-				    (const uint32_t *)(void *)(msdc_log_ring + (uint64_t)r * SECTOR));
++			if (dm.dmaw && contig >= 2) {
++				uint32_t batch = MIN(contig, max_dma_batch);
++				memcpy(msdc_dma_buf, msdc_log_ring + (uint64_t)r * SECTOR,
++				    batch * SECTOR);
++				error = msdc_xfer_dma(base + 1 + r, batch, true);
++				if (!error) {
++					dm.log_ops++;
++					dm.log_bytes += (uint64_t)batch * SECTOR;
++					k += batch;
++					lck_mtx_unlock(&dandelion_msdc_lock);
++					continue;
++				}
++				msdc_recover();
++				error = 0;
++			}
++			uint32_t pio_batch = MIN(contig, 16u);
++			for (uint32_t n = 0; n < pio_batch && !error; n++, k++) {
++				uint32_t pr = (uint32_t)(k % MSDC_LOG_SECTORS);
++				error = msdc_write_sector(base + 1 + pr,
++				    (const uint32_t *)(void *)(msdc_log_ring + (uint64_t)pr * SECTOR));
++				if (!error) {
++					dm.log_ops++;
++					dm.log_bytes += SECTOR;
++				}
+ 			}
+ 			lck_mtx_unlock(&dandelion_msdc_lock);
+ 		}
+@@ -1244,10 +1637,82 @@ msdc_boot_time(const char *what)
+ 	printf("DANDELION BOOT: [%llu ms] %s\n", ns / 1000000ULL, what);
+ }
+ 
++static void
++msdc_parse_ext_csd(const uint8_t ext[SECTOR])
++{
++	dm.ext_csd_ok = true;
++	dm.ext_csd_rev = ext[192];
++	dm.dev_type = ext[196];
++	dm.hs_timing = ext[185];
++	dm.bus_width = ext[183];
++	dm.strobe_support = ext[184];
++	dm.cache_ctrl_init = ext[33];
++	dm.bkops_en = ext[163];
++	dm.bkops_sts = ext[246];
++	memcpy(&dm.sec_count, ext + 212, sizeof(dm.sec_count));
++	memcpy(&dm.cache_size_kib, ext + 249, sizeof(dm.cache_size_kib));
++}
++
++static int
++sysctl_dandelion_msdc SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char buf[1536];
++	int len;
++
++	if (!dm.mapped) {
++		return ENXIO;
++	}
++	len = snprintf(buf, sizeof(buf),
++	    "state: dma=%d dmaw=%d dma_max=%u cmd23=%d cache=%d(init=%u sz=%uKiB) boot_rd=%uKiB/%lluus boot_wr=%uKiB/%lluus\n"
++	    "ext_csd: ok=%d rev=%u devtype=0x%x hstim=0x%x busw=0x%x strobe=%u bkops=%u/%u secs=%u\n"
++	    "msdc0: cfg=0x%x iocon=0x%x ps=0x%x sdc_cfg=0x%x pb0=0x%x pb1=0x%x pb2=0x%x tune0=0x%x tune1=0x%x\n"
++	    "emmc50: cfg0=0x%x cfg1=0x%x cfg2=0x%x cfg3=0x%x\n"
++	    "top(11cd): ctl=0x%x cmd=0x%x pad0=0x%x ds=0x%x dat0=0x%x dat1=0x%x dat2=0x%x dat3=0x%x\n"
++	    "clk: top_cfg3=0x%x msdcpll_con0=0x%x con1=0x%x pwr=0x%x\n"
++	    "rd: ops=%llu (dma=%llu pio=%llu) bytes=%llu ms=%llu hist=[%llu,%llu,%llu,%llu,%llu]\n"
++	    "wr: ops=%llu (dma=%llu pio=%llu) bytes=%llu ms=%llu busy_ms=%llu max_busy_us=%llu hist=[%llu,%llu,%llu,%llu,%llu]\n"
++	    "sync: flushes=%llu ms=%llu max_us=%llu retries=%llu errs=%llu cmd23_errs=%llu log=%llu/%lluB",
++	    dm.dma ? 1 : 0, dm.dmaw ? 1 : 0, dm.dma_max, dm.cmd23 ? 1 : 0,
++	    dm.cache_on ? 1 : 0, dm.cache_ctrl_init, dm.cache_size_kib,
++	    dm.boot_rd_kib, dm.boot_rd_us, dm.boot_wr_kib, dm.boot_wr_us,
++	    dm.ext_csd_ok ? 1 : 0, dm.ext_csd_rev, dm.dev_type, dm.hs_timing,
++	    dm.bus_width, dm.strobe_support, dm.bkops_en, dm.bkops_sts, dm.sec_count,
++	    msdc_rd(MSDC_CFG), msdc_rd(MSDC_IOCON), msdc_rd(MSDC_PS), msdc_rd(SDC_CFG),
++	    msdc_rd(MSDC_PATCH_BIT0), msdc_rd(MSDC_PATCH_BIT1), msdc_rd(MSDC_PATCH_BIT2),
++	    msdc_rd(MSDC_PAD_TUNE0), msdc_rd(MSDC_PAD_TUNE1),
++	    msdc_rd(EMMC50_CFG0), msdc_rd(EMMC50_CFG1), msdc_rd(EMMC50_CFG2), msdc_rd(EMMC50_CFG3),
++	    msdc_rd_base(dm.top_regs, 0x00), msdc_rd_base(dm.top_regs, 0x04),
++	    msdc_rd_base(dm.top_regs, 0x08), msdc_rd_base(dm.top_regs, 0x0c),
++	    msdc_rd_base(dm.top_regs, 0x10), msdc_rd_base(dm.top_regs, 0x14),
++	    msdc_rd_base(dm.top_regs, 0x18), msdc_rd_base(dm.top_regs, 0x1c),
++	    msdc_rd_base(dm.topck_regs, 0x70), msdc_rd_base(dm.apmixed_regs, 0x240),
++	    msdc_rd_base(dm.apmixed_regs, 0x244), msdc_rd_base(dm.apmixed_regs, 0x24c),
++	    dm.rd_ops, dm.rd_dma_ops, dm.rd_pio_ops, dm.rd_bytes, dm.rd_ns / 1000000ULL,
++	    dm.rd_hist[0], dm.rd_hist[1], dm.rd_hist[2], dm.rd_hist[3], dm.rd_hist[4],
++	    dm.wr_ops, dm.wr_dma_ops, dm.wr_pio_ops, dm.wr_bytes, dm.wr_ns / 1000000ULL,
++	    dm.wr_busy_ns / 1000000ULL, dm.wr_max_busy_us,
++	    dm.wr_hist[0], dm.wr_hist[1], dm.wr_hist[2], dm.wr_hist[3], dm.wr_hist[4],
++	    dm.flushes, dm.flush_ns / 1000000ULL, dm.flush_max_us,
++	    dm.dma_retries, dm.dma_errs, dm.cmd23_errs, dm.log_ops, dm.log_bytes);
++	if (len < 0) {
++		len = 0;
++	} else if (len >= (int)sizeof(buf)) {
++		len = (int)sizeof(buf) - 1;
++	}
++	return SYSCTL_OUT(req, buf, (size_t)len + 1);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, dandelion_msdc,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_dandelion_msdc, "A", "dandelion eMMC status and stats");
++
+ static int
+ dandelion_msdc_init(void)
+ {
+ 	char want[64] = "userdata";
++	uint32_t ext_w[SECTOR / 4];
++	uint8_t *ext = (uint8_t *)ext_w;
+ 	msdc_boot_time("eMMC init");
+ 	int error = msdc_map();
+ 
+@@ -1287,6 +1752,38 @@ dandelion_msdc_init(void)
+ 	if (PE_parse_boot_argn("msdcmulti", &multi, sizeof(multi)) && !multi) {
+ 		dm.nomulti = true;
+ 	}
++	int cmd23 = 1;
++	PE_parse_boot_argn("msdccmd23", &cmd23, sizeof(cmd23));
++	dm.cmd23 = (cmd23 != 0);
++	int cache_arg = 1;
++	PE_parse_boot_argn("msdccache", &cache_arg, sizeof(cache_arg));
++
++	lck_mtx_lock(&dandelion_msdc_lock);
++	int ext_err = msdc_read_ext_csd(ext);
++	if (!ext_err) {
++		msdc_parse_ext_csd(ext);
++		if (dm.writable && cache_arg && dm.cache_size_kib > 0 && dm.cache_ctrl_init == 0) {
++			int sw_err = msdc_switch(33, 1, 5ull * NSEC_PER_SEC);
++			if (!sw_err) {
++				ext_err = msdc_read_ext_csd(ext);
++				if (!ext_err) {
++					dm.cache_on = (ext[33] != 0);
++				}
++			} else {
++				msdc_recover();
++				printf("DANDELION MSDC: EXT_CSD CACHE_CTRL enable failed (%d)\n", sw_err);
++			}
++		} else {
++			dm.cache_on = (dm.cache_ctrl_init != 0);
++		}
++	} else {
++		msdc_recover();
++	}
++	lck_mtx_unlock(&dandelion_msdc_lock);
++	printf("DANDELION MSDC: EXT_CSD %s rev=%u devtype=0x%x hstim=0x%x strobe=%u cache=%d(init=%u sz=%uKiB) secs=%u\n",
++	    dm.ext_csd_ok ? "OK" : "FAIL", dm.ext_csd_rev, dm.dev_type, dm.hs_timing,
++	    dm.strobe_support, dm.cache_on ? 1 : 0, dm.cache_ctrl_init, dm.cache_size_kib, dm.sec_count);
++
+ 	int dma = 1;
+ 	PE_parse_boot_argn("msdcdma", &dma, sizeof(dma));
+ 	if (dma && !dm.nomulti && dm.nsectors >= MULTI_MAX) {
+@@ -1299,8 +1796,9 @@ dandelion_msdc_init(void)
+ 		}
+ 	}
+ 	dm.ready = true;
+-	printf("DANDELION MSDC: \"%s\": first sector 0x%llx, %llu MiB, %s\n",
+-	    want, dm.first, dm.nsectors >> 11, dm.writable ? "READ-WRITE" : "read-only");
++	printf("DANDELION MSDC: \"%s\": first sector 0x%llx, %llu MiB, %s (dma_max=%u cmd23=%d cache=%d)\n",
++	    want, dm.first, dm.nsectors >> 11, dm.writable ? "READ-WRITE" : "read-only",
++	    dm.dma_max, dm.cmd23 ? 1 : 0, dm.cache_on ? 1 : 0);
+ 	msdc_boot_time("eMMC ready; starting log, keys, Wi-Fi, touch, GPU");
+ 	msdc_log_start();
+ 	msdc_boot_time("root device ready");

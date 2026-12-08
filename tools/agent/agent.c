@@ -172,6 +172,136 @@ static void send_klog(int sock)
 	free(buf);
 }
 
+static void send_msdc_stats(int sock)
+{
+	char buf[2048];
+	size_t len = sizeof(buf);
+
+	if (sysctlbyname("kern.dandelion_msdc", buf, &len, NULL, 0) != 0) {
+		dprintf(sock, "kern.dandelion_msdc: %s\n", strerror(errno));
+		return;
+	}
+	if (len > 0 && buf[len - 1] == '\0')
+		len--;
+	write_all(sock, buf, len);
+	write_all(sock, "\n", 1);
+}
+
+static double elapsed_sec(const struct timespec *t0, const struct timespec *t1)
+{
+	double dt = (double)(t1->tv_sec - t0->tv_sec) + (double)(t1->tv_nsec - t0->tv_nsec) / 1e9;
+	return dt > 0.0 ? dt : 1e-6;
+}
+
+static int bench_write_file(const char *path, const uint8_t *buf, size_t chunk_sz, size_t total,
+			    int nocache, double *wr_dt, double *sync_dt)
+{
+	struct timespec t0 = { 0 }, t1 = { 0 }, t2 = { 0 };
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+
+	if (fd < 0)
+		return -1;
+	if (nocache && fcntl(fd, F_NOCACHE, 1) < 0) {
+		close(fd);
+		return -1;
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	for (size_t done = 0; done < total;) {
+		size_t n = total - done < chunk_sz ? total - done : chunk_sz;
+		ssize_t w = write(fd, buf, n);
+		if (w <= 0) {
+			close(fd);
+			return -1;
+		}
+		done += (size_t)w;
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	if (fcntl(fd, F_FULLFSYNC) < 0) {
+		close(fd);
+		return -1;
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t2);
+	close(fd);
+	*wr_dt = elapsed_sec(&t0, &t1);
+	*sync_dt = elapsed_sec(&t1, &t2);
+	return 0;
+}
+
+static void run_emmcbench(int sock, int mb)
+{
+	const size_t chunk_sz = 256 * 1024;
+	size_t total = (size_t)mb << 20;
+	const char *path = JOB_DIR "/.emmcbench.tmp";
+	uint8_t *buf = malloc(chunk_sz);
+	double wr_dt = 0, sync_dt = 0, rd_dt = 0;
+
+	if (!buf) {
+		dprintf(sock, "emmcbench: malloc failed\n");
+		return;
+	}
+	uint32_t *w = (uint32_t *)(void *)buf;
+	for (size_t i = 0; i < chunk_sz / 4; i++)
+		w[i] = 0x5a3c0001u + (uint32_t)i * 0x9e3779b9u;
+	uint32_t want_first = w[0], want_last = w[chunk_sz / 4 - 1];
+
+	dprintf(sock, "[before]\n");
+	send_msdc_stats(sock);
+	unlink(path);
+
+	if (bench_write_file(path, buf, chunk_sz, total, 0, &wr_dt, &sync_dt) == 0) {
+		double mib = (double)total / (1024.0 * 1024.0);
+		dprintf(sock, "[buf_wr] %.2f MB in %.2f s (%.2f MB/s), fullfsync %.0f ms, combined %.2f MB/s\n",
+		    mib, wr_dt, mib / wr_dt, sync_dt * 1000.0, mib / (wr_dt + sync_dt));
+	} else {
+		dprintf(sock, "[buf_wr] failed: %s\n", strerror(errno));
+	}
+
+	int rfd = open(path, O_RDONLY);
+	if (rfd >= 0) {
+		struct timespec r0 = { 0 }, r1 = { 0 };
+		size_t bad = 0, done = 0;
+
+		fcntl(rfd, F_NOCACHE, 1);
+		clock_gettime(CLOCK_MONOTONIC, &r0);
+		while (done < total) {
+			memset(buf, 0, chunk_sz);
+			size_t got = 0;
+			while (got < chunk_sz && done + got < total) {
+				ssize_t n = read(rfd, buf + got, chunk_sz - got);
+				if (n <= 0)
+					break;
+				got += (size_t)n;
+			}
+			if (got == 0)
+				break;
+			if (got == chunk_sz && (w[0] != want_first || w[chunk_sz / 4 - 1] != want_last))
+				bad++;
+			done += got;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &r1);
+		close(rfd);
+		rd_dt = elapsed_sec(&r0, &r1);
+		double mib = (double)done / (1024.0 * 1024.0);
+		dprintf(sock, "[nocache_rd] %.2f MB in %.2f s (%.2f MB/s), mismatch %zu\n",
+		    mib, rd_dt, mib / rd_dt, bad);
+	} else {
+		dprintf(sock, "[nocache_rd] open failed: %s\n", strerror(errno));
+	}
+
+	if (bench_write_file(path, buf, chunk_sz, total, 1, &wr_dt, &sync_dt) == 0) {
+		double mib = (double)total / (1024.0 * 1024.0);
+		dprintf(sock, "[nocache_wr] %.2f MB in %.2f s (%.2f MB/s), fullfsync %.0f ms, combined %.2f MB/s\n",
+		    mib, wr_dt, mib / wr_dt, sync_dt * 1000.0, mib / (wr_dt + sync_dt));
+	} else {
+		dprintf(sock, "[nocache_wr] failed: %s\n", strerror(errno));
+	}
+
+	unlink(path);
+	free(buf);
+	dprintf(sock, "[after]\n");
+	send_msdc_stats(sock);
+}
+
 /* run argv in the job directory, forwarding its output as it arrives */
 static void run(int sock, char **argv)
 {
@@ -240,7 +370,7 @@ static void run(int sock, char **argv)
  */
 static int receive_file(int sock, const char *name, size_t size, CCHmacContext *mac)
 {
-	static char chunk[64 * 1024];
+	static char chunk[256 * 1024];
 	char path[512];
 	int fd = -1;
 	int sink = strcmp(name, "_sink") == 0;
@@ -346,6 +476,19 @@ static void serve(int sock, const char *nonce)
 	printf("DANDELION AGENT: running %s\n", id);
 	if (strcmp(argv[0], "klog") == 0) {
 		send_klog(sock);
+		goto out;
+	}
+	if (strcmp(argv[0], "msdc") == 0) {
+		send_msdc_stats(sock);
+		goto out;
+	}
+	if (strcmp(argv[0], "emmcbench") == 0) {
+		int mb = nargs > 1 ? atoi(argv[1]) : 16;
+		if (mb < 1)
+			mb = 1;
+		else if (mb > 64)
+			mb = 64;
+		run_emmcbench(sock, mb);
 		goto out;
 	}
 	if (strcmp(argv[0], "usbtx") == 0) {

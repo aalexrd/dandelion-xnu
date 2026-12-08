@@ -1,0 +1,599 @@
+diff --git a/bsd/dev/dandelion_msdc.c b/bsd/dev/dandelion_msdc.c
+index 966deed..00ad1bd 100644
+--- a/bsd/dev/dandelion_msdc.c
++++ b/bsd/dev/dandelion_msdc.c
+@@ -957,6 +957,39 @@ out:
+ 	}
+ }
+ 
++#define HS_MAX_OVERRIDES 8
++#define HS_MAX_TAPS     64u
++
++/* One attempt at a faster bus mode. */
++struct msdc_hs_attempt {
++	bool hs200;                             /* else HS400 with enhanced strobe */
++	uint32_t mhz;                           /* 200 or 100 */
++	vm_offset_t sweep_reg;                  /* register field to sweep, 0 = none */
++	uint32_t sweep_shift, sweep_taps;
++	uint32_t nov;
++	struct {
++		vm_offset_t reg;
++		uint32_t mask, val, old;
++		bool applied;
++	} ov[HS_MAX_OVERRIDES];
++	/* results: '.' pass, c CMD13, e EXT_CSD read, v EXT_CSD value, d DMA, x data */
++	char taps[HS_MAX_TAPS + 1];
++	uint32_t status;                        /* first bad CMD13 response */
++};
++static struct msdc_hs_attempt msdc_hs_att;
++
++static inline uint32_t
++msdc_io_read(vm_offset_t reg)
++{
++	return *(volatile uint32_t *)reg;
++}
++
++static inline void
++msdc_io_update(vm_offset_t reg, uint32_t mask, uint32_t val)
++{
++	*(volatile uint32_t *)reg = (msdc_io_read(reg) & ~mask) | (val & mask);
++}
++
+ /*
+  * Change the card clock's mode and divider with the source clock gated, as
+  * Linux does. Everything else in MSDC_CFG is kept.
+@@ -1002,6 +1035,12 @@ msdc_hs_rollback(void)
+ 	int error;
+ 
+ 	msdc_wr(MSDC_DMA_CTRL, msdc_rd(MSDC_DMA_CTRL) | DMA_CTRL_STOP);
++	for (uint32_t i = msdc_hs_att.nov; i-- > 0;) {
++		if (msdc_hs_att.ov[i].applied) {
++			*(volatile uint32_t *)msdc_hs_att.ov[i].reg = msdc_hs_att.ov[i].old;
++			msdc_hs_att.ov[i].applied = false;
++		}
++	}
+ 	(void)msdc_set_clock(dm.ddr.cfg);
+ 	msdc_wr(EMMC50_CFG0, dm.ddr.cfg0);
+ 	msdc_wr(EMMC50_CFG1, dm.ddr.cfg1);
+@@ -1028,54 +1067,76 @@ msdc_hs_rollback(void)
+ 	return error;
+ }
+ 
+-/* One data strobe delay: card status, EXT_CSD and a DMA read against ref. */
+-static bool
+-msdc_hs_check(const uint8_t *ref)
++/* Card status, EXT_CSD and a DMA read against ref, at the current setting. */
++static char
++msdc_hs_check(const struct msdc_hs_attempt *a, const uint8_t *ref, uint32_t *status)
+ {
+ 	static uint32_t ext_w[SECTOR / 4];
+ 	uint8_t *ext = (uint8_t *)ext_w;
+-	uint32_t resp = 0;
++	uint32_t resp = 0xffffffffu;
+ 
+ 	if (msdc_send_cmd_nodata(CMD13, RCA_ARG, false, &resp, dm.timeout_ns) ||
+ 	    (resp & R1_SWITCH_ERROR) || (resp & R1_STATE_MASK) != R1_STATE_TRAN) {
+-		return false;
++		*status = resp;
++		return 'c';
+ 	}
+-	if (msdc_read_ext_csd(ext) || ext[185] != 0x03 || ext[183] != 0x86) {
+-		return false;
++	if (msdc_read_ext_csd(ext)) {
++		return 'e';
++	}
++	if (ext[185] != (a->hs200 ? 0x02 : 0x03) || ext[183] != (a->hs200 ? 0x02 : 0x86)) {
++		return 'v';
+ 	}
+ 	memset(msdc_dma_buf, 0xa5, HS_CHECK_BLOCKS * SECTOR);
+-	return msdc_xfer_dma(dm.first, HS_CHECK_BLOCKS, false) == 0 &&
+-	       memcmp(msdc_dma_buf, ref, HS_CHECK_BLOCKS * SECTOR) == 0;
++	if (msdc_xfer_dma(dm.first, HS_CHECK_BLOCKS, false)) {
++		return 'd';
++	}
++	return memcmp(msdc_dma_buf, ref, HS_CHECK_BLOCKS * SECTOR) ? 'x' : '.';
+ }
+ 
+ /*
+- * From DDR52 to HS400ES at mhz, then sweep the data strobe delay and keep the
+- * middle of the widest passing window. Rolls back on any failure. The
+- * dandelion_msdc_lock is held.
++ * From DDR52 to HS400ES or HS200, apply the overrides, sweep one register field
++ * and keep the middle of the widest passing window. Rolls back on any failure.
++ * The dandelion_msdc_lock is held.
+  */
+ static int
+-msdc_hs_try(uint32_t mhz, const uint8_t *ref)
++msdc_hs_try(struct msdc_hs_attempt *a, const uint8_t *ref)
+ {
+-	uint32_t mask = 0, best = 0, best_len = 0;
++	uint32_t taps = a->sweep_reg ? a->sweep_taps : 1;
++	uint32_t best = 0, best_len = 0, mask = 0, sweep_mask = 0;
++	uint32_t clock;
+ 	int error;
+ 
++	memset(a->taps, 0, sizeof(a->taps));
++	a->status = 0;
+ 	dm.hs_stage = 1;
+-	error = msdc_switch(183, 0x86, 5ull * NSEC_PER_SEC);    /* 8-bit DDR, enhanced strobe */
++	/* 8-bit: DDR with enhanced strobe for HS400, single rate for HS200 */
++	error = msdc_switch(183, a->hs200 ? 0x02 : 0x86, 5ull * NSEC_PER_SEC);
+ 	if (!error) {
+ 		dm.hs_stage = 2;
+-		error = msdc_switch(185, 0x03, 5ull * NSEC_PER_SEC);    /* HS400 */
++		error = msdc_switch(185, a->hs200 ? 0x02 : 0x03, 5ull * NSEC_PER_SEC);
+ 		delay(1000);
+ 	}
+ 	if (error) {
+ 		goto fail;
+ 	}
+ 	dm.hs_stage = 3;
+-	msdc_wr(MSDC_PATCH_BIT2, dm.ddr.pb2 & ~PB2_CFGCRCSTS);
+-	msdc_wr(EMMC50_CFG3, (dm.ddr.cfg3 & ~CFG3_OUTS_WR) | 2u);
+-	msdc_wr(EMMC50_CFG0, dm.ddr.cfg0 | CFG0_PADCMD_LATCHCK | CFG0_CMD_RESP_SEL);
+-	msdc_wr(EMMC50_CFG1, dm.ddr.cfg1 | CFG1_DS_CFG);
+ 	msdc_wr(SDC_CFG, (dm.ddr.sdc_cfg & ~SDC_CFG_DTOC) | SDC_CFG_DTOC_HS);
+-	error = msdc_set_clock(CFG_CKMOD_HS400 | (mhz == 200 ? CFG_HS400_CK : 0));
++	if (a->hs200) {
++		clock = a->mhz == 200 ? 0 : (1u << 8);  /* divided mode: 400/2 or 400/4 */
++	} else {
++		msdc_wr(MSDC_PATCH_BIT2, dm.ddr.pb2 & ~PB2_CFGCRCSTS);
++		msdc_wr(EMMC50_CFG3, (dm.ddr.cfg3 & ~CFG3_OUTS_WR) | 2u);
++		msdc_wr(EMMC50_CFG0, dm.ddr.cfg0 | CFG0_PADCMD_LATCHCK | CFG0_CMD_RESP_SEL);
++		msdc_wr(EMMC50_CFG1, dm.ddr.cfg1 | CFG1_DS_CFG);
++		msdc_set_ds_tune(DS_DLY_SEL);
++		clock = CFG_CKMOD_HS400 | (a->mhz == 200 ? CFG_HS400_CK : 0);
++	}
++	for (uint32_t i = 0; i < a->nov; i++) {
++		a->ov[i].old = msdc_io_read(a->ov[i].reg);
++		msdc_io_update(a->ov[i].reg, a->ov[i].mask, a->ov[i].val);
++		a->ov[i].applied = true;
++	}
++	error = msdc_set_clock(clock);
+ 	if (error) {
+ 		goto fail;
+ 	}
+@@ -1083,118 +1144,372 @@ msdc_hs_try(uint32_t mhz, const uint8_t *ref)
+ 	dm.hs_stage = 4;
+ 	dm.tuning = true;
+ 	dm.timeout_ns = HS_TUNE_TIMEOUT_NS;
+-	for (uint32_t dly = 0; dly < 32; dly++) {
+-		msdc_set_ds_tune(DS_DLY_SEL | (dly << DS_DLY1_SHIFT));
+-		if (msdc_hs_check(ref)) {
+-			mask |= 1u << dly;
+-		} else {
+-			msdc_recover();
++	if (a->sweep_reg) {
++		uint32_t bits = 0;
++		while ((1u << bits) < taps) {
++			bits++;
+ 		}
++		sweep_mask = ((1u << bits) - 1) << a->sweep_shift;
+ 	}
+-	for (uint32_t i = 0, len = 0; i < 32; i++) {
+-		len = (mask & (1u << i)) ? len + 1 : 0;
+-		if (len > best_len) {
+-			best_len = len;
+-			best = i + 1 - len;
++	for (uint32_t i = 0, len = 0; i < taps; i++) {
++		uint32_t status = 0;
++
++		if (a->sweep_reg) {
++			msdc_io_update(a->sweep_reg, sweep_mask, i << a->sweep_shift);
++			delay(10);
++		}
++		a->taps[i] = msdc_hs_check(a, ref, &status);
++		if (a->taps[i] == '.') {
++			if (i < 32) {
++				mask |= 1u << i;
++			}
++			if (++len > best_len) {
++				best_len = len;
++				best = i + 1 - len;
++			}
++		} else {
++			if (a->taps[i] == 'c' && !a->status) {
++				a->status = status;
++			}
++			len = 0;
++			msdc_recover();
+ 		}
+ 	}
+ 	dm.tuning = false;
+ 	dm.timeout_ns = TIMEOUT_NS;
+ 	dm.hs_mask = mask;
+ 	dm.hs_win = best_len;
+-	if (best_len < 3) {
++	if (best_len < (a->sweep_reg ? 3u : 1u)) {
+ 		error = EIO;
+ 		goto fail;
+ 	}
+ 	dm.hs_dly1 = best + best_len / 2;
+-	msdc_set_ds_tune(DS_DLY_SEL | (dm.hs_dly1 << DS_DLY1_SHIFT));
+-	if (!msdc_hs_check(ref)) {
+-		error = EIO;
+-		goto fail;
++	if (a->sweep_reg) {
++		msdc_io_update(a->sweep_reg, sweep_mask, dm.hs_dly1 << a->sweep_shift);
++		delay(10);
++		uint32_t status = 0;
++		if (msdc_hs_check(a, ref, &status) != '.') {
++			error = EIO;
++			goto fail;
++		}
+ 	}
+ 	dm.hs_stage = 5;
+-	dm.hs_mhz = mhz;
+-	dm.hs_timing = 0x03;
+-	dm.bus_width = 0x86;
++	dm.hs_mhz = a->mhz;
++	dm.hs_timing = a->hs200 ? 0x02 : 0x03;
++	dm.bus_width = a->hs200 ? 0x02 : 0x86;
+ 	return 0;
+ fail:
+-	printf("DANDELION MSDC: HS400 %u MHz failed at stage %u (%d), strobe mask 0x%08x\n",
+-	    mhz, dm.hs_stage, error, mask);
++	printf("DANDELION MSDC: %s %u MHz failed at stage %u (%d): %s\n",
++	    a->hs200 ? "HS200" : "HS400", a->mhz, dm.hs_stage, error, a->taps);
+ 	(void)msdc_hs_rollback();
+ 	return error;
+ }
+ 
+ /*
+- * Boot: HS400ES at 200 MHz, else 100 MHz, else stay on DDR52. A speed is kept
+- * only if the DMA read self-test (and the write one, if writes are on) passes
+- * at it. Boot-arg msdchs: 0 off, 100 never try 200 MHz.
++ * Run the attempt in msdc_hs_att from DDR52. A mode is kept only if the DMA
++ * read self-test (and the write one, if asked) passes in it.
++ */
++static int
++msdc_hs_run(bool test_writes, bool keep)
++{
++	uint8_t *ref = kalloc_data(HS_CHECK_BLOCKS * SECTOR, Z_WAITOK);
++	int error;
++
++	if (ref == NULL) {
++		return ENOMEM;
++	}
++	lck_mtx_lock(&dandelion_msdc_lock);
++	if (dm.hs_mhz) {
++		(void)msdc_hs_rollback();
++	}
++	dm.ddr.cfg = msdc_rd(MSDC_CFG);
++	dm.ddr.cfg0 = msdc_rd(EMMC50_CFG0);
++	dm.ddr.cfg1 = msdc_rd(EMMC50_CFG1);
++	dm.ddr.cfg3 = msdc_rd(EMMC50_CFG3);
++	dm.ddr.pb2 = msdc_rd(MSDC_PATCH_BIT2);
++	dm.ddr.sdc_cfg = msdc_rd(SDC_CFG);
++	dm.ddr.ds = msdc_rd_base(dm.top_regs, TOP_DS_TUNE);
++	error = msdc_xfer_dma(dm.first, HS_CHECK_BLOCKS, false);
++	if (!error) {
++		memcpy(ref, msdc_dma_buf, HS_CHECK_BLOCKS * SECTOR);
++		error = msdc_hs_try(&msdc_hs_att, ref);
++		if (!error && !keep) {
++			(void)msdc_hs_rollback();
++		}
++	} else {
++		msdc_recover();
++	}
++	lck_mtx_unlock(&dandelion_msdc_lock);
++	kfree_data(ref, HS_CHECK_BLOCKS * SECTOR);
++	dm.hs_err = error;
++	if (error || !keep) {
++		return error;
++	}
++	msdc_dma_selftest();
++	if (dm.dma && test_writes) {
++		msdc_dmaw_selftest();
++	}
++	if (!dm.dma || (test_writes && !dm.dmaw)) {
++		printf("DANDELION MSDC: %u MHz failed the self-test\n", msdc_hs_att.mhz);
++		lck_mtx_lock(&dandelion_msdc_lock);
++		(void)msdc_hs_rollback();
++		lck_mtx_unlock(&dandelion_msdc_lock);
++		dm.hs_stage = 6;
++		dm.hs_err = EIO;
++		msdc_dma_selftest();            /* restore the DDR52 verdicts */
++		if (dm.dma && test_writes) {
++			msdc_dmaw_selftest();
++		}
++		return EIO;
++	}
++	return 0;
++}
++
++static bool
++msdc_hs_possible(void)
++{
++	return dm.dma && dm.ext_csd_ok && (dm.dev_type & 0x40) && dm.strobe_support &&
++	       dm.top_regs && dm.infra_regs;
++}
++
++/*
++ * Boot: only with msdchs=1, HS400ES at 200 MHz, else 100 MHz, else DDR52. It
++ * does not work yet (no strobe delay passes), so it is off by default.
+  */
+ static void
+ msdc_hs400_enable(bool test_writes)
+ {
+-	static const uint32_t speeds[] = { 200, 100 };
+-	int want = 1;
+-	uint8_t *ref;
++	int want = 0;
+ 
+ 	PE_parse_boot_argn("msdchs", &want, sizeof(want));
+-	if (!want || !dm.dma || !dm.ext_csd_ok || !(dm.dev_type & 0x40) || !dm.strobe_support ||
+-	    !dm.top_regs || !dm.infra_regs) {
++	if (!want || !msdc_hs_possible()) {
+ 		return;
+ 	}
+-	ref = kalloc_data(HS_CHECK_BLOCKS * SECTOR, Z_WAITOK);
+-	if (ref == NULL) {
+-		return;
++	for (uint32_t mhz = 200; mhz >= 100 && !dm.hs_mhz; mhz -= 100) {
++		memset(&msdc_hs_att, 0, sizeof(msdc_hs_att));
++		msdc_hs_att.mhz = mhz;
++		msdc_hs_att.sweep_reg = dm.top_regs + TOP_DS_TUNE;
++		msdc_hs_att.sweep_shift = DS_DLY1_SHIFT;
++		msdc_hs_att.sweep_taps = 32;
++		(void)msdc_hs_run(test_writes, true);
+ 	}
+-	for (size_t i = 0; i < 2 && !dm.hs_mhz; i++) {
+-		uint32_t mhz = speeds[i];
+-		int error;
++}
+ 
+-		if (want == 100 && mhz > 100) {
+-			continue;
++/*
++ * Bring-up only (boot-arg msdcdebug=1): sysctl kern.dandelion_hs, root. Write a
++ * command line, read back the report. Tokens:
++ *   r:ADDR[:N]         read N registers
++ *   w:ADDR:MASK:VAL    change a register (stays)
++ *   es | hs200         try that mode, then go back to DDR52, with
++ *     mhz=100|200  sweep=ADDR:SHIFT:TAPS|none  o:ADDR:MASK:VAL (undone after)
++ *     keep               stay in the mode if the self-tests pass
++ * Numbers are hexadecimal. Addresses are physical, 0x10000000..0x11ffffff.
++ */
++#define HS_IO_PAGES 16
++static struct {
++	uint32_t pa;
++	vm_offset_t va;
++} msdc_io_pages[HS_IO_PAGES];
++
++static vm_offset_t
++msdc_io_map_pa(uint32_t pa)
++{
++	uint32_t page = pa & ~0xfffu;
++
++	if (pa < 0x10000000u || pa >= 0x12000000u || (pa & 3)) {
++		return 0;
++	}
++	for (int i = 0; i < HS_IO_PAGES; i++) {
++		if (!msdc_io_pages[i].va) {
++			msdc_io_pages[i].va = ml_io_map(page, 0x1000);
++			msdc_io_pages[i].pa = page;
+ 		}
+-		lck_mtx_lock(&dandelion_msdc_lock);
+-		dm.ddr.cfg = msdc_rd(MSDC_CFG);
+-		dm.ddr.cfg0 = msdc_rd(EMMC50_CFG0);
+-		dm.ddr.cfg1 = msdc_rd(EMMC50_CFG1);
+-		dm.ddr.cfg3 = msdc_rd(EMMC50_CFG3);
+-		dm.ddr.pb2 = msdc_rd(MSDC_PATCH_BIT2);
+-		dm.ddr.sdc_cfg = msdc_rd(SDC_CFG);
+-		dm.ddr.ds = msdc_rd_base(dm.top_regs, TOP_DS_TUNE);
+-		error = msdc_xfer_dma(dm.first, HS_CHECK_BLOCKS, false);
+-		if (!error) {
+-			memcpy(ref, msdc_dma_buf, HS_CHECK_BLOCKS * SECTOR);
+-			error = msdc_hs_try(mhz, ref);
++		if (msdc_io_pages[i].pa == page) {
++			return msdc_io_pages[i].va + (pa & 0xfff);
++		}
++	}
++	return 0;
++}
++
++/* The next ':'-separated hexadecimal number of a token. */
++static bool
++msdc_hex(const char **p, uint32_t *out)
++{
++	uint32_t v = 0;
++	int n = 0;
++
++	for (;; (*p)++, n++) {
++		char c = **p;
++		if (c >= '0' && c <= '9') {
++			v = v * 16 + (uint32_t)(c - '0');
++		} else if (c >= 'a' && c <= 'f') {
++			v = v * 16 + (uint32_t)(c - 'a' + 10);
+ 		} else {
+-			msdc_recover();
++			break;
+ 		}
+-		lck_mtx_unlock(&dandelion_msdc_lock);
+-		dm.hs_err = error;
+-		if (error) {
+-			continue;
++	}
++	if (**p == ':') {
++		(*p)++;
++	}
++	*out = v;
++	return n > 0;
++}
++
++static char msdc_hs_report[4096];
++
++#define HS_SAY(...) do { \
++	if (len < sizeof(msdc_hs_report)) { \
++		len += (size_t)snprintf(msdc_hs_report + len, sizeof(msdc_hs_report) - len, __VA_ARGS__); \
++	} \
++} while (0)
++
++static void
++msdc_hs_command(char *cmd)
++{
++	static struct msdc_hs_attempt a;
++	size_t len = 0;
++	bool try = false, keep = false, sweep_set = false;
++	char *next;
++
++	msdc_hs_report[0] = 0;
++	memset(&a, 0, sizeof(a));
++	a.mhz = 100;
++	for (char *tok = cmd; tok; tok = next) {
++		const char *p;
++		uint32_t addr = 0, x = 0, y = 0;
++
++		for (next = tok; *next && *next != ' ' && *next != '\n'; next++) {
++		}
++		if (*next) {
++			*next++ = 0;
++		} else {
++			next = NULL;
+ 		}
+-		msdc_dma_selftest();
+-		if (dm.dma && test_writes) {
+-			msdc_dmaw_selftest();
++		if (!*tok) {
++			continue;
+ 		}
+-		if (!dm.dma || (test_writes && !dm.dmaw)) {
+-			printf("DANDELION MSDC: HS400 %u MHz failed the self-test\n", mhz);
+-			lck_mtx_lock(&dandelion_msdc_lock);
+-			(void)msdc_hs_rollback();
+-			lck_mtx_unlock(&dandelion_msdc_lock);
+-			dm.hs_stage = 6;
+-			dm.hs_err = EIO;
+-			msdc_dma_selftest();            /* restore the DDR52 verdicts */
+-			if (dm.dma && test_writes) {
+-				msdc_dmaw_selftest();
++		if (!strcmp(tok, "es") || !strcmp(tok, "hs200")) {
++			try = true;
++			a.hs200 = tok[0] == 'h';
++		} else if (!strcmp(tok, "keep")) {
++			keep = true;
++		} else if (!strcmp(tok, "mhz=100") || !strcmp(tok, "mhz=200")) {
++			a.mhz = tok[4] == '2' ? 200 : 100;
++		} else if (!strcmp(tok, "sweep=none")) {
++			sweep_set = true;
++		} else if (!strncmp(tok, "sweep=", 6)) {
++			p = tok + 6;
++			if (!msdc_hex(&p, &addr) || !msdc_hex(&p, &x) || !msdc_hex(&p, &y) ||
++			    x > 31 || y == 0 || y > HS_MAX_TAPS || !(a.sweep_reg = msdc_io_map_pa(addr))) {
++				goto bad;
++			}
++			a.sweep_shift = x;
++			a.sweep_taps = y;
++			sweep_set = true;
++		} else if (!strncmp(tok, "r:", 2)) {
++			p = tok + 2;
++			if (!msdc_hex(&p, &addr)) {
++				goto bad;
++			}
++			if (!msdc_hex(&p, &x) || x == 0 || x > 64) {
++				x = 1;
++			}
++			for (uint32_t i = 0; i < x; i++) {
++				vm_offset_t reg = msdc_io_map_pa(addr + 4 * i);
++				if (!reg) {
++					goto bad;
++				}
++				HS_SAY("%08x=%08x\n", addr + 4 * i, msdc_io_read(reg));
+ 			}
++		} else if (!strncmp(tok, "w:", 2) || !strncmp(tok, "o:", 2)) {
++			vm_offset_t reg;
++			p = tok + 2;
++			if (!msdc_hex(&p, &addr) || !msdc_hex(&p, &x) || !msdc_hex(&p, &y) ||
++			    !(reg = msdc_io_map_pa(addr))) {
++				goto bad;
++			}
++			if (tok[0] == 'w') {
++				uint32_t old = msdc_io_read(reg);
++				msdc_io_update(reg, x, y);
++				HS_SAY("%08x: %08x -> %08x\n", addr, old, msdc_io_read(reg));
++			} else {
++				if (a.nov >= HS_MAX_OVERRIDES) {
++					goto bad;
++				}
++				a.ov[a.nov].reg = reg;
++				a.ov[a.nov].mask = x;
++				a.ov[a.nov].val = y;
++				a.nov++;
++			}
++		} else {
++			goto bad;
+ 		}
++		continue;
++bad:
++		HS_SAY("bad token \"%s\"\n", tok);
++		return;
+ 	}
+-	printf("DANDELION MSDC: bus %s, %u MHz, strobe delay %u (window %u, mask 0x%08x), CFG 0x%x\n",
+-	    dm.hs_mhz ? "HS400ES" : "DDR52", dm.hs_mhz ? dm.hs_mhz : 50, dm.hs_dly1, dm.hs_win,
+-	    dm.hs_mask, msdc_rd(MSDC_CFG));
+-	kfree_data(ref, HS_CHECK_BLOCKS * SECTOR);
++	if (!try) {
++		return;
++	}
++	if (!msdc_hs_possible()) {
++		HS_SAY("not possible on this card or driver state\n");
++		return;
++	}
++	if (!sweep_set && !a.hs200) {
++		a.sweep_reg = dm.top_regs + TOP_DS_TUNE;
++		a.sweep_shift = DS_DLY1_SHIFT;
++		a.sweep_taps = 32;
++	}
++	lck_mtx_lock(&dandelion_msdc_lock);
++	if (dm.hs_mhz) {
++		(void)msdc_hs_rollback();       /* undoes the previous attempt's overrides */
++	}
++	msdc_hs_att = a;
++	lck_mtx_unlock(&dandelion_msdc_lock);
++	int error = msdc_hs_run(dm.dmaw, keep);
++	HS_SAY("%s %u MHz: error %d stage %u, window %u, centre %u%s\ntaps %s\nbad status %08x\n",
++	    a.hs200 ? "HS200" : "HS400ES", a.mhz, error, dm.hs_stage, dm.hs_win, dm.hs_dly1,
++	    dm.hs_mhz ? ", KEPT" : "", msdc_hs_att.taps, msdc_hs_att.status);
++}
++
++static int
++sysctl_dandelion_hs SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	static uint32_t busy;
++	static char cmd[512];
++	int debug = 0, error = 0;
++
++	if (!PE_parse_boot_argn("msdcdebug", &debug, sizeof(debug)) || !debug || !dm.ready) {
++		return ENOTSUP;
++	}
++	if (!os_atomic_cmpxchg(&busy, 0, 1, acquire)) {
++		return EBUSY;
++	}
++	if (req->newptr) {
++		size_t n = req->newlen;
++		if (n >= sizeof(cmd)) {
++			error = EINVAL;
++		} else {
++			error = SYSCTL_IN(req, cmd, n);
++		}
++		if (!error) {
++			cmd[n] = 0;
++			msdc_hs_command(cmd);
++		}
++	}
++	if (!error) {
++		error = SYSCTL_OUT(req, msdc_hs_report, strlen(msdc_hs_report) + 1);
++	}
++	os_atomic_store(&busy, 0, release);
++	return error;
+ }
+ 
++SYSCTL_PROC(_kern, OID_AUTO, dandelion_hs,
++    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_dandelion_hs, "A", "dandelion eMMC bus mode experiments (msdcdebug=1)");
++
+ static int
+ msdc_map(void)
+ {

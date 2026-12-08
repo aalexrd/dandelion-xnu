@@ -211,6 +211,9 @@ jobs:
                   '0174-dandelion-usb-highspeed.patch',
                   '0175-dandelion-msdc-fast.patch',
                   '0176-dandelion-msdc-rawio-diag.patch',
+                  '0177-dandelion-msdc-hs400es.patch',
+                  '0178-dandelion-msdc-hs-experiments.patch',
+                  '0179-dandelion-msdc-hs400-dma.patch',
               ])
           failures = []
           for name in required:

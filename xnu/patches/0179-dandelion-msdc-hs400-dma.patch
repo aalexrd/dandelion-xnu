@@ -1,0 +1,102 @@
+diff --git a/bsd/dev/dandelion_msdc.c b/bsd/dev/dandelion_msdc.c
+index 00ad1bd..d17249e 100644
+--- a/bsd/dev/dandelion_msdc.c
++++ b/bsd/dev/dandelion_msdc.c
+@@ -427,6 +427,10 @@ msdc_switch(uint8_t index, uint8_t value, uint64_t timeout_ns)
+ 	return 0;
+ }
+ 
++static uint8_t msdc_dma_buf[MULTI_MAX * SECTOR] __attribute__((aligned(16384)));
++static int msdc_dma_rw_retry(uint64_t lba, uint32_t n, bool write);
++static void msdc_recover(void);
++
+ /*
+  * n blocks from absolute lba into buf (n * 512 bytes, 4-byte aligned): CMD17
+  * for one block, CMD18 + CMD12 for more (HackiOS mtk redwood_emmc.c does the
+@@ -441,6 +445,19 @@ msdc_read_blocks(uint64_t lba, uint32_t n, uint32_t *buf)
+ 	if (lba > UINT32_MAX || n == 0 || n > MULTI_MAX) {
+ 		return EINVAL;
+ 	}
++	/* PIO cannot keep up with the fast bus modes: bounce through DMA there. */
++	if (dm.hs_mhz) {
++		for (uint32_t done = 0, c; done < n; done += c) {
++			c = MIN(n - done, dm.dma_max);
++			int e = msdc_dma_rw_retry(lba + done, c, false);
++			if (e) {
++				msdc_recover();
++				return e;
++			}
++			memcpy(buf + (size_t)done * (SECTOR / 4), msdc_dma_buf, (size_t)c * SECTOR);
++		}
++		return 0;
++	}
+ 	/* Host idle, and DAT0 high: the card has finished programming any earlier write. */
+ 	while ((msdc_rd(SDC_STS) & STS_BUSY) || !(msdc_rd(MSDC_PS) & PS_DAT0)) {
+ 		if (mach_absolute_time() > deadline) {
+@@ -519,7 +536,6 @@ msdc_read_blocks(uint64_t lba, uint32_t n, uint32_t *buf)
+  * DMA bounce buffer: in the kernel image, so physically contiguous. A transfer
+  * that goes wrong can only ever scribble on it.
+  */
+-static uint8_t msdc_dma_buf[MULTI_MAX * SECTOR] __attribute__((aligned(16384)));
+ 
+ /* After a failed transfer: stop the DMA engine, reset the host, back to PIO. */
+ static void
+@@ -793,6 +809,15 @@ msdc_write_sector(uint64_t lba, const uint32_t *buf)
+ 		    lba, dm.first, dm.nsectors);
+ 		return EPERM;
+ 	}
++	if (dm.hs_mhz) {
++		/* buf may lie inside msdc_dma_buf, at or after its start */
++		memmove(msdc_dma_buf, buf, SECTOR);
++		error = msdc_dma_rw_retry(lba, 1, true);
++		if (error) {
++			msdc_recover();
++		}
++		return error;
++	}
+ 	error = msdc_wait_ready(deadline, true, &pre_busy_ns);
+ 	if (error) {
+ 		return error;
+@@ -1126,7 +1151,8 @@ msdc_hs_try(struct msdc_hs_attempt *a, const uint8_t *ref)
+ 	} else {
+ 		msdc_wr(MSDC_PATCH_BIT2, dm.ddr.pb2 & ~PB2_CFGCRCSTS);
+ 		msdc_wr(EMMC50_CFG3, (dm.ddr.cfg3 & ~CFG3_OUTS_WR) | 2u);
+-		msdc_wr(EMMC50_CFG0, dm.ddr.cfg0 | CFG0_PADCMD_LATCHCK | CFG0_CMD_RESP_SEL);
++		/* no response passes if the strobe samples commands on this board */
++		msdc_wr(EMMC50_CFG0, dm.ddr.cfg0 & ~(CFG0_PADCMD_LATCHCK | CFG0_CMD_RESP_SEL));
+ 		msdc_wr(EMMC50_CFG1, dm.ddr.cfg1 | CFG1_DS_CFG);
+ 		msdc_set_ds_tune(DS_DLY_SEL);
+ 		clock = CFG_CKMOD_HS400 | (a->mhz == 200 ? CFG_HS400_CK : 0);
+@@ -1249,7 +1275,7 @@ msdc_hs_run(bool test_writes, bool keep)
+ 	if (dm.dma && test_writes) {
+ 		msdc_dmaw_selftest();
+ 	}
+-	if (!dm.dma || (test_writes && !dm.dmaw)) {
++	if (!dm.hs_mhz || !dm.dma || (test_writes && !dm.dmaw)) {
+ 		printf("DANDELION MSDC: %u MHz failed the self-test\n", msdc_hs_att.mhz);
+ 		lck_mtx_lock(&dandelion_msdc_lock);
+ 		(void)msdc_hs_rollback();
+@@ -1273,19 +1299,19 @@ msdc_hs_possible(void)
+ }
+ 
+ /*
+- * Boot: only with msdchs=1, HS400ES at 200 MHz, else 100 MHz, else DDR52. It
+- * does not work yet (no strobe delay passes), so it is off by default.
++ * Boot: HS400ES at 200 MHz, else 100 MHz, else DDR52. msdchs=0 turns it off,
++ * msdchs=100 skips 200 MHz.
+  */
+ static void
+ msdc_hs400_enable(bool test_writes)
+ {
+-	int want = 0;
++	int want = 200;
+ 
+ 	PE_parse_boot_argn("msdchs", &want, sizeof(want));
+ 	if (!want || !msdc_hs_possible()) {
+ 		return;
+ 	}
+-	for (uint32_t mhz = 200; mhz >= 100 && !dm.hs_mhz; mhz -= 100) {
++	for (uint32_t mhz = want == 100 ? 100 : 200; mhz >= 100 && !dm.hs_mhz; mhz -= 100) {
+ 		memset(&msdc_hs_att, 0, sizeof(msdc_hs_att));
+ 		msdc_hs_att.mhz = mhz;
+ 		msdc_hs_att.sweep_reg = dm.top_regs + TOP_DS_TUNE;

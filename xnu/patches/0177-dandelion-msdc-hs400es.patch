@@ -1,0 +1,434 @@
+diff --git a/bsd/dev/dandelion_msdc.c b/bsd/dev/dandelion_msdc.c
+index a0a8ca3..966deed 100644
+--- a/bsd/dev/dandelion_msdc.c
++++ b/bsd/dev/dandelion_msdc.c
+@@ -133,6 +133,39 @@ extern int get_preemption_level(void);
+ #define CMD23           (23u | (1u << 7))                               /* SET_BLOCK_COUNT (R1) */
+ #define R1_SWITCH_ERROR (1u << 7)
+ #define R1_ILLEGAL_CMD  (1u << 22)
++#define CMD13           (13u | (1u << 7))                               /* SEND_STATUS (R1) */
++#define R1_STATE_MASK   (0xfu << 9)
++#define R1_STATE_TRAN   (4u << 9)
++#define RCA_ARG         (1u << 16)      /* the card's address as LK leaves it */
++
++/*
++ * HS400 with enhanced strobe. Bits as in Linux drivers/mmc/host/mtk-sd.c
++ * (12-bit divider layout); the source clock is 400 MHz (msdcpll).
++ */
++#define CFG_CKSTB       (1u << 7)
++#define CFG_CKDIV       (0xfffu << 8)
++#define CFG_CKMOD       (3u << 20)
++#define CFG_CKMOD_HS400 (3u << 20)
++#define CFG_HS400_CK    (1u << 22)      /* 200 MHz; without it divider 0 is 100 MHz */
++#define CFG_CLK_FIELDS  (CFG_CKDIV | CFG_CKMOD | CFG_HS400_CK)
++#define SDC_CFG_DTOC    (0xffu << 24)   /* data timeout, in units of card clocks */
++#define SDC_CFG_DTOC_HS (0x40u << 24)
++#define PB2_CFGCRCSTS   (1u << 28)      /* must be 0 in HS400 */
++#define CFG0_PADCMD_LATCHCK (1u << 0)
++#define CFG0_CMD_RESP_SEL   (1u << 9)
++#define CFG1_DS_CFG     (1u << 28)
++#define CFG3_OUTS_WR    0x1fu
++#define TOP_DS_TUNE     0x0cu           /* in the 0x11cd0000 block */
++#define DS_DLY_SEL      (1u << 16)
++#define DS_DLY1_SHIFT   10u
++#define INFRACFG_PA     0x10001000u
++#define IFR5_SET        0xc0u           /* clock gates: write 1 to gate */
++#define IFR5_CLR        0xc4u
++#define IFR5_STA        0xc8u
++#define IFR5_MSDC0_SRC  (1u << 9)
++#define HS_CHECK_BLOCKS 16u
++#define HS_TUNE_TIMEOUT_NS (100ull * NSEC_PER_MSEC)
++
+ #define MULTI_MAX       1024u           /* 512 KiB max DMA bounce buffer */
+ #define TIMEOUT_NS      (5ull * NSEC_PER_SEC)
+ #define BUSY_SPIN_NS    (200ull * NSEC_PER_USEC)
+@@ -168,7 +201,17 @@ static struct {
+ 	uint64_t dma_retries, dma_errs, cmd23_errs, buf_map_errs, range_errs;
+ 	uint64_t log_ops, log_bytes;
+ 	uint64_t rd_hist[5], wr_hist[5];        /* <=4K, <=16K, <=64K, <=128K, >128K */
++	vm_offset_t infra_regs;
++	uint64_t timeout_ns;                    /* short while tuning */
++	bool tuning;                            /* failures are expected: stay quiet */
++	uint32_t hs_mhz;                        /* 0 = DDR52 as LK left it */
++	uint32_t hs_dly1, hs_mask, hs_win, hs_stage, hs_fallbacks;
++	int hs_err;
++	struct {
++		uint32_t cfg, cfg0, cfg1, cfg3, pb2, sdc_cfg, ds;
++	} ddr;                                  /* host registers to go back to */
+ } dm = {
++	.timeout_ns = TIMEOUT_NS,
+ 	.dma_max = MULTI_MAX,
+ 	.cmd23 = true,
+ };
+@@ -208,7 +251,7 @@ msdc_deadline_ns(uint64_t timeout_ns)
+ static uint64_t
+ msdc_deadline(void)
+ {
+-	return msdc_deadline_ns(TIMEOUT_NS);
++	return msdc_deadline_ns(dm.timeout_ns);
+ }
+ 
+ static int
+@@ -295,7 +338,7 @@ msdc_send_cmd_nodata(uint32_t cmd, uint32_t arg, bool wait_busy, uint32_t *resp_
+ static int
+ msdc_stop(void)
+ {
+-	return msdc_send_cmd_nodata(CMD12, 0, true, NULL, TIMEOUT_NS);
++	return msdc_send_cmd_nodata(CMD12, 0, true, NULL, dm.timeout_ns);
+ }
+ 
+ /* Read 512-byte EXT_CSD register using CMD8 in PIO mode. */
+@@ -561,9 +604,11 @@ msdc_xfer_dma(uint64_t lba, uint32_t n, bool write)
+ 
+ 	if (n > 1 && dm.cmd23) {
+ 		uint32_t c23_resp = 0;
+-		int c23_err = msdc_send_cmd_nodata(CMD23, n, false, &c23_resp, TIMEOUT_NS);
++		int c23_err = msdc_send_cmd_nodata(CMD23, n, false, &c23_resp, dm.timeout_ns);
+ 		if (!c23_err && !(c23_resp & R1_ILLEGAL_CMD)) {
+ 			used_cmd23 = true;
++		} else if (dm.tuning) {
++			return EIO;
+ 		} else {
+ 			dm.cmd23 = false;
+ 			dm.cmd23_errs++;
+@@ -605,7 +650,9 @@ msdc_xfer_dma(uint64_t lba, uint32_t n, bool write)
+ 		}
+ 	}
+ 	if (st & (INT_CMDTMO | INT_RSPCRCERR)) {
+-		printf("DANDELION MSDC: DMA lba %llu: command failed, int 0x%x\n", lba, st);
++		if (!dm.tuning) {
++			printf("DANDELION MSDC: DMA lba %llu: command failed, int 0x%x\n", lba, st);
++		}
+ 		return EIO;
+ 	}
+ 	msdc_wr(MSDC_DMA_CTRL, msdc_rd(MSDC_DMA_CTRL) | DMA_CTRL_START);
+@@ -615,14 +662,18 @@ msdc_xfer_dma(uint64_t lba, uint32_t n, bool write)
+ 			break;
+ 		}
+ 		if (mach_absolute_time() > deadline) {
+-			printf("DANDELION MSDC: DMA lba %llu x%u: stall, int 0x%x dma_cfg 0x%x\n", lba, n,
+-			    st, msdc_rd(MSDC_DMA_CFG));
++			if (!dm.tuning) {
++				printf("DANDELION MSDC: DMA lba %llu x%u: stall, int 0x%x dma_cfg 0x%x\n",
++				    lba, n, st, msdc_rd(MSDC_DMA_CFG));
++			}
+ 			return ETIMEDOUT;
+ 		}
+ 	}
+ 	msdc_wr(MSDC_INT, st);
+ 	if (st & (INT_DATTMO | INT_DATCRCERR)) {
+-		printf("DANDELION MSDC: DMA lba %llu x%u: data error, int 0x%x\n", lba, n, st);
++		if (!dm.tuning) {
++			printf("DANDELION MSDC: DMA lba %llu x%u: data error, int 0x%x\n", lba, n, st);
++		}
+ 		return EIO;
+ 	}
+ 	msdc_wr(MSDC_DMA_CTRL, msdc_rd(MSDC_DMA_CTRL) | DMA_CTRL_STOP);
+@@ -906,6 +957,244 @@ out:
+ 	}
+ }
+ 
++/*
++ * Change the card clock's mode and divider with the source clock gated, as
++ * Linux does. Everything else in MSDC_CFG is kept.
++ */
++static int
++msdc_set_clock(uint32_t fields)
++{
++	bool gate = !(msdc_rd_base(dm.infra_regs, IFR5_STA) & IFR5_MSDC0_SRC);
++	uint64_t deadline;
++
++	if (gate) {
++		*(volatile uint32_t *)(dm.infra_regs + IFR5_SET) = IFR5_MSDC0_SRC;
++		(void)msdc_rd_base(dm.infra_regs, IFR5_STA);
++	}
++	msdc_wr(MSDC_CFG, (msdc_rd(MSDC_CFG) & ~CFG_CLK_FIELDS) | (fields & CFG_CLK_FIELDS));
++	(void)msdc_rd(MSDC_CFG);
++	if (gate) {
++		*(volatile uint32_t *)(dm.infra_regs + IFR5_CLR) = IFR5_MSDC0_SRC;
++	}
++	deadline = msdc_deadline_ns(50ull * NSEC_PER_MSEC);
++	while (!(msdc_rd(MSDC_CFG) & CFG_CKSTB)) {
++		if (mach_absolute_time() > deadline) {
++			return ETIMEDOUT;
++		}
++	}
++	return 0;
++}
++
++static void
++msdc_set_ds_tune(uint32_t v)
++{
++	*(volatile uint32_t *)(dm.top_regs + TOP_DS_TUNE) = v;
++	delay(10);
++}
++
++/*
++ * Back to DDR52: the host first (the card accepts commands at the lower clock),
++ * then the card's timing and bus width. The dandelion_msdc_lock is held.
++ */
++static int
++msdc_hs_rollback(void)
++{
++	int error;
++
++	msdc_wr(MSDC_DMA_CTRL, msdc_rd(MSDC_DMA_CTRL) | DMA_CTRL_STOP);
++	(void)msdc_set_clock(dm.ddr.cfg);
++	msdc_wr(EMMC50_CFG0, dm.ddr.cfg0);
++	msdc_wr(EMMC50_CFG1, dm.ddr.cfg1);
++	msdc_wr(EMMC50_CFG3, dm.ddr.cfg3);
++	msdc_wr(MSDC_PATCH_BIT2, dm.ddr.pb2);
++	msdc_wr(SDC_CFG, dm.ddr.sdc_cfg);
++	msdc_set_ds_tune(dm.ddr.ds);
++	msdc_recover();
++	error = msdc_switch(185, 0x01, 5ull * NSEC_PER_SEC);
++	if (error) {
++		msdc_recover();
++		error = msdc_switch(185, 0x01, 5ull * NSEC_PER_SEC);
++	}
++	if (!error) {
++		error = msdc_switch(183, 0x06, 5ull * NSEC_PER_SEC);
++	}
++	if (error) {
++		msdc_recover();
++		printf("DANDELION MSDC: back to DDR52 failed (%d)\n", error);
++	}
++	dm.hs_mhz = 0;
++	dm.hs_timing = 0x01;
++	dm.bus_width = 0x06;
++	return error;
++}
++
++/* One data strobe delay: card status, EXT_CSD and a DMA read against ref. */
++static bool
++msdc_hs_check(const uint8_t *ref)
++{
++	static uint32_t ext_w[SECTOR / 4];
++	uint8_t *ext = (uint8_t *)ext_w;
++	uint32_t resp = 0;
++
++	if (msdc_send_cmd_nodata(CMD13, RCA_ARG, false, &resp, dm.timeout_ns) ||
++	    (resp & R1_SWITCH_ERROR) || (resp & R1_STATE_MASK) != R1_STATE_TRAN) {
++		return false;
++	}
++	if (msdc_read_ext_csd(ext) || ext[185] != 0x03 || ext[183] != 0x86) {
++		return false;
++	}
++	memset(msdc_dma_buf, 0xa5, HS_CHECK_BLOCKS * SECTOR);
++	return msdc_xfer_dma(dm.first, HS_CHECK_BLOCKS, false) == 0 &&
++	       memcmp(msdc_dma_buf, ref, HS_CHECK_BLOCKS * SECTOR) == 0;
++}
++
++/*
++ * From DDR52 to HS400ES at mhz, then sweep the data strobe delay and keep the
++ * middle of the widest passing window. Rolls back on any failure. The
++ * dandelion_msdc_lock is held.
++ */
++static int
++msdc_hs_try(uint32_t mhz, const uint8_t *ref)
++{
++	uint32_t mask = 0, best = 0, best_len = 0;
++	int error;
++
++	dm.hs_stage = 1;
++	error = msdc_switch(183, 0x86, 5ull * NSEC_PER_SEC);    /* 8-bit DDR, enhanced strobe */
++	if (!error) {
++		dm.hs_stage = 2;
++		error = msdc_switch(185, 0x03, 5ull * NSEC_PER_SEC);    /* HS400 */
++		delay(1000);
++	}
++	if (error) {
++		goto fail;
++	}
++	dm.hs_stage = 3;
++	msdc_wr(MSDC_PATCH_BIT2, dm.ddr.pb2 & ~PB2_CFGCRCSTS);
++	msdc_wr(EMMC50_CFG3, (dm.ddr.cfg3 & ~CFG3_OUTS_WR) | 2u);
++	msdc_wr(EMMC50_CFG0, dm.ddr.cfg0 | CFG0_PADCMD_LATCHCK | CFG0_CMD_RESP_SEL);
++	msdc_wr(EMMC50_CFG1, dm.ddr.cfg1 | CFG1_DS_CFG);
++	msdc_wr(SDC_CFG, (dm.ddr.sdc_cfg & ~SDC_CFG_DTOC) | SDC_CFG_DTOC_HS);
++	error = msdc_set_clock(CFG_CKMOD_HS400 | (mhz == 200 ? CFG_HS400_CK : 0));
++	if (error) {
++		goto fail;
++	}
++
++	dm.hs_stage = 4;
++	dm.tuning = true;
++	dm.timeout_ns = HS_TUNE_TIMEOUT_NS;
++	for (uint32_t dly = 0; dly < 32; dly++) {
++		msdc_set_ds_tune(DS_DLY_SEL | (dly << DS_DLY1_SHIFT));
++		if (msdc_hs_check(ref)) {
++			mask |= 1u << dly;
++		} else {
++			msdc_recover();
++		}
++	}
++	for (uint32_t i = 0, len = 0; i < 32; i++) {
++		len = (mask & (1u << i)) ? len + 1 : 0;
++		if (len > best_len) {
++			best_len = len;
++			best = i + 1 - len;
++		}
++	}
++	dm.tuning = false;
++	dm.timeout_ns = TIMEOUT_NS;
++	dm.hs_mask = mask;
++	dm.hs_win = best_len;
++	if (best_len < 3) {
++		error = EIO;
++		goto fail;
++	}
++	dm.hs_dly1 = best + best_len / 2;
++	msdc_set_ds_tune(DS_DLY_SEL | (dm.hs_dly1 << DS_DLY1_SHIFT));
++	if (!msdc_hs_check(ref)) {
++		error = EIO;
++		goto fail;
++	}
++	dm.hs_stage = 5;
++	dm.hs_mhz = mhz;
++	dm.hs_timing = 0x03;
++	dm.bus_width = 0x86;
++	return 0;
++fail:
++	printf("DANDELION MSDC: HS400 %u MHz failed at stage %u (%d), strobe mask 0x%08x\n",
++	    mhz, dm.hs_stage, error, mask);
++	(void)msdc_hs_rollback();
++	return error;
++}
++
++/*
++ * Boot: HS400ES at 200 MHz, else 100 MHz, else stay on DDR52. A speed is kept
++ * only if the DMA read self-test (and the write one, if writes are on) passes
++ * at it. Boot-arg msdchs: 0 off, 100 never try 200 MHz.
++ */
++static void
++msdc_hs400_enable(bool test_writes)
++{
++	static const uint32_t speeds[] = { 200, 100 };
++	int want = 1;
++	uint8_t *ref;
++
++	PE_parse_boot_argn("msdchs", &want, sizeof(want));
++	if (!want || !dm.dma || !dm.ext_csd_ok || !(dm.dev_type & 0x40) || !dm.strobe_support ||
++	    !dm.top_regs || !dm.infra_regs) {
++		return;
++	}
++	ref = kalloc_data(HS_CHECK_BLOCKS * SECTOR, Z_WAITOK);
++	if (ref == NULL) {
++		return;
++	}
++	for (size_t i = 0; i < 2 && !dm.hs_mhz; i++) {
++		uint32_t mhz = speeds[i];
++		int error;
++
++		if (want == 100 && mhz > 100) {
++			continue;
++		}
++		lck_mtx_lock(&dandelion_msdc_lock);
++		dm.ddr.cfg = msdc_rd(MSDC_CFG);
++		dm.ddr.cfg0 = msdc_rd(EMMC50_CFG0);
++		dm.ddr.cfg1 = msdc_rd(EMMC50_CFG1);
++		dm.ddr.cfg3 = msdc_rd(EMMC50_CFG3);
++		dm.ddr.pb2 = msdc_rd(MSDC_PATCH_BIT2);
++		dm.ddr.sdc_cfg = msdc_rd(SDC_CFG);
++		dm.ddr.ds = msdc_rd_base(dm.top_regs, TOP_DS_TUNE);
++		error = msdc_xfer_dma(dm.first, HS_CHECK_BLOCKS, false);
++		if (!error) {
++			memcpy(ref, msdc_dma_buf, HS_CHECK_BLOCKS * SECTOR);
++			error = msdc_hs_try(mhz, ref);
++		} else {
++			msdc_recover();
++		}
++		lck_mtx_unlock(&dandelion_msdc_lock);
++		dm.hs_err = error;
++		if (error) {
++			continue;
++		}
++		msdc_dma_selftest();
++		if (dm.dma && test_writes) {
++			msdc_dmaw_selftest();
++		}
++		if (!dm.dma || (test_writes && !dm.dmaw)) {
++			printf("DANDELION MSDC: HS400 %u MHz failed the self-test\n", mhz);
++			lck_mtx_lock(&dandelion_msdc_lock);
++			(void)msdc_hs_rollback();
++			lck_mtx_unlock(&dandelion_msdc_lock);
++			dm.hs_stage = 6;
++			dm.hs_err = EIO;
++			msdc_dma_selftest();            /* restore the DDR52 verdicts */
++			if (dm.dma && test_writes) {
++				msdc_dmaw_selftest();
++			}
++		}
++	}
++	printf("DANDELION MSDC: bus %s, %u MHz, strobe delay %u (window %u, mask 0x%08x), CFG 0x%x\n",
++	    dm.hs_mhz ? "HS400ES" : "DDR52", dm.hs_mhz ? dm.hs_mhz : 50, dm.hs_dly1, dm.hs_win,
++	    dm.hs_mask, msdc_rd(MSDC_CFG));
++	kfree_data(ref, HS_CHECK_BLOCKS * SECTOR);
++}
++
+ static int
+ msdc_map(void)
+ {
+@@ -926,6 +1215,7 @@ msdc_map(void)
+ 	dm.top_regs = ml_io_map(MSDC0_TOP_PA, 0x1000);
+ 	dm.topck_regs = ml_io_map(TOPCKGEN_PA, 0x1000);
+ 	dm.apmixed_regs = ml_io_map(APMIXED_PA, 0x1000);
++	dm.infra_regs = ml_io_map(INFRACFG_PA, 0x1000);
+ 	dm.secsize = SECTOR;
+ 	dm.mapped = true;
+ 	msdc_wr(MSDC_INTEN, 0);                 /* polled operation */
+@@ -1069,6 +1359,12 @@ msdc_dma_rw_retry(uint64_t lba, uint32_t n, bool write)
+ 		dm.dma_retries++;
+ 		error = msdc_xfer_dma(lba, n, write);
+ 	}
++	if (error && dm.hs_mhz) {
++		printf("DANDELION MSDC: HS400 error at run time, falling back to DDR52\n");
++		dm.hs_fallbacks++;
++		(void)msdc_hs_rollback();
++		error = msdc_xfer_dma(lba, n, write);
++	}
+ 	return error;
+ }
+ 
+@@ -1828,7 +2124,7 @@ static int
+ sysctl_dandelion_msdc SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(oidp, arg1, arg2)
+-	char buf[1536];
++	char buf[2048];
+ 	int len;
+ 
+ 	if (!dm.mapped) {
+@@ -1844,7 +2140,8 @@ sysctl_dandelion_msdc SYSCTL_HANDLER_ARGS
+ 	    "rd: ops=%llu (dma=%llu pio=%llu) bytes=%llu ms=%llu hw_ms=%llu hist=[%llu,%llu,%llu,%llu,%llu]\n"
+ 	    "wr: ops=%llu (dma=%llu pio=%llu) bytes=%llu ms=%llu hw_ms=%llu busy_ms=%llu max_busy_us=%llu hist=[%llu,%llu,%llu,%llu,%llu]\n"
+ 	    "sync: flushes=%llu ms=%llu max_us=%llu retries=%llu errs=%llu cmd23_errs=%llu log=%llu/%lluB\n"
+-	    "errs: buf_map=%llu range=%llu throttle=[%d,%d,%d,%d]",
++	    "errs: buf_map=%llu range=%llu throttle=[%d,%d,%d,%d]\n"
++	    "hs: mhz=%u dly1=%u window=%u mask=0x%08x stage=%u err=%d fallbacks=%u",
+ 	    dm.dma ? 1 : 0, dm.dmaw ? 1 : 0, dm.dma_max, dm.cmd23 ? 1 : 0,
+ 	    dm.cache_on ? 1 : 0, dm.cache_ctrl_init, dm.cache_size_kib,
+ 	    dm.boot_rd_kib, dm.boot_rd_us, dm.boot_wr_kib, dm.boot_wr_us,
+@@ -1873,7 +2170,8 @@ sysctl_dandelion_msdc SYSCTL_HANDLER_ARGS
+ 	    dm.flushes, dm.flush_ns / 1000000ULL, dm.flush_max_us,
+ 	    dm.dma_retries, dm.dma_errs, dm.cmd23_errs, dm.log_ops, dm.log_bytes,
+ 	    dm.buf_map_errs, dm.range_errs,
+-	    throttled_count[0], throttled_count[1], throttled_count[2], throttled_count[3]);
++	    throttled_count[0], throttled_count[1], throttled_count[2], throttled_count[3],
++	    dm.hs_mhz, dm.hs_dly1, dm.hs_win, dm.hs_mask, dm.hs_stage, dm.hs_err, dm.hs_fallbacks);
+ 	if (len < 0) {
+ 		len = 0;
+ 	} else if (len >= (int)sizeof(buf)) {
+@@ -1970,9 +2268,11 @@ dandelion_msdc_init(void)
+ 		int dmaw = 1;
+ 		PE_parse_boot_argn("msdcdmaw", &dmaw, sizeof(dmaw));
+ 		/* Same partition size floor as the log ring, with room to spare (2 GiB). */
+-		if (dmaw && dm.dma && dm.writable && dm.nsectors > (1u << 22)) {
++		bool test_writes = dmaw && dm.dma && dm.writable && dm.nsectors > (1u << 22);
++		if (test_writes) {
+ 			msdc_dmaw_selftest();
+ 		}
++		msdc_hs400_enable(test_writes && dm.dmaw);
+ 	}
+ 	dm.ready = true;
+ 	printf("DANDELION MSDC: \"%s\": first sector 0x%llx, %llu MiB, %s (dma_max=%u cmd23=%d cache=%d)\n",

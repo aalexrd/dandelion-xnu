@@ -393,6 +393,10 @@ setup(void)
 		setenv("ZINK_VULKAN_LIBRARY", DIR_GL "/libvulkan_powervr_mesa.dylib", 1);
 	setenv("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 1);
 	setenv("MESA_VK_ABORT_ON_DEVICE_LOSS", "0", 1);
+	(void)mkdir("/private/var/tmp/dandelion-gl-cache", 0777);
+	(void)chmod("/private/var/tmp/dandelion-gl-cache", 0777);
+	setenv("MESA_SHADER_CACHE_DIR", "/private/var/tmp/dandelion-gl-cache", 1);
+	setenv("MESA_SHADER_CACHE_DISABLE", "false", 1);
 	if (strcmp(getprogname(), "backboardd") == 0) {
 		crash_loop_guard();
 	}

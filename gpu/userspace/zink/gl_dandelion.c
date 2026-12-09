@@ -13,6 +13,8 @@
 #include <fcntl.h>
 #include <sys/sysctl.h>
 #include <libkern/OSCacheControl.h>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
 #include <mach/mach.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -212,6 +214,150 @@ dandelion_sysctlbyname(const char *name, void *old, size_t *oldlen, void *new, s
 		}
 	}
 	return ret;
+}
+
+extern void redwood_gl_function_values(void *context, unsigned function, unsigned index,
+    size_t components, size_t count, const float *values);
+
+static void (*orig_function_uniform)(void *context, unsigned index, size_t components,
+    size_t count, const float *values);
+
+static void
+my_function_uniform(void *context, unsigned index, size_t components, size_t count,
+    const float *values)
+{
+	static int logged;
+
+	if (context != NULL) {
+		uint8_t *inner = *(uint8_t **)((char *)context + 0x10);
+
+		if (inner != NULL) {
+			uint8_t function = inner[0x10];
+
+			if (!logged) {
+				logged = 1;
+				dprintf(2, "hook: first function_uniform func=%u idx=%u comp=%zu count=%zu\n",
+				    function, index, components, count);
+			}
+			redwood_gl_function_values(context, function, index, components, count, values);
+		}
+	}
+	orig_function_uniform(context, index, components, count, values);
+}
+
+static int
+is_qc_vtable(uintptr_t cand, const uint8_t *sec_start, unsigned long sec_sz,
+    const uint8_t *text, unsigned long text_sz)
+{
+	uintptr_t text_lo = (uintptr_t)text;
+	uintptr_t text_hi = text_lo + text_sz;
+	uintptr_t *fn_table;
+
+	if ((cand & 7) != 0)
+		return 0;
+	if (cand < (uintptr_t)sec_start + 16 || cand + 0x390 > (uintptr_t)sec_start + sec_sz)
+		return 0;
+	fn_table = (uintptr_t *)cand;
+	if (fn_table[-2] != 0)
+		return 0;
+	if (fn_table[0] < text_lo || fn_table[0] >= text_hi ||
+	    fn_table[0x060 / 8] < text_lo || fn_table[0x060 / 8] >= text_hi ||
+	    fn_table[0x378 / 8] < text_lo || fn_table[0x378 / 8] >= text_hi ||
+	    fn_table[0x388 / 8] < text_lo || fn_table[0x388 / 8] >= text_hi)
+		return 0;
+	return 1;
+}
+
+void
+dandelion_hook_gles_from_caller(void *caller_pc)
+{
+	static int done;
+	const struct mach_header_64 *mh = NULL;
+	uint32_t count;
+
+	if (done || strcmp(getprogname(), "backboardd") != 0)
+		return;
+	done = 1;
+
+	count = _dyld_image_count();
+	for (uint32_t i = 0; i < count; i++) {
+		const char *name = _dyld_get_image_name(i);
+		size_t nlen;
+
+		if (name == NULL)
+			continue;
+		nlen = strlen(name);
+		if (nlen >= 11 && strcmp(name + nlen - 11, "/QuartzCore") == 0) {
+			mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+			break;
+		}
+	}
+	if (mh == NULL) {
+		dprintf(2, "hook: QuartzCore image not loaded\n");
+		return;
+	}
+
+	unsigned long text_sz = 0, dc_sz = 0, d_sz = 0;
+	const uint8_t *text = getsectiondata(mh, "__TEXT", "__text", &text_sz);
+	const uint8_t *dconst = getsectiondata(mh, "__DATA_CONST", "__const", &dc_sz);
+	const uint8_t *dataconst = getsectiondata(mh, "__DATA", "__const", &d_sz);
+	uintptr_t pc = (uintptr_t)caller_pc & ~3UL;
+
+	if (text == NULL || pc < (uintptr_t)text || pc >= (uintptr_t)text + text_sz) {
+		dprintf(2, "hook: glGetString(0x8a1e) caller %p outside QuartzCore __TEXT,__text\n", caller_pc);
+		return;
+	}
+
+	uint32_t *cur = (uint32_t *)pc;
+	uint32_t *min_p = (uint32_t *)text;
+
+	for (unsigned step = 0; step < 160 && cur > min_p; step++) {
+		uint32_t insn;
+		unsigned rd;
+		int64_t imm;
+		uintptr_t page;
+
+		cur--;
+		insn = *cur;
+		if ((insn & 0x9f000000U) != 0x90000000U)
+			continue;
+		rd = insn & 31U;
+		imm = ((int64_t)(((int32_t)(insn << 8)) >> 13) << 2) | ((insn >> 29) & 3U);
+		page = ((uintptr_t)cur & ~0xfffUL) + (uintptr_t)(imm << 12);
+
+		for (unsigned k = 1; k <= 4 && cur + k < (uint32_t *)pc; k++) {
+			uint32_t i2 = cur[k];
+			uintptr_t cand;
+
+			if ((i2 & 0xffc00000U) != 0x91000000U ||
+			    ((i2 >> 5) & 31U) != rd || ((i2 >> 22) & 1U) != 0)
+				continue;
+			cand = page + ((i2 >> 10) & 0xfffU);
+			if (!((dconst && is_qc_vtable(cand, dconst, dc_sz, text, text_sz)) ||
+			      (dataconst && is_qc_vtable(cand, dataconst, d_sz, text, text_sz))))
+				continue;
+
+			uintptr_t *fn_table = (uintptr_t *)cand;
+			uintptr_t *slot = &fn_table[0x388 / 8];
+			uintptr_t fn_addr = *slot;
+			size_t page_sz = (size_t)getpagesize();
+			vm_address_t pg = (vm_address_t)slot & ~(vm_address_t)(page_sz - 1);
+			kern_return_t kr = vm_protect(mach_task_self(), pg, page_sz, FALSE,
+			    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+
+			if (kr != KERN_SUCCESS) {
+				dprintf(2, "hook: function_uniform vm_protect %d\n", kr);
+				return;
+			}
+			orig_function_uniform = (void (*)(void *, unsigned, size_t, size_t, const float *))fn_addr;
+			*slot = (uintptr_t)my_function_uniform;
+			vm_protect(mach_task_self(), pg, page_sz, FALSE, VM_PROT_READ);
+			dprintf(2, "hook: CA::OGL::GLESContext::function_uniform replaced (vt=%#lx fn=%#lx)\n",
+			    cand - 0x10, fn_addr);
+			return;
+		}
+	}
+	dprintf(2, "hook: CA::OGL::GLESContext vtable not found near caller %p\n", caller_pc);
 }
 
 static void

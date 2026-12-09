@@ -1,6 +1,19 @@
+diff --git a/userland/src/eagl.c b/userland/src/eagl.c
+index c7ea242..5b4404a 100644
 --- a/userland/src/eagl.c
 +++ b/userland/src/eagl.c
-@@ -348,6 +348,8 @@
+@@ -258,6 +258,10 @@ struct eagl {
+ 	int blended;                    /* blending is off for such a draw, to be put back after it */
+ 	bool no_vibrant;                /* the first of the two could not be made */
+ 	GLint vibrant_matrix, vibrant_colours, masking_matrix, masking_colours;
++	GLuint behind_tex;              /* snapshot of what is behind a vibrant draw (GLES 3.0) */
++	GLsizei behind_w, behind_h;
++	GLint vibrant_origin, group_over_origin;
++	bool behind_bound;              /* texture unit 7 holds behind_tex */
+ 	GLbitfield unclear;             /* a glClear put off until the next draw (clear_now()), and what it was to be made with */
+ 	GLint unclear_box[4];
+ 	GLfloat unclear_colour[4];
+@@ -348,6 +352,8 @@ static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
   * Boot-arg glblit=0: the surface's memory, as before.
   */
  static int blit_targets = 1;
@@ -9,7 +22,7 @@
  /*
   * A frame that is handed to the display must have been drawn. The display's driver waits for
   * the GPU itself before it puts a surface on the panel, on a thread of its own, and says so in
-@@ -627,9 +629,10 @@
+@@ -627,9 +633,10 @@ surface_shared(struct eagl *e, struct image *image)
  {
  	IOSurfaceRef surface = image->surface;
  
@@ -21,7 +34,301 @@
  	    !redwood_gl_surface_texture(e->gl, IOSurfaceGetID(surface))) {
  		e->refused++;
  		return false;
-@@ -4168,6 +4171,7 @@
+@@ -1719,15 +1726,16 @@ static const char table_fragment[] =
+ 
+ static const char vibrant_fragment[] =
+     "#version 300 es\n"
+-    "#extension GL_EXT_shader_framebuffer_fetch : require\n"
+     "uniform lowp sampler2D texture0;\n"
++    "uniform lowp sampler2D behind_tex;\n"
++    "uniform ivec2 behind_origin;\n"
+     "uniform mediump vec4 colours[5];\n"
+     "in lowp vec4 color;\n"
+     "in highp vec2 texcoord;\n"
+-    "layout(location = 0) inout highp vec4 result;\n"
++    "out lowp vec4 result;\n"
+     "void main() {\n"
+     "  mediump vec4 layer = color * texture(texture0, texcoord / vec2(textureSize(texture0, 0)));\n"
+-    "  mediump vec4 behind = result, s = behind;\n"
++    "  mediump vec4 behind = texelFetch(behind_tex, clamp(ivec2(gl_FragCoord.xy) - behind_origin, ivec2(0), textureSize(behind_tex, 0) - 1), 0), s = behind;\n"
+     "  s.rgb = s.rgb / max(s.a, .005);\n"
+     "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n"
+     "  s.a = clamp(s.a, 0., 1.);\n"
+@@ -2525,16 +2533,17 @@ static const char group_cover_fragment[] =
+     "}\n";
+ static const char group_over_fragment[] =
+     "#version 300 es\n"
+-    "#extension GL_EXT_shader_framebuffer_fetch : require\n"
+     "uniform lowp sampler2D texture0;\n"
++    "uniform lowp sampler2D behind_tex;\n"
++    "uniform ivec2 behind_origin;\n"
+     "uniform highp vec4 texmat;\n"
+     "uniform mediump vec4 colours[5];\n"
+     "in lowp vec4 color;\n"
+     "in highp vec2 texcoord;\n"
+-    "layout(location = 0) inout highp vec4 result;\n"
++    "out lowp vec4 result;\n"
+     "void main() {\n"
+     "  mediump vec4 layer = color * texture(texture0, texcoord * texmat.xy + texmat.zw);\n"
+-    "  mediump vec4 behind = result, s = behind;\n"
++    "  mediump vec4 behind = texelFetch(behind_tex, clamp(ivec2(gl_FragCoord.xy) - behind_origin, ivec2(0), textureSize(behind_tex, 0) - 1), 0), s = behind;\n"
+     "  s.rgb = s.rgb / max(s.a, .005);\n"
+     "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n"
+     "  s.a = clamp(s.a, 0., 1.);\n"
+@@ -2543,20 +2552,103 @@ static const char group_over_fragment[] =
+     "}\n";
+ static const char group_flat_fragment[] =
+     "#version 300 es\n"
+-    "#extension GL_EXT_shader_framebuffer_fetch : require\n"
+     "uniform mediump vec4 flat_colour;\n"
+-    "layout(location = 0) inout highp vec4 result;\n"
++    "out lowp vec4 result;\n"
+     "void main() {\n"
+-    "  result = flat_colour * result.a;\n"
++    "  result = flat_colour;\n"
+     "}\n";
+ 
+ #ifndef GL_BLEND_SRC_ALPHA
+ #define GL_BLEND_SRC_ALPHA              0x80cb
+ #define GL_BLEND_DST_ALPHA              0x80ca
+ #endif
++#ifndef GL_ZERO
++#define GL_ZERO                         0
++#endif
++#ifndef GL_DST_ALPHA
++#define GL_DST_ALPHA                    0x0304
++#endif
++#ifndef GL_RGBA8
++#define GL_RGBA8                        0x8058
++#endif
++#ifndef GL_TEXTURE_MIN_FILTER
++#define GL_TEXTURE_MIN_FILTER           0x2801
++#endif
++#ifndef GL_CLAMP_TO_EDGE
++#define GL_CLAMP_TO_EDGE                0x812f
++#endif
+ #define GL_ONE                          1
+ #define GL_ONE_MINUS_SRC_ALPHA          0x0303
+ 
++/* Snapshot the active viewport/scissor rectangle of e->framebuffer into e->behind_tex on unit 7. */
++static void
++copy_behind(struct eagl *e, GLint origin[2])
++{
++	GLint view[4], box[4], read_fb = 0;
++	GLint x0, y0, x1, y1, w, h;
++
++	glGetIntegerv(GL_VIEWPORT, view);
++	x0 = view[0];
++	y0 = view[1];
++	x1 = view[0] + view[2];
++	y1 = view[1] + view[3];
++	if (glIsEnabled(GL_SCISSOR_TEST)) {
++		glGetIntegerv(GL_SCISSOR_BOX, box);
++		if (box[0] > x0) {
++			x0 = box[0];
++		}
++		if (box[1] > y0) {
++			y0 = box[1];
++		}
++		if (box[0] + box[2] < x1) {
++			x1 = box[0] + box[2];
++		}
++		if (box[1] + box[3] < y1) {
++			y1 = box[1] + box[3];
++		}
++	}
++	if (x0 < 0) {
++		x0 = 0;
++	}
++	if (y0 < 0) {
++		y0 = 0;
++	}
++	w = x1 - x0;
++	h = y1 - y0;
++	if (w <= 0 || h <= 0) {
++		x0 = y0 = 0;
++		w = h = 1;
++	}
++	glActiveTexture(GL_TEXTURE0 + 7);
++	if (e->behind_tex == 0) {
++		glGenTextures(1, &e->behind_tex);
++		glBindTexture(GL_TEXTURE_2D, e->behind_tex);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++	} else {
++		glBindTexture(GL_TEXTURE_2D, e->behind_tex);
++	}
++	if (w > e->behind_w || h > e->behind_h) {
++		e->behind_w = w > e->behind_w ? w : e->behind_w;
++		e->behind_h = h > e->behind_h ? h : e->behind_h;
++		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, e->behind_w, e->behind_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++	}
++	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fb);
++	if ((GLuint)read_fb != e->framebuffer) {
++		glBindFramebuffer(GL_READ_FRAMEBUFFER, e->framebuffer);
++	}
++	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x0, y0, w, h);
++	if ((GLuint)read_fb != e->framebuffer) {
++		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read_fb);
++	}
++	glActiveTexture(GL_TEXTURE0 + e->unit);
++	e->behind_bound = true;
++	origin[0] = x0;
++	origin[1] = y0;
++}
++
+ static GLfloat
+ clamp01(GLfloat value)
+ {
+@@ -2597,6 +2689,12 @@ group_programs(struct eagl *e)
+ 	e->group_over_matrix = glGetUniformLocation(e->group_over, "vertex_matrix");
+ 	e->group_over_texmat = glGetUniformLocation(e->group_over, "texmat");
+ 	e->group_over_colours = glGetUniformLocation(e->group_over, "colours");
++	e->group_over_origin = glGetUniformLocation(e->group_over, "behind_origin");
++	if (good2) {
++		glUseProgram(e->group_over);
++		glUniform1i(glGetUniformLocation(e->group_over, "behind_tex"), 7);
++		glUseProgram(e->program);
++	}
+ 	e->group_flat_matrix = glGetUniformLocation(e->group_flat, "vertex_matrix");
+ 	e->group_flat_colour = glGetUniformLocation(e->group_flat, "flat_colour");
+ 	return !e->group_failed;
+@@ -2648,7 +2746,14 @@ group_flatten(struct eagl *e, GLuint texture, struct group_texture *g)
+ 		glClear(GL_COLOR_BUFFER_BIT);
+ 		glClearColor(colour[0], colour[1], colour[2], colour[3]);
+ 	} else if (group_programs(e)) {
+-		glDisable(GL_BLEND);
++		GLint bfunc[4];
++
++		glGetIntegerv(GL_BLEND_SRC_RGB, &bfunc[0]);
++		glGetIntegerv(GL_BLEND_DST_RGB, &bfunc[1]);
++		glGetIntegerv(GL_BLEND_SRC_ALPHA, &bfunc[2]);
++		glGetIntegerv(GL_BLEND_DST_ALPHA, &bfunc[3]);
++		glEnable(GL_BLEND);
++		glBlendFunc(GL_DST_ALPHA, GL_ZERO);
+ 		glUseProgram(e->group_flat);
+ 		glUniformMatrix4fv(e->group_flat_matrix, 1, 0, identity);
+ 		glUniform4fv(e->group_flat_colour, 1, flat);
+@@ -2664,6 +2769,7 @@ group_flatten(struct eagl *e, GLuint texture, struct group_texture *g)
+ 		for (GLuint i = 0; i < 3; i++) {
+ 			(enabled[i] ? glEnableVertexAttribArray : glDisableVertexAttribArray)(i);
+ 		}
++		glBlendFuncSeparate((GLenum)bfunc[0], (GLenum)bfunc[1], (GLenum)bfunc[2], (GLenum)bfunc[3]);
+ 		glUseProgram(e->program);
+ 		(blending ? glEnable : glDisable)(GL_BLEND);
+ 	}
+@@ -2795,22 +2901,26 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
+ 		into->state = GROUP_VIBRANT;
+ 		group_covered++;
+ 	} else {
++		GLint origin[2];
++
++		if (into != NULL) {
++			if (into->state == GROUP_VIBRANT) {
++				group_flatten(e, e->colour, into);
++			}
++			into->state = GROUP_NONE;
++		}
++		copy_behind(e, origin);
+ 		glUseProgram(e->group_over);
+ 		glUniformMatrix4fv(e->group_over_matrix, 1, 0, matrix);
+ 		glUniform4fv(e->group_over_texmat, 1, texmat);
+ 		glUniform4fv(e->group_over_colours, 5, colours);
++		glUniform2i(e->group_over_origin, origin[0], origin[1]);
+ 		e->group_blend = glIsEnabled(GL_BLEND);
+ 		glGetIntegerv(GL_BLEND_SRC_RGB, &e->group_blend_func[0]);
+ 		glGetIntegerv(GL_BLEND_DST_RGB, &e->group_blend_func[1]);
+ 		glGetIntegerv(GL_BLEND_SRC_ALPHA, &e->group_blend_func[2]);
+ 		glGetIntegerv(GL_BLEND_DST_ALPHA, &e->group_blend_func[3]);
+ 		glDisable(GL_BLEND);            /* (the program blends) */
+-		if (into != NULL) {
+-			if (into->state == GROUP_VIBRANT) {
+-				group_flatten(e, e->colour, into);
+-			}
+-			into->state = GROUP_NONE;
+-		}
+ 		group_laid++;
+ 	}
+ 	for (GLuint i = 0; i < 3; i++) {
+@@ -2833,6 +2943,12 @@ group_draw_end(struct eagl *e, const GLint enabled[4])
+ 	(e->group_blend ? glEnable : glDisable)(GL_BLEND);
+ 	glBlendFuncSeparate((GLenum)e->group_blend_func[0], (GLenum)e->group_blend_func[1], (GLenum)e->group_blend_func[2],
+ 	    (GLenum)e->group_blend_func[3]);
++	if (e->behind_bound) {
++		glActiveTexture(GL_TEXTURE0 + 7);
++		glBindTexture(GL_TEXTURE_2D, e->bound[7]);
++		glActiveTexture(GL_TEXTURE0 + e->unit);
++		e->behind_bound = false;
++	}
+ 	glUseProgram(e->program);
+ }
+ 
+@@ -2902,6 +3018,11 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
+ 			e->no_vibrant = !good;                  /* (a library without the extension: Mesa's software one) */
+ 			e->vibrant_matrix = glGetUniformLocation(e->vibrant, "vertex_matrix");
+ 			e->vibrant_colours = glGetUniformLocation(e->vibrant, "colours");
++			e->vibrant_origin = glGetUniformLocation(e->vibrant, "behind_origin");
++			if (good) {
++				glUseProgram(e->vibrant);
++				glUniform1i(glGetUniformLocation(e->vibrant, "behind_tex"), 7);
++			}
+ 		} else if (!vibrant && e->masking == 0) {
+ 			e->masking = plain_program(masking_fragment, "a colour matrix over premultiplied pixels");
+ 			e->masking_matrix = glGetUniformLocation(e->masking, "vertex_matrix");
+@@ -2913,7 +3034,15 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
+ 		}
+ 		census_draw(e, function, vibrant ? CENSUS_VIBRANT : CENSUS_MASKING);
+ 		program = vibrant ? e->vibrant : e->masking;
+-		glUseProgram(program);
++		if (vibrant) {
++			GLint origin[2];
++
++			copy_behind(e, origin);
++			glUseProgram(program);
++			glUniform2i(e->vibrant_origin, origin[0], origin[1]);
++		} else {
++			glUseProgram(program);
++		}
+ 		glUniformMatrix4fv(vibrant ? e->vibrant_matrix : e->masking_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
+ 		glUniform4fv(vibrant ? e->vibrant_colours : e->masking_colours, 5, function_values[function]);
+ 		if (vibrant && glIsEnabled(GL_BLEND)) {
+@@ -3034,6 +3163,12 @@ plain_draw_end(struct eagl *e, const GLint enabled[4])
+ 		glActiveTexture(GL_TEXTURE0 + e->unit);
+ 		e->vblur_bound = false;
+ 	}
++	if (e->behind_bound) {
++		glActiveTexture(GL_TEXTURE0 + 7);
++		glBindTexture(GL_TEXTURE_2D, e->bound[7]);
++		glActiveTexture(GL_TEXTURE0 + e->unit);
++		e->behind_bound = false;
++	}
+ 	glUseProgram(0);
+ 	if (e->blended) {
+ 		glEnable(GL_BLEND);
+@@ -3259,6 +3394,10 @@ my_glGetString(void *context, GLenum name)
+ 
+ 	EAGL_ENTER(e, 0x3b0);
+ 	/* 0x8a1e is no name of OpenGL ES's; iOS's library answers it (the constructor of CA::OGL::GLESContext asks) */
++	if (name == 0x8a1e) {
++		extern void dandelion_hook_gles_from_caller(void *caller_pc);
++		dandelion_hook_gles_from_caller(__builtin_return_address(0));
++	}
+ 	string = name == 0x8a1e ? (const GLubyte *)"" : glGetString(name);
+ 	if (name == GL_EXTENSIONS && string != NULL && !fetch_offered) {
+ 		static char without[8192];      /* (the list less that extension: see fetch_offered) */
+@@ -4031,6 +4170,9 @@ my_dealloc(id self, SEL selector)
+ 				contexts[i] = NULL;
+ 			}
+ 		}
++		if (current == e && e->behind_tex != 0) {
++			glDeleteTextures(1, &e->behind_tex);
++		}
+ 		if (current == e) {
+ 			redwood_gl_make_current(NULL);
+ 			current = NULL;
+@@ -4168,6 +4310,7 @@ install(void)
  		}
  		share_surfaces = strstr(arguments, "glcopy=1") == NULL;
  		blit_targets = strstr(arguments, "glblit=0") == NULL;

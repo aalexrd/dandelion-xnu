@@ -1,0 +1,283 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -51,6 +51,12 @@
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+ #include <sys/proc.h>
++#include <kern/thread.h>
++
++extern "C" {
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++}
+ 
+ #if defined(ARM64_BOARD_CONFIG_DANDELION)
+ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+@@ -236,6 +242,8 @@
+ 	uint64_t            fVsyncCount;
+ 
+ 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
++	static void presentThreadEntry(void *arg, wait_result_t result);
++	void presentLoop(void);
+ 
+ public:
+ 	uint64_t      fPhys;
+@@ -245,6 +253,11 @@
+ 	uint32_t      fScaleStep;               /* 16.16 logical px per panel px, 0 = crop */
+ 	uint32_t      fScaleTop;                /* panel rows above the scaled image */
+ 	bool          fScaleCleared;
++	bool          fBilinear;
++	uint32_t     *fRowBuf;
++	uint32_t     *fScaleIx0;
++	uint32_t     *fScaleIx1;
++	uint32_t     *fScaleWx;
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
+ 	IOMemoryMap  *fMap;
+ 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
+@@ -254,6 +267,7 @@
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
++	bool          fPresentWake;
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+@@ -402,6 +416,12 @@
+ 	fScaleStep = 0;
+ 	fScaleTop = 0;
+ 	fScaleCleared = false;
++	fBilinear = false;
++	fPresentWake = false;
++	fRowBuf = NULL;
++	fScaleIx0 = NULL;
++	fScaleIx1 = NULL;
++	fScaleWx = NULL;
+ #if defined(ARM64_BOARD_CONFIG_DANDELION)
+ 	/*
+ 	 * The 720x1600 panel is much smaller than the presented 1125x2436
+@@ -437,9 +457,30 @@
+ 		IOLog("SWEET FB: no vsync timer\n");
+ 		return false;
+ 	}
++	uint32_t bilinear = 0;
++	(void)PE_parse_boot_argn("sweetfb_bilinear", &bilinear, sizeof(bilinear));
++	fBilinear = (bilinear != 0);
++	if (fScaleStep != 0) {
++		size_t lutBytes = (size_t)fWidth * sizeof(uint32_t);
++		fRowBuf = (uint32_t *)IOMallocData(lutBytes);
++		fScaleIx0 = (uint32_t *)IOMallocData(lutBytes);
++		fScaleIx1 = (uint32_t *)IOMallocData(lutBytes);
++		fScaleWx = (uint32_t *)IOMallocData(lutBytes);
++		if (fRowBuf == NULL || fScaleIx0 == NULL || fScaleIx1 == NULL ||
++		    fScaleWx == NULL) {
++			IOLog("SWEET FB: scaling buffer setup failed\n");
++			return false;
++		}
++	}
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
++	thread_t presentThread;
++	if (kernel_thread_start(&AppleCLCD::presentThreadEntry, this, &presentThread) != KERN_SUCCESS) {
++		IOLog("SWEET FB: no present thread\n");
++		return false;
++	}
++	thread_deallocate(presentThread);
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+@@ -539,23 +580,42 @@
+ 		return;
+ 	}
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+-	uint8_t *rec = NULL;
+-	if (flush) {
+-		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+-		if (rec != NULL) {
+-			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+-			fb->fDirty = false;
+-		}
++	if (flush && !fb->fPresentWake) {
++		fb->fPresentWake = true;
++		IOLockWakeup(fb->fLock, &fb->fPresentWake, true);
+ 	}
+ 	IOLockUnlock(fb->fLock);
+-	if (rec != NULL) {
+-		fb->present(rec);
+-		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+-	}
+ 	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ }
+ 
+ void
++AppleCLCD::presentThreadEntry(void *arg, wait_result_t result __unused)
++{
++	((AppleCLCD *)arg)->presentLoop();
++}
++
++void
++AppleCLCD::presentLoop(void)
++{
++	uint8_t *rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
++	if (rec == NULL) {
++		IOLog("SWEET FB: present buffer alloc failed\n");
++		return;
++	}
++	for (;;) {
++		IOLockLock(fLock);
++		while (fPowerOff || !fPresentWake || !fDirty) {
++			IOLockSleep(fLock, &fPresentWake, THREAD_UNINT);
++		}
++		memcpy(rec, fPending, SWEET_FB_SWAP_REC_SIZE);
++		fDirty = false;
++		fPresentWake = false;
++		IOLockUnlock(fLock);
++		present(rec);
++	}
++}
++
++void
+ AppleCLCD::addClient(IOMobileFramebufferUserClient *client)
+ {
+ 	IOLockLock(fLock);
+@@ -742,50 +802,110 @@
+ 	if (py1 > fHeight) {
+ 		py1 = fHeight;
+ 	}
++	if (fRowBuf == NULL || fScaleIx0 == NULL || fScaleIx1 == NULL ||
++	    fScaleWx == NULL) {
++		return;
++	}
+ 	int32_t max_sx = (int32_t)s->width - 1;
+ 	int32_t max_sy = (int32_t)s->height - 1;
++	if (max_sx < 0 || max_sy < 0) {
++		return;
++	}
++	uint32_t vpx0 = px0;
++	while (vpx0 < px1 && (int32_t)(((uint64_t)vpx0 * step) >> 16) < dx) {
++		vpx0++;
++	}
++	uint32_t vw = 0;
++	uint32_t max_ix0 = 0;
++	uint32_t max_ix1 = 0;
++	for (uint32_t px = vpx0; px < px1; px++) {
++		uint64_t fx = (uint64_t)px * step;
++		int32_t lx = (int32_t)(fx >> 16);
++		if (lx >= dx + w) {
++			break;
++		}
++		int32_t ix0 = sx + lx - dx;
++		if (ix0 < 0) {
++			ix0 = 0;
++		} else if (ix0 > max_sx) {
++			ix0 = max_sx;
++		}
++		int32_t ix1 = (ix0 < max_sx) ? (ix0 + 1) : ix0;
++		uint32_t uix0 = (uint32_t)ix0;
++		uint32_t uix1 = (uint32_t)ix1;
++		fScaleIx0[vw] = uix0;
++		fScaleIx1[vw] = uix1;
++		fScaleWx[vw] = (uint32_t)((fx >> 8) & 0xff);
++		if (uix0 > max_ix0) {
++			max_ix0 = uix0;
++		}
++		if (uix1 > max_ix1) {
++			max_ix1 = uix1;
++		}
++		vw++;
++	}
++	if (vw == 0) {
++		return;
++	}
++	const uint32_t *lutIx0 = fScaleIx0;
++	const uint32_t *lutIx1 = fScaleIx1;
++	const uint32_t *lutWx = fScaleWx;
++	uint32_t *rowbuf = fRowBuf;
++	bool bilinear = fBilinear;
+ 	for (uint32_t py = py0; py < py1; py++) {
++		if (py < fScaleTop) {
++			continue;
++		}
+ 		uint64_t fy = (uint64_t)(py - fScaleTop) * step;
+ 		int32_t ly = (int32_t)(fy >> 16);
+ 		if (ly < dy || ly >= dy + h) {
+ 			continue;
+ 		}
+ 		int32_t iy0 = sy + ly - dy;
+-		int32_t iy1 = (iy0 < max_sy) ? (iy0 + 1) : iy0;
+-		uint32_t wy = (uint32_t)((fy >> 8) & 0xff);
+-		uint32_t iwy = 256u - wy;
++		if (iy0 < 0) {
++			iy0 = 0;
++		} else if (iy0 > max_sy) {
++			iy0 = max_sy;
++		}
+ 		uint64_t row0 = (uint64_t)s->offset + (uint64_t)iy0 * s->bytesPerRow;
+-		uint64_t row1 = (uint64_t)s->offset + (uint64_t)iy1 * s->bytesPerRow;
+-		uint32_t *out = (uint32_t *)(fPixels + (uint64_t)py * fRowBytes);
+-		for (uint32_t px = px0; px < px1; px++) {
+-			uint64_t fx = (uint64_t)px * step;
+-			int32_t lx = (int32_t)(fx >> 16);
+-			if (lx < dx || lx >= dx + w) {
+-				continue;
++		if (!bilinear) {
++			if (row0 + ((uint64_t)max_ix0 + 1) * 4 > len) {
++				break;
+ 			}
+-			int32_t ix0 = sx + lx - dx;
+-			int32_t ix1 = (ix0 < max_sx) ? (ix0 + 1) : ix0;
+-			uint64_t off00 = row0 + (uint64_t)ix0 * 4;
+-			uint64_t off01 = row0 + (uint64_t)ix1 * 4;
+-			uint64_t off10 = row1 + (uint64_t)ix0 * 4;
+-			uint64_t off11 = row1 + (uint64_t)ix1 * 4;
+-			if (off11 + 4 > len) {
++			const uint32_t *src0 = (const uint32_t *)(src + row0);
++			for (uint32_t i = 0; i < vw; i++) {
++				rowbuf[i] = src0[lutIx0[i]];
++			}
++		} else {
++			int32_t iy1 = (iy0 < max_sy) ? (iy0 + 1) : iy0;
++			uint64_t row1 = (uint64_t)s->offset + (uint64_t)iy1 * s->bytesPerRow;
++			if (row1 + ((uint64_t)max_ix1 + 1) * 4 > len) {
+ 				break;
+ 			}
+-			uint32_t c00 = *(const uint32_t *)(src + off00);
+-			uint32_t c01 = *(const uint32_t *)(src + off01);
+-			uint32_t c10 = *(const uint32_t *)(src + off10);
+-			uint32_t c11 = *(const uint32_t *)(src + off11);
+-			uint32_t wx = (uint32_t)((fx >> 8) & 0xff);
+-			uint32_t iwx = 256u - wx;
+-			uint32_t rb0 = (((c00 & 0x00ff00ffu) * iwx + (c01 & 0x00ff00ffu) * wx) >> 8) & 0x00ff00ffu;
+-			uint32_t ga0 = ((((c00 >> 8) & 0x00ff00ffu) * iwx + ((c01 >> 8) & 0x00ff00ffu) * wx) >> 8) & 0x00ff00ffu;
+-			uint32_t rb1 = (((c10 & 0x00ff00ffu) * iwx + (c11 & 0x00ff00ffu) * wx) >> 8) & 0x00ff00ffu;
+-			uint32_t ga1 = ((((c10 >> 8) & 0x00ff00ffu) * iwx + ((c11 >> 8) & 0x00ff00ffu) * wx) >> 8) & 0x00ff00ffu;
+-			uint32_t rb = ((rb0 * iwy + rb1 * wy) >> 8) & 0x00ff00ffu;
+-			uint32_t ga = ((ga0 * iwy + ga1 * wy) >> 8) & 0x00ff00ffu;
+-			out[px] = rb | (ga << 8);
++			uint32_t wy = (uint32_t)((fy >> 8) & 0xff);
++			uint32_t iwy = 256u - wy;
++			const uint32_t *src0 = (const uint32_t *)(src + row0);
++			const uint32_t *src1 = (const uint32_t *)(src + row1);
++			for (uint32_t i = 0; i < vw; i++) {
++				uint32_t x0 = lutIx0[i];
++				uint32_t x1 = lutIx1[i];
++				uint32_t wx = lutWx[i];
++				uint32_t iwx = 256u - wx;
++				uint32_t c00 = src0[x0];
++				uint32_t c01 = src0[x1];
++				uint32_t c10 = src1[x0];
++				uint32_t c11 = src1[x1];
++				uint32_t rb0 = (((c00 & 0x00ff00ffu) * iwx + (c01 & 0x00ff00ffu) * wx) >> 8) & 0x00ff00ffu;
++				uint32_t ga0 = ((((c00 >> 8) & 0x00ff00ffu) * iwx + ((c01 >> 8) & 0x00ff00ffu) * wx) >> 8) & 0x00ff00ffu;
++				uint32_t rb1 = (((c10 & 0x00ff00ffu) * iwx + (c11 & 0x00ff00ffu) * wx) >> 8) & 0x00ff00ffu;
++				uint32_t ga1 = ((((c10 >> 8) & 0x00ff00ffu) * iwx + ((c11 >> 8) & 0x00ff00ffu) * wx) >> 8) & 0x00ff00ffu;
++				uint32_t rb = ((rb0 * iwy + rb1 * wy) >> 8) & 0x00ff00ffu;
++				uint32_t ga = ((ga0 * iwy + ga1 * wy) >> 8) & 0x00ff00ffu;
++				rowbuf[i] = rb | (ga << 8);
++			}
+ 		}
++		memcpy((void *)(fPixels + (uint64_t)py * fRowBytes + (uint64_t)vpx0 * 4),
++		    rowbuf, (size_t)vw * 4);
+ 	}
+ }
+ 

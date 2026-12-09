@@ -215,6 +215,7 @@ jobs:
                   '0178-dandelion-msdc-hs-experiments.patch',
                   '0179-dandelion-msdc-hs400-dma.patch',
                   '0180-dandelion-msdc-stock-timing-card-reset.patch',
+                  '0181-dandelion-sweetfb-async-fast-present.patch',
               ])
           failures = []
           for name in required:
